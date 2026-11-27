@@ -1395,9 +1395,18 @@ export class ViewRenderManager implements IViewRenderManager {
             this.m_ssaoIblTarget.texture.name = "SSAO.IBLFactor";
             this.ssaoFactorTextureNode.value = this.m_ssaoIblTarget.texture;
         }
+        // NaN guard FIRST: on scenes whose depth sampling yields NaN inside
+        // the SSAO node (huge/off-view camera states, exotic mesh data), a
+        // raw NaN would bake into the factor target and every AoStandard-
+        // Material sampling it outputs NaN → WebGPU NaN pixels render BLACK.
+        // A NaN AO sample means "no valid occlusion" → treat as white (1).
+        // `equal(v, v)` is false exactly for NaN, so select() maps NaN → 1.
+        const aoSafe = (aoChain as { equal: (v: unknown) => unknown })
+            .equal(aoChain)
+            .select(float(1), aoChain) as THREE.Node;
         // × on + (1-on): on=1 bakes the AO chain, on=0 bakes neutral white —
         // the mode/toggle switch is a uniform write, not a graph rebuild.
-        const chain = (aoChain as { mul: (v: unknown) => unknown })
+        const chain = (aoSafe as { mul: (v: unknown) => unknown })
             .mul(this.m_ssaoIblOn)
             .add(this.m_ssaoIblOn.oneMinus()) as THREE.Node;
         if (this.m_ssaoIblMaterial.fragmentNode !== chain) {
