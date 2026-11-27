@@ -4,136 +4,7 @@
 // (TSL node types are intentionally loose — same convention as the other
 // effect/node files.)
 
-import {
-    bentNormalView,
-    clearcoatNormalView,
-    clearcoatRoughness,
-    float,
-    isolate,
-    materialEnvIntensity,
-    normalView,
-    normalWorld,
-    pmremTexture,
-    pow4,
-    positionViewDirection,
-    retroreflectivity,
-    roughness
-} from "three/tsl";
-import { cameraWorldMatrix } from "three/tsl";
-import { EnvironmentNode, MeshStandardNodeMaterial, NodeUpdateType } from "three/webgpu";
-
-/**
- * Vended from three r187 `EnvironmentNode.js` (createRadianceContext /
- * createIrradianceContext / createRetroRadianceContext are module-private
- * there and not exported through three/tsl). Keep in sync on upgrades.
- */
-const vendoredCreateRadianceContext = (roughnessNode, normalViewNode) => {
-    let reflectVec = null;
-    return {
-        getUV: () => {
-            if (reflectVec === null) {
-                reflectVec = positionViewDirection.negate().reflect(normalViewNode);
-                // Mixing the reflection with the normal is more accurate and keeps rough objects from gathering light from behind their tangent plane.
-                reflectVec = pow4(roughnessNode).mix(reflectVec, normalViewNode).normalize();
-                reflectVec = reflectVec.transformDirection(cameraWorldMatrix);
-            }
-            return reflectVec;
-        },
-        getTextureLevel: () => roughnessNode
-    };
-};
-
-const vendoredCreateIrradianceContext = normalWorldNode => {
-    return {
-        getUV: () => normalWorldNode,
-        getTextureLevel: () => float(1.0)
-    };
-};
-
-/**
- * Vended copy of three r187 `EnvironmentNode` with ONE inserted line (marked
- * below): the PMREM-converted environment is multiplied by an ambient-
- * occlusion factor BEFORE radiance/irradiance are written into
- * `context.radiance` / `context.iblIrradiance` — so the AO attenuates the
- * INDIRECT (IBL) contribution only and the direct sun stays untouched.
- * Physically, ambient occlusion applies to indirect sky/ambient light; the
- * post-processing route multiplies the whole frame color and wrongly darkens
- * sunlit faces too.
- *
- * Version-coupled to three r187 EnvironmentNode.setup — re-diff on upgrades
- * (same coupling class as our other vendored nodes).
- */
-class AoEnvironmentNode extends EnvironmentNode {
-    /** AO factor sampled per screen pixel (0-1); null = disabled (pure IBL). */
-    aoFactorNode = null;
-
-    setup(builder) {
-        const { material } = builder;
-
-        let envNode = this.envNode;
-
-        if (envNode.isTextureNode || envNode.isMaterialReferenceNode) {
-            const cache = this._getPMREMNodeCache(builder.renderer);
-            let pmremNode = cache.get(envNode);
-            if (pmremNode === undefined) {
-                pmremNode = pmremTexture(this._getEnvTexture(builder));
-                cache.set(envNode, pmremNode);
-            }
-            this._pmremNode = pmremNode;
-            this.updateBeforeType = envNode.isMaterialReferenceNode
-                ? NodeUpdateType.OBJECT
-                : NodeUpdateType.RENDER;
-            envNode = pmremNode;
-        }
-
-        // === THE inserted line: screen-space AO onto the IBL source, before
-        // the radiance/irradiance contexts consume it. ===
-        if (this.aoFactorNode != null) {
-            envNode = envNode.mul(this.aoFactorNode);
-        }
-
-        const useAnisotropy = material.useAnisotropy === true || material.anisotropy > 0;
-        const radianceNormalView = useAnisotropy ? bentNormalView : normalView;
-
-        let radiance = isolate(
-            envNode
-                .context(vendoredCreateRadianceContext(roughness, radianceNormalView))
-                .mul(materialEnvIntensity)
-        );
-
-        if (material.useRetroreflection === true || material.retroreflectivity > 0) {
-            const retroRadiance = isolate(
-                envNode
-                    .context(vendoredCreateRadianceContext(roughness, radianceNormalView))
-                    .mul(materialEnvIntensity)
-            );
-            radiance = retroreflectivity.clamp().mix(radiance, retroRadiance);
-        }
-
-        const irradiance = envNode
-            .context(vendoredCreateIrradianceContext(normalWorld))
-            .mul(Math.PI)
-            .mul(materialEnvIntensity);
-
-        const isolateIrradiance = isolate(irradiance);
-
-        builder.context.radiance.addAssign(radiance);
-        builder.context.iblIrradiance.addAssign(isolateIrradiance);
-
-        const clearcoatRadiance = builder.context.lightingModel.clearcoatRadiance;
-        if (clearcoatRadiance) {
-            const clearcoatRadianceContext = envNode
-                .context(vendoredCreateRadianceContext(clearcoatRoughness, clearcoatNormalView))
-                .mul(materialEnvIntensity);
-            const isolateClearcoatRadiance = isolate(clearcoatRadianceContext);
-            builder.context.clearcoatRadiance.addAssign(isolateClearcoatRadiance);
-        }
-
-        // The base's @types signature declares a Node return; the runtime
-        // implementation is void (writes into builder.context directly).
-        return undefined as unknown as Node<unknown>;
-    }
-}
+import { MeshStandardNodeMaterial } from "three/webgpu";
 
 /**
  * `MeshStandardNodeMaterial` variant that applies the engine's screen-space
@@ -178,9 +49,9 @@ export class AoStandardMaterial extends MeshStandardNodeMaterial {
     aoLightFactorNode: unknown = null;
 
     /**
-     * Per-pixel AO factor (0-1, screen UV space), or null to disable. The
-     * engine's VRM exposes `ssaoFactorTextureNode` (a stable TextureNode whose
-     * value tracks the current SSAO render target across graph rebuilds).
+     * Legacy per-material factor slot (early wiring path, superseded by
+     * `aoLightFactorNode` + the engine-wide static). Kept for API
+     * compatibility with hosts that assigned it directly.
      */
     aoFactorNode = null;
 
@@ -198,23 +69,5 @@ export class AoStandardMaterial extends MeshStandardNodeMaterial {
         const factor = this.aoLightFactorNode;
         const out = factor != null ? outputNode.mul(factor) : outputNode;
         return super.setupOutput(builder, out);
-    }
-
-    setupEnvironment(builder) {
-        // DISABLED (was: wrap the scene IBL into the vendored AoEnvironmentNode
-        // and multiply the AO factor into it). Measured on the white-box bench:
-        // the scene.environmentNode IBL contributes ≈ 0 to the final lit
-        // output — the flywave atmosphere lights materials through its own
-        // AtmosphereLightNode path — so that route had no visible effect and
-        // risks double-darkening once a real IBL chain arrives. The single
-        // material-mode application point is setupOutput above (whole lit
-        // output). Keep the raw-source selection in case the vendored node is
-        // re-activated for a future true-IBL engine.
-        let envNode = this.envNode;
-        if (envNode === null && builder.environmentNode) {
-            envNode = builder.environmentNode;
-        }
-        if (envNode == null) return null;
-        return envNode;
     }
 }
