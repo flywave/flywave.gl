@@ -127,6 +127,11 @@ function lineGridDataset(): IDataset {
 function createGeoJsonTheme(): Theme {
     return {
         extends: "resources/tilezen_base_globe.json",
+        // TAA on by default so manual drag tests exercise the temporal path
+        // (the engine default without a theme is no AA).
+        postEffects: {
+            antialiasing: "taa"
+        },
         // Light sky so theme-only scenes read as a bright stage (base theme sky is deep blue).
         sky: {
             type: "gradient",
@@ -224,8 +229,11 @@ async function main(): Promise<void> {
     // Automation hook (not part of the public example surface).
     Object.assign(window, { __geoDebug: { mapView } });
 
-    // Imagery ground layer with offline debug-grid fallback.
-    await createImageryWithFallback(mapView, demoImagery({ provider: "arcgis" }));
+    // Imagery ground layer with offline debug-grid fallback. Off by default
+    // so line-rendering QA runs on a plain background (?imagery=1 to enable).
+    if (new URLSearchParams(location.search).get("imagery") === "1") {
+        await createImageryWithFallback(mapView, demoImagery({ provider: "arcgis" }));
+    }
 
     const hud = createCountHud();
     const loadAndReport = async (dataset: IDataset): Promise<void> => {
@@ -242,13 +250,26 @@ async function main(): Promise<void> {
     folder
         .add({ load: () => void loadAndReport(sampleDataset()) }, "load")
         .name(sampleDataset().label);
+    folder
+        .add({ load: () => void loadAndReport(lineGridDataset()) }, "load")
+        .name(lineGridDataset().label);
     folder.open();
 
-    await loadAndReport(surveyDataset());
-    // Rendering QA: dense synthetic line grid (?grid=1).
-    if (new URLSearchParams(location.search).get("grid") === "1") {
-        await loadAndReport(lineGridDataset());
-    }
+    // AA comparison: none / smaa / taa side by side for line-rendering QA.
+    const aaState = { antialiasing: "taa" as "none" | "smaa" | "taa" };
+    const aaFolder = gui.addFolder("Antialiasing");
+    aaFolder.add(aaState, "antialiasing", ["none", "smaa", "taa"])
+        .name("mode")
+        .onChange(() => {
+            mapView.patchTheme({ postEffects: { antialiasing: aaState.antialiasing } });
+            mapView.update();
+        });
+    aaFolder.open();
+
+    // Rendering QA: the dense synthetic line grid is the default dataset so
+    // every manual drag test exercises thin map lines under TAA. Switch back
+    // to the survey/sample datasets from the panel.
+    await loadAndReport(lineGridDataset());
 }
 
 void main();

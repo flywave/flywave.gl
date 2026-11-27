@@ -227,6 +227,11 @@ export class TemporalAntialiasNode extends TempNode {
     varianceGamma = uniform(1);
     velocityThreshold = uniform(0.1);
     depthError = uniform(0.001);
+    /**
+     * Pixel motion length at which the blend weight reaches 1 (moving content
+     * renders raw). Same default as three r187's TRAANode.
+     */
+    maxVelocityLength = uniform(128);
 
     debugShowRejection = false;
 
@@ -481,11 +486,23 @@ export class TemporalAntialiasNode extends TempNode {
                 // Increase the temporal alpha when the velocity is more subpixel,
                 // reducing blurriness under motion.
                 // Reference: https://github.com/simco50/D3D12_Research/
+                // Motion-adaptive weight (three r187 TRAANode semantics): the
+                // current frame's weight ramps toward 1 as the pixel motion
+                // length approaches `maxVelocityLength`, so moving thin
+                // features (map lines) stay sharp instead of smearing into the
+                // history; static pixels keep the deep temporal accumulation.
+                const motionFactor = velocityUVW.xy
+                    .mul(textureSize(this.inputNode))
+                    .length()
+                    .div(this.maxVelocityLength)
+                    .saturate();
                 const temporalAlpha = mix(
                     this.temporalAlpha,
                     0.4,
                     subpixelCorrection(velocityUVW.xy, textureSize(this.inputNode))
-                ).saturate();
+                )
+                    .add(motionFactor)
+                    .saturate();
 
                 outputColor.assign(mix(clippedColor, outputColor, temporalAlpha));
             }).Else(() => {

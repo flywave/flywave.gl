@@ -3,14 +3,6 @@ packages:
     - "docs"
 
 catalog:
-    # React相关
-    "react": ^19.0.0
-    "react-dom": ^19.0.0
-    "@types/react": ^19.0.0
-    "@types/react-dom": ^19.0.0
-    "@testing-library/react": ^13.0.0
-    "@testing-library/react-dom": ^13.0.0
-    "@testing-library/user-event": ^14.0.0
     "@types/geojson-vt": "^3.2.5"
     "vitest": ^0.34.0
 

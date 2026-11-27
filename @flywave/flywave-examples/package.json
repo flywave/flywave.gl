@@ -61,16 +61,12 @@
     "access": "public"
   },
   "dependencies": {
-    "@flywave/flywave-react": "workspace:^",
     "@turf/turf": "catalog:",
     "@types/earcut": "catalog:",
     "earcut": "catalog:",
     "react": "19",
     "react-dom": "19",
-    "three-nebula": "10.0.3",
-    "@flywave/flywave-atmosphere": "workspace:*",
-    "@flywave/flywave-draw-controls": "workspace:*",
-    "@flywave/flywave-inspector": "workspace:*"
+    "three-nebula": "10.0.3"
   },
   "private": true
 }

@@ -883,15 +883,6 @@ importers:
 
   '@flywave/flywave-examples':
     dependencies:
-      '@flywave/flywave-atmosphere':
-        specifier: workspace:*
-        version: link:../flywave-atmosphere
-      '@flywave/flywave-draw-controls':
-        specifier: workspace:*
-        version: link:../flywave-draw-controls
-      '@flywave/flywave-inspector':
-        specifier: workspace:*
-        version: link:../flywave-inspector
       '@flywave/flywave-react':
         specifier: workspace:^
         version: link:../flywave-react

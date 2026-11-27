@@ -80,7 +80,7 @@
    pnpm publish-packages
    ```
 
-> **注意**: 在执行发布命令前，请确保已设置 `NPM_TOKEN` 环境变量，并且只有 `@flywave/flywave.gl` 和 `@flywave/flywave-react` 会被发布，其他包已设置为私有。
+> **注意**: 在执行发布命令前，请确保已设置 `NPM_TOKEN` 环境变量，并且只有 `@flywave/flywave.gl` 会被发布，其他包已设置为私有。
 
 > **CI/CD 发布**: 在 CI/CD 环境中，项目还使用 `scripts/publish-packages.sh` 脚本来发布包，该脚本会执行 `pnpm publish -r --access public --tag alpha` 命令。
 
