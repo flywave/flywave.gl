@@ -50,10 +50,10 @@ const logger = LoggerManager.instance.create("flywave-examples/gltf-ao-tree");
 // bench). alt 2 keeps the slab just above the water.
 const ANCHOR = { lat: 37.40, lng: 122.60, alt: 2 };
 
-/** Sponza (glTF-Sample-Assets build) packed into one self-contained GLB. */
-const MODEL_URL = "/Xbot.glb";
+/** Customs building from the freight-yard-twin project (customer asset). */
+const MODEL_URL = "/customs-building.glb";
 /** Auto-fit target for the model's longest dimension (m). */
-const MODEL_TARGET_SIZE = 6;
+const MODEL_TARGET_SIZE = 30;
 /** Slab-top height in group-local z (slab spans z ∈ [0, 1]). */
 const SLAB_TOP_Z = 1;
 
@@ -67,30 +67,20 @@ const SLAB_TOP_Z = 1;
  * Auto-fit scales the longest dimension to MODEL_TARGET_SIZE and seats the
  * model's bounding-box bottom on the slab.
  *
- * NOTE: the local Sponza copy (resources/sponza) is incomplete — 15 of its
- * 69 textures are missing on disk — so the bench uses the self-contained
- * DamagedHelmet instead. loadGLTF also cannot serve external-resource .gltf
- * files (no resourcePath is forwarded to GLTFLoader.parse), which another
- * reason to prefer the packed GLB here.
+ * NOTE: the local Sponza copy (resources/sponza) has corrupted geometry
+ * (215k non-finite floats) — dropped. loadGLTF also cannot serve
+ * external-resource .gltf files (no resourcePath is forwarded to
+ * GLTFLoader.parse), so packed self-contained GLBs are the supported input.
  */
 async function loadBenchModel(): Promise<Group | undefined> {
     try {
         const gltf = await loadGLTF(MODEL_URL, GLTFLoader);
         const processed = postProcessGLTF(gltf);
         const { scene } = createThreeSceneFromGLTF(processed);
-        // 白膜（clay）：所有 mesh 共享一份纯白 AoStandardMaterial——AO 是纯
-        // 几何遮蔽效果，贴图模型上读不出暗带；白膜 + Sponza 的密集建筑细节
-        // （拱廊/立柱/檐口）让接触遮蔽一目了然。共享单材质 = 单管线。
-        const clay = new AoStandardMaterial({
-            color: new Color(0xffffff),
-            roughness: 0.85,
-            metalness: 0,
-            side: THREE.DoubleSide
-        });
+        // 按客户原样加载（保留模型自带材质）——复现 customer app 的渲染状态。
         scene.traverse(object => {
             const mesh = object as Mesh;
             if (mesh.isMesh === true) {
-                mesh.material = clay;
                 mesh.castShadow = true;
                 mesh.receiveShadow = true;
                 // This Sponza copy carries ~192 corrupted vertices in one
@@ -157,8 +147,8 @@ async function loadBenchModel(): Promise<Group | undefined> {
         // white boxes, drop the bounding-box bottom onto the slab top.
         const fitted = new Box3().setFromObject(wrap);
         const center = fitted.getCenter(new Vector3());
-        wrap.position.x += 0 - center.x;
-        wrap.position.y += -4 - center.y;
+        wrap.position.x += -2 - center.x;
+        wrap.position.y += -10 - center.y;
         wrap.position.z += SLAB_TOP_Z - fitted.min.z;
         return wrap;
     } catch (error) {
