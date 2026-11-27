@@ -38,10 +38,10 @@
   },
   "license": "Apache-2.0",
   "dependencies": {
-    "ktx-parse": "^1.1.0",
-    "gaussian-splat-lite": "^1.8.1",
     "@flywave/flywave-draco": "workspace:*",
-    "@flywave/flywave-utils": "workspace:*"
+    "@flywave/flywave-utils": "workspace:*",
+    "gaussian-splat-lite": "^1.8.1",
+    "ktx-parse": "^1.1.0"
   },
   "devDependencies": {
     "@types/chai": "catalog:",

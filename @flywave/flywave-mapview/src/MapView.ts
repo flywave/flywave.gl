@@ -3629,6 +3629,32 @@ export class MapView extends EventDispatcher {
             intensity: 1,
             debug: 0
         };
+        this.mapRenderingManager.ssao = {
+            enabled: false,
+            applyMode: "material",
+            radius: 8,
+            intensity: 1,
+            bias: 0.025,
+            samples: 16,
+            blurSharpness: 2,
+            resolutionScale: 0.5,
+            fadeStart: 2000,
+            fadeEnd: 6000
+        };
+        this.mapRenderingManager.sharpen = {
+            enabled: false,
+            amount: 0.3
+        };
+        this.mapRenderingManager.screenSpaceShadow = {
+            enabled: false,
+            maxRayDistance: 120,
+            thickness: 1.5,
+            samples: 12,
+            intensity: 0.8,
+            fadeStart: 2000,
+            fadeEnd: 6000,
+            debug: 0
+        };
 
         if (this.m_postEffects !== undefined) {
             if (this.m_postEffects.bloom !== undefined) {
@@ -3674,6 +3700,18 @@ export class MapView extends EventDispatcher {
                 // Reflective surfaces register at runtime via
                 // addReflectiveObject/removeReflectiveObject (bloom style).
                 Object.assign(this.mapRenderingManager.ssr, this.m_postEffects.ssr);
+            }
+            if (this.m_postEffects.ssao !== undefined) {
+                Object.assign(this.mapRenderingManager.ssao, this.m_postEffects.ssao);
+            }
+            if (this.m_postEffects.sharpen !== undefined) {
+                Object.assign(this.mapRenderingManager.sharpen, this.m_postEffects.sharpen);
+            }
+            if (this.m_postEffects.screenSpaceShadow !== undefined) {
+                Object.assign(
+                    this.mapRenderingManager.screenSpaceShadow,
+                    this.m_postEffects.screenSpaceShadow
+                );
             }
             if (this.m_postEffects.antialiasing !== undefined) {
                 this.mapRenderingManager.antialiasing = this.m_postEffects.antialiasing;

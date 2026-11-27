@@ -6,6 +6,8 @@ import * as THREE from "three/webgpu";
 /** Scratch for updateFogLights — avoids per-light Color allocation each frame. */
 const _fogLightColor = new THREE.Color();
 const _fogLightOffset = new THREE.Vector3();
+/** Scratch for the IBL factor target resize check. */
+const _ssaoIblSizeScratch = new THREE.Vector2();
 
 import type {
     type AerialPerspectiveNode,
@@ -20,20 +22,24 @@ import {
     agxPunchyToneMapping,
     cloudRender,
     convertToTexture,
+    depthToViewZ,
     dithering,
     lensFlare,
     shadowLength,
     smaaWrapped,
     temporalAntialias
 } from "@flywave/flywave-atmosphere";
+import { AoStandardMaterial } from "@flywave/flywave-materials";
 import {
     attribute,
     cameraProjectionMatrix,
     cameraViewMatrix,
+    clamp,
     depth,
     float,
     floor,
     Fn,
+    max,
     min,
     mod,
     modelViewMatrix,
@@ -44,16 +50,20 @@ import {
     pass,
     positionLocal,
     positionView,
+    screenCoordinate,
+    screenUV,
     select,
+    sub,
     texture,
     uniform,
     vec2,
     vec3,
     vec4,
-    velocity
+    viewportUV
 } from "three/tsl";
 import {
     type Renderer,
+    DataTexture,
     MeshBasicNodeMaterial,
     NodeMaterial,
     NodeUpdateType,
@@ -75,7 +85,13 @@ import {
     fogLight as fogLightEffect
 } from "./effects/fogLight";
 import { outline } from "./effects/outline";
+import {
+    createScreenSpaceShadowUniforms,
+    screenSpaceShadowEffect
+} from "./effects/screenSpaceShadow";
+import { type SSAONode, ssao } from "./effects/ssao";
 import { type SSRNode, ssr } from "./effects/ssr";
+import { createSharpenUniforms, sharpenEffect } from "./effects/sharpen";
 import { createVignetteUniforms, vignette } from "./effects/vignette";
 import {
     type TranslucentLayerEffect,
@@ -135,6 +151,32 @@ export class ViewRenderManager implements IViewRenderManager {
             intensity: 1,
             debug: 0
         },
+        ssao: {
+            enabled: false,
+            applyMode: "material",
+            // World-space meters; street-level views need ~5-10 m, aerial ~15 m.
+            radius: 8,
+            intensity: 1,
+            bias: 0.025,
+            samples: 16,
+            blurSharpness: 2,
+            resolutionScale: 0.5,
+            fadeStart: 2000,
+            fadeEnd: 6000
+        },
+        sharpen: {
+            enabled: false,
+            // Above ~0.7 halos appear on high-contrast edges.
+            amount: 0.3
+        },
+        screenSpaceShadow: {
+            enabled: false,
+            maxRayDistance: 120,
+            thickness: 1.5,
+            samples: 12,
+            intensity: 0.8,
+            debug: 0
+        },
         outline: {
             enabled: false,
             thickness: 2,
@@ -159,6 +201,18 @@ export class ViewRenderManager implements IViewRenderManager {
 
     private pipeline?: RenderPipeline;
     private passNode?: ReturnType<typeof pass>;
+    /**
+     * Per-frame camera velocity uniforms feeding the TAA velocity MRT (see
+     * `ensureCameraVelocity`). Persist across graph rebuilds so `previous`
+     * always refers to the truly previous rendered frame.
+     */
+    private m_cameraVelocity?: {
+        current: any;
+        previous: any;
+        node: any;
+        scratch: THREE.Matrix4;
+        initialized: boolean;
+    };
     private buildingColorPassNode?: ReturnType<typeof pass>;
     /** Outline-only mask pass (OUTLINE_LAYER_BIT objects, fresh depth buffer). */
     private outlineMaskPassNode?: ReturnType<typeof pass>;
@@ -173,6 +227,64 @@ export class ViewRenderManager implements IViewRenderManager {
             this.m_fogLightUniforms = createFogLightUniforms();
         }
         return this.m_fogLightUniforms;
+    }
+
+    /**
+     * Per-frame camera velocity feeding the TAA velocity MRT.
+     *
+     * The per-object velocity nodes (the atmosphere package's highpVelocity
+     * AND three r187's official `velocity`) update JS-side uniform pairs per
+     * rendered object; in the batched tile scene those updates desync from the
+     * per-object uniform uploads, and with a completely static camera the
+     * velocity MRT fills with garbage (~0.6 NDC), making the TAA reject its
+     * history every frame — the output degenerates to the raw jittered sample
+     * (whole-image jitter at rest, smeared lines in motion). Map geometry is
+     * static in world space, so the per-vertex reprojection offset is fully
+     * determined by the camera transform: feed current/previous
+     * view-projection matrices as ordinary FRAME-scoped uniforms and compute
+     * the offset in the vertex stage — no per-object state at all.
+     */
+    private ensureCameraVelocity(): any {
+        if (this.m_cameraVelocity == null) {
+            const current = uniform(new THREE.Matrix4());
+            const previous = uniform(new THREE.Matrix4());
+            const worldPos = modelWorldMatrix.mul(positionLocal);
+            const currentClip = current.mul(worldPos).toVertexStage();
+            const previousClip = previous.mul(worldPos).toVertexStage();
+            const node = sub(
+                currentClip.xyz.div(currentClip.w),
+                previousClip.xyz.div(previousClip.w)
+            );
+            this.m_cameraVelocity = {
+                current,
+                previous,
+                node,
+                scratch: new THREE.Matrix4(),
+                initialized: false
+            };
+        }
+        return this.m_cameraVelocity.node;
+    }
+
+    /**
+     * Advance the camera-velocity uniform pair once per rendered frame. Must
+     * run BEFORE the pipeline renders (the camera projection is still
+     * unjittered at that point — the TAA applies its jitter later, inside the
+     * pipeline's before-callback).
+     */
+    private updateCameraVelocity(camera: THREE.Camera): void {
+        const v = this.m_cameraVelocity;
+        if (v == null) return; // TAA never enabled → no velocity MRT
+        const vp = v.scratch.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+        if (!v.initialized) {
+            // First frame (or first after a reset): zero velocity.
+            v.previous.value.copy(vp);
+            v.current.value.copy(vp);
+            v.initialized = true;
+        } else {
+            v.previous.value.copy(v.current.value);
+            v.current.value.copy(vp);
+        }
     }
 
     /**
@@ -247,6 +359,47 @@ export class ViewRenderManager implements IViewRenderManager {
     private m_waitingForCsmCascades = false;
     private taaNode?: TemporalAntialiasNode;
     private ssrNode?: SSRNode;
+    /** SSAO node of the CURRENT graph build (see config.ssao; recreated per rebuild). */
+    private ssaoNode?: SSAONode;
+    /**
+     * Dedicated render target baking (AO × distance fade) for the material
+     * side of the SSAO application. Owned by the VRM and created once —
+     * SSAO node rebuilds only rewire the CONTENT node, so the texture object
+     * materials sample is stable across rebuilds and toggles (no destroyed
+     * texture submits, no bind-group churn).
+     *
+     * Why a fixed texture with a content switch instead of swapping
+     * `ssaoFactorTextureNode.value` between the placeholder and the live
+     * target: the value swap rebinds neither reliably nor at all — in r187 a
+     * static scene never refreshes the material bind groups after the swap,
+     * so materials kept sampling the neutral white placeholder while the new
+     * target already rendered real AO (measured: target readback all-black,
+     * pixel delta ON/OFF ≈ noise). Rendering INTO one texture and switching
+     * its content via the `m_ssaoIblOn` uniform (AO chain × on + (1-on)) is
+     * binding-free: ON → the target holds the AO factor, OFF/post → it
+     * holds neutral white and every material's multiply is a no-op.
+     */
+    private m_ssaoIblTarget?: THREE.RenderTarget;
+    /** Content switch of the IBL factor target: 1 = bake the AO chain, 0 = neutral white. */
+    private readonly m_ssaoIblOn = uniform(0);
+    private readonly m_ssaoIblMaterial = new THREE.NodeMaterial();
+    private readonly m_ssaoIblQuad = new THREE.QuadMesh(this.m_ssaoIblMaterial);
+    // (typed loose — file is @ts-nocheck)
+    private m_ssaoIblRendererState?: any;
+    /**
+     * Retired SSAO nodes awaiting disposal. Since the universal IBL
+     * application, materials sample the SSAO render target directly: a node
+     * replaced during a rebuild may still be referenced by submits that were
+     * encoded before the replacement and flush asynchronously — destroying
+     * it immediately fails those submits ("Destroyed texture ... used in a
+     * submit", thousands per slider drag). Parked nodes are disposed only
+     * after a delay well beyond any in-flight window.
+     */
+    private m_ssaoGraveyard: { node: SSAONode; at: number }[] = [];
+    private m_ssaoGraveyardTimer?: ReturnType<typeof setInterval>;
+    /** Distance-fade uniform slots of the current SSAO composite (with ssaoNode). */
+    private m_ssaoFadeStart?: ReturnType<typeof uniform<"float">>;
+    private m_ssaoFadeEnd?: ReturnType<typeof uniform<"float">>;
     /**
      * Bloom pass of the CURRENT graph build. The node itself is rebuilt with
      * the graph, but strength/radius/threshold are uniforms — the handle lets
@@ -257,6 +410,33 @@ export class ViewRenderManager implements IViewRenderManager {
     /** Uniform slots reused across graph rebuilds (see applyUniformParams). */
     private readonly m_vignetteUniforms = createVignetteUniforms();
     private readonly m_colorGradingUniforms = createColorGradingUniforms();
+    private readonly m_sharpenUniforms = createSharpenUniforms();
+    /**
+     * Screen-space shadow slots. `sunDirection` is written per frame by
+     * AtmosphereSystem (the atmosphere context's ECEF sun direction); the
+     * rest mirror `config.screenSpaceShadow`.
+     */
+    readonly screenSpaceShadowUniforms = createScreenSpaceShadowUniforms();
+    /**
+     * STABLE TextureNode consumed by AO-aware materials
+     * (AoStandardMaterial.aoFactorNode): 1×1 white placeholder until the SSAO
+     * node exists, then `.value` tracks the SSAO render target across graph
+     * rebuilds (texture-node value swap rebinds without a rebuild — same
+     * mechanism as the LUT swap).
+     */
+    // EXPLICIT screenUV: without it the node is created uv-less (updateMatrix
+    // = true) and, once multiplied into the IBL inside the radiance context,
+    // inherits that context's getUV — a vec3 direction — which
+    // getTransformedUV turns into vec3(vec3uv, 1): four components into
+    // vec3(), failing every lighting graph build (6 errors per boot).
+    // screenUV is also the CORRECT uv for a screen-space AO factor.
+    readonly ssaoFactorTextureNode = texture(this.m_ssaoPlaceholderTexture, screenUV);
+    /** 1×1 white placeholder the factor node falls back to when SSAO is off. */
+    private readonly m_ssaoPlaceholderTexture = new THREE.DataTexture(
+        new Uint8Array([255, 255, 255, 255]),
+        1,
+        1
+    );
     private _smaaNode?: ReturnType<typeof smaa>;
     private readonly scene?: THREE.Scene;
     private camera?: THREE.Camera;
@@ -345,7 +525,18 @@ export class ViewRenderManager implements IViewRenderManager {
         return this.m_cloudNode;
     }
 
-    constructor(private readonly renderer: Renderer) {}
+    constructor(private readonly renderer: Renderer) {
+        // Engine-wide material-mode SSAO: route the stable factor node into
+        // AoStandardMaterial's NATIVE aoNode channel (three's
+        // setupAmbientOcclusion → context.ambientOcclusion → multiplied onto
+        // the indirect sky/IBL terms by PhysicalLightingModel). One static
+        // assignment covers every AoStandardMaterial created afterwards —
+        // glTF loaders included — with zero per-material wiring. In post
+        // mode the factor texture stays the neutral white placeholder, so
+        // the ambient multiply is a no-op and the two apply modes never
+        // double-darken.
+        AoStandardMaterial.globalAoNode = this.ssaoFactorTextureNode.r;
+    }
 
     private buildNodeGraph(scene: THREE.Scene, camera: THREE.Camera): void {
         this.pipeline?.dispose();
@@ -355,6 +546,7 @@ export class ViewRenderManager implements IViewRenderManager {
         const taaEnabled = this.config.antialiasing === "taa";
         const bloomEnabled = this.config.bloom.enabled;
         const ssrEnabled = this.config.ssr.enabled;
+        const ssaoEnabled = this.config.ssao.enabled;
         const outlineEnabled =
             this.config.outline.enabled &&
             (this.outlineObjects.size > 0 || this.config.outline.keepPassAlive === true);
@@ -393,14 +585,19 @@ export class ViewRenderManager implements IViewRenderManager {
         const WORLD_TO_UNIT = 0.001;
 
         const mrtEntries: Record<string, unknown> = { output };
-        // three r187's official velocity node — the same source three's own
-        // TRAA consumes. It copies the previous-frame matrices into fixed
-        // uniform instances (no `.value` re-pointing like the atmosphere
-        // package's highpVelocity, which desyncs from per-object uniform
-        // uploads in the batched tile scene and fills the MRT with
-        // cross-object garbage) and reads the CURRENT transform from the
-        // renderer-maintained `modelViewMatrix`.
-        if (taaEnabled) mrtEntries.velocity = velocity;
+        // TAA velocity source. The per-object velocity nodes (the atmosphere
+        // package's highpVelocity AND three r187's official `velocity`) both
+        // desync from per-object uniform uploads in the batched tile scene:
+        // with a completely static camera the velocity MRT fills with
+        // cross-object garbage (uniform ~0.6 NDC — reproducible by rendering
+        // the velocity texture to screen), the TAA then rejects its history
+        // every frame and the output degenerates to the raw jittered sample
+        // (whole-image jitter on a static map). Map geometry is static in
+        // world space, so the per-vertex reprojection offset is fully
+        // determined by the camera transform — feed current/previous
+        // view-projection matrices as FRAME-scoped uniforms instead
+        // (`ensureCameraVelocity`), which measures exactly zero at rest.
+        if (taaEnabled) mrtEntries.velocity = this.ensureCameraVelocity();
         if (bloomEnabled) mrtEntries.bloomIntensity = float(0);
         if (ssrEnabled) {
             // SSR reflectivity mask: default vec4(0) = NOT reflective (the
@@ -408,6 +605,14 @@ export class ViewRenderManager implements IViewRenderManager {
             // materials override this entry through their own mrtNode (see
             // MapRenderingManager.addReflectiveObject).
             mrtEntries.ssrData = vec4(0);
+        }
+        if (ssaoEnabled) {
+            // View-space normals for the SSAO disk sampling. The pass render
+            // target is HalfFloat, so negative components survive unclamped
+            // (same reason viewZUnit can store negative view z). Materials
+            // with their own mrtNode keep this entry: three merges the
+            // renderer-level and material-level MRTs by name (mrt.merge).
+            mrtEntries.normal = normalView;
         }
         if (aerialEnabled && hasGodRays) {
             mrtEntries.viewZUnit = positionView.z.mul(WORLD_TO_UNIT);
@@ -484,6 +689,7 @@ export class ViewRenderManager implements IViewRenderManager {
         const sceneSamples =
             this.config.antialiasing === "taa" ||
             ssrEnabled ||
+            ssaoEnabled ||
             (outlineEnabled && outlineNeedsSceneDepth) ||
             ghostEnabled
                 ? 0
@@ -549,6 +755,135 @@ export class ViewRenderManager implements IViewRenderManager {
             // applyUniformParams), no consumer may touch a disposed node.
             this.ssrNode.dispose();
             this.ssrNode = undefined;
+        }
+
+        // SSAO multiplies the lit scene color BEFORE clouds/aerial/tonemap:
+        // it is a geometry-domain signal, not a grade. three's SSAONode is
+        // reversed-depth aware end-to-end (isBackgroundDepth's `<= 0` branch,
+        // getViewPosition's clip-z path and depthAwareBlur's
+        // perspectiveDepthToViewZ all read the renderer's reversedDepthBuffer
+        // flag), so the raw scene depth feeds it directly. Like every depth
+        // consumer it forces single-sampled scene passes (sceneSamples above).
+        if (ssaoEnabled) {
+            const previousNode = this.ssaoNode;
+            this.ssaoNode = ssao(depthNode, this.passNode.getTextureNode("normal"), camera);
+            // Seed every param at CREATION: applyUniformParams has already run
+            // by the time the rebuilt graph lands (it fires inside the sync
+            // that flipped `enabled`), so without this the node renders with
+            // three's defaults (radius 0.5 m) until the next config edit.
+            this.ssaoNode.radius.value = this.config.ssao.radius;
+            this.ssaoNode.intensity.value = this.config.ssao.intensity;
+            this.ssaoNode.bias.value = this.config.ssao.bias;
+            this.ssaoNode.samples.value = this.config.ssao.samples;
+            this.ssaoNode.blurSharpness.value = this.config.ssao.blurSharpness;
+            this.ssaoNode.resolutionScale = this.config.ssao.resolutionScale;
+            this.ssaoNode.blurEnabled = true;
+            // The OLD render target must outlive in-flight submits: park the
+            // old node and dispose it after a safe delay.
+            if (previousNode != null) {
+                this.parkSSAONode(previousNode);
+            }
+
+            // Distance fade (UE-style). three's disk sampler has no per-sample
+            // depth rejection: on far, grazing terrain the view-plane disk
+            // strides whole depth bands and self-occlusion turns into banded
+            // false-occlusion stripes. Fade the AO to neutral with view
+            // distance so contact darkening stays near the camera and the far
+            // field reads clean. Depth read follows the backend convention
+            // (fogLight's): WebGPU resolves .load(screenCoordinate), WebGL
+            // needs texel-center UV sampling.
+            this.m_ssaoFadeStart = uniform(this.config.ssao.fadeStart);
+            this.m_ssaoFadeEnd = uniform(this.config.ssao.fadeEnd);
+            const fadeSpan = max(this.m_ssaoFadeEnd.sub(this.m_ssaoFadeStart), 1).toConst();
+            const depthSize = depthNode.size();
+            const depthUv = viewportUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
+            const fadeDepth = (
+                webglBackend ? depthNode.sample(depthUv) : depthNode.load(screenCoordinate)
+            ).r;
+            const viewDistance = depthToViewZ(fadeDepth, camera).abs();
+            const aoFade = clamp(
+                this.m_ssaoFadeEnd.sub(viewDistance).div(fadeSpan),
+                0,
+                1
+            ).toConst();
+            // Reference the CONTAINER node's output (.r), NOT getTextureNode():
+            // getTextureNode() returns the inner texture node only — the SSAO
+            // container itself never enters the graph, its per-frame
+            // updateBefore (which renders the AO with radius/intensity) is
+            // never dispatched, and the output freezes regardless of the
+            // uniforms. three's own SSAO demo wires `aoPass.r` for exactly
+            // this reason.
+            const aoFactor = this.ssaoNode
+                .r
+                .mul(aoFade)
+                .add(aoFade.oneMinus())
+                .toConst();
+            // "post": multiply the whole frame color (darkens sunlit faces
+            // too — the physically-wrong-but-universal route). The IBL factor
+            // target bakes neutral white (m_ssaoIblOn = 0): post already owns
+            // the whole-frame application and a second per-material
+            // application would double-darken the indirect term.
+            //
+            // "material": bake (AO × distance fade) into the DEDICATED
+            // render target owned by the VRM, and let every material's native
+            // aoNode channel sample THAT (via ssaoFactorTextureNode →
+            // context.ambientOcclusion → indirect diffuse + specular). The
+            // indirection exists because:
+            // 1. the SSAO node's own render target is destroyed/recreated
+            //    with the node (and on resolution changes) — a live material
+            //    sampling it produced "Destroyed texture used in a submit"
+            //    floods;
+            // 2. the fade samples the scene depth texture — legal in this
+            //    RT pass, illegal inside scene material graphs (WebGPU depth
+            //    usage sync-scope conflict).
+            // The baked content switches through m_ssaoIblOn (× on + 1-on):
+            // ON → AO chain, OFF → neutral white. The texture OBJECT never
+            // changes, so material bind groups never need a rebinding (the
+            // value-swap route silently kept materials on the placeholder —
+            // see the field comment).
+            if (this.config.ssao.applyMode === "post") {
+                outputNode = outputNode.mul(aoFactor);
+                this.m_ssaoIblOn.value = 0;
+                this.ensureSsaoIblTarget(aoFactor);
+            } else {
+                this.m_ssaoIblOn.value = 1;
+                this.ensureSsaoIblTarget(aoFactor);
+            }
+        } else if (this.ssaoNode != null) {
+            // Same stale-handle rule as the SSR node above. Neutralize the
+            // factor target BEFORE parking the old node: materials keep
+            // sampling the persistent factor texture in submits that are
+            // already encoded — its content must flip to white while the
+            // SSAO chain disappears.
+            const previousNode = this.ssaoNode;
+            this.ssaoNode = undefined;
+            this.m_ssaoFadeStart = undefined;
+            this.m_ssaoFadeEnd = undefined;
+            this.m_ssaoIblOn.value = 0;
+            // Content = plain white constant, referencing NOTHING from the
+            // dying graph — the parked node can then be reaped safely.
+            const white = vec4(1, 1, 1, 1);
+            if (this.m_ssaoIblMaterial.fragmentNode !== white) {
+                this.m_ssaoIblMaterial.fragmentNode = white;
+                this.m_ssaoIblMaterial.needsUpdate = true;
+            }
+            this.parkSSAONode(previousNode);
+        }
+
+        // Screen-space directional (sun) shadow — the resolution floor under
+        // the cascaded shadow map (bias gaps, small/off-map casters).
+        // Omnidirectional SSAO above and this directional term together are
+        // the near-field grounding pair. Requires the atmosphere sun (the CSM
+        // node's presence is the proxy); its per-frame sun direction arrives
+        // through AtmosphereSystem writing `screenSpaceShadowUniforms`.
+        const sshEnabled = this.config.screenSpaceShadow.enabled && this.csmShadowNode != null;
+        if (sshEnabled) {
+            const shadow = screenSpaceShadowEffect(
+                depthNode,
+                camera,
+                this.screenSpaceShadowUniforms
+            );
+            outputNode = outputNode.mul(shadow);
         }
 
         // Clouds first (matches reference EffectComposer order: Clouds before
@@ -658,6 +993,13 @@ export class ViewRenderManager implements IViewRenderManager {
             finalNode = smaaNode;
         } else {
             this._smaaNode = null;
+        }
+
+        // Unsharp-mask sharpening AFTER the AA stage — its whole point is to
+        // restore the crispness AA softens. Neighbour taps need a texture, so
+        // the chain materializes through convertToTexture when AA is off.
+        if (this.config.sharpen.enabled) {
+            finalNode = sharpenEffect(convertToTexture(finalNode), this.m_sharpenUniforms);
         }
 
         if (outlineEnabled) {
@@ -829,6 +1171,15 @@ export class ViewRenderManager implements IViewRenderManager {
             this.buildNodeGraph(scene, camera);
         }
 
+        // Screen-space shadow sun direction, world → view. Done per frame on
+        // the CPU because cameraViewMatrix inside the final composite resolves
+        // against the output quad camera, not the scene camera.
+        if (this.config.screenSpaceShadow.enabled) {
+            this.screenSpaceShadowUniforms.sunDirectionView.value
+                .copy(this.screenSpaceShadowUniforms.sunDirection.value)
+                .transformDirection(camera.matrixWorldInverse);
+        }
+
         // Update sun direction for building color override material
         if (this._sunDir != null) {
             const atmoLight = scene.getObjectByProperty("type", "AtmosphereLight") as
@@ -850,6 +1201,26 @@ export class ViewRenderManager implements IViewRenderManager {
             this.cameraNearFar.near = camera.near;
             this.cameraNearFar.far = camera.far;
         }
+
+        // Per-frame TAA camera velocity — must run before the pipeline applies
+        // its jitter (the camera projection is still unjittered here).
+        this.updateCameraVelocity(camera);
+
+        // Manual drive for the SSAO chain: in material mode the SSAO node's
+        // output reaches materials only through the persistent IBL factor
+        // target, which puts NEITHER the SSAO node NOR the factor target
+        // into the dispatched graph — three's per-frame update never runs
+        // them. In post mode the composite references the SSAO output, but
+        // its dispatch proved unreliable in our on-demand loop as well.
+        // Drive the SSAO node explicitly in both modes, then bake the factor
+        // target (AO chain in material mode, neutral white in post mode —
+        // the m_ssaoIblOn uniform decides) before anything samples it.
+        // They read the scene depth of the previous frame (1-frame lag,
+        // invisible for a contact effect).
+        if (this.ssaoNode != null && this.config.ssao.enabled) {
+            this.ssaoNode.updateBefore({ renderer: this.renderer });
+        }
+        this.renderSsaoIblTarget();
 
         this.pipeline.render();
 
@@ -937,6 +1308,8 @@ export class ViewRenderManager implements IViewRenderManager {
         this.m_bloomNode = undefined;
         this.ssrNode?.dispose();
         this.ssrNode = undefined;
+        this.ssaoNode?.dispose();
+        this.ssaoNode = undefined;
         this.m_lutController?.dispose();
         this.m_lutController = undefined;
         this.m_appliedLutUrl = undefined;
@@ -972,6 +1345,90 @@ export class ViewRenderManager implements IViewRenderManager {
      * rebuilt graph re-reads the same config; writing the old nodes is a
      * harmless no-op for the frame that is about to be replaced).
      */
+    /**
+     * Park a replaced SSAO node: keep it (and its render targets) alive past
+     * the in-flight submit window, then dispose on a timer. Capped at 6
+     * parked nodes — beyond that the oldest is disposed immediately (a drag
+     * across a slider produces rebuilds faster than the reap interval, and
+     * the oldest parked node is guaranteed stale by then).
+     */
+    private parkSSAONode(node: SSAONode): void {
+        this.m_ssaoGraveyard.push({ node, at: Date.now() });
+        while (this.m_ssaoGraveyard.length > 6) {
+            const evicted = this.m_ssaoGraveyard.shift();
+            evicted.node.dispose();
+        }
+        if (this.m_ssaoGraveyardTimer == null) {
+            this.m_ssaoGraveyardTimer = setInterval(() => this.reapSSAOGraveyard(), 2000);
+        }
+    }
+
+    private reapSSAOGraveyard(): void {
+        const now = Date.now();
+        this.m_ssaoGraveyard = this.m_ssaoGraveyard.filter(entry => {
+            if (now - entry.at >= 4000) {
+                entry.node.dispose();
+                return false;
+            }
+            return true;
+        });
+        if (this.m_ssaoGraveyard.length === 0 && this.m_ssaoGraveyardTimer != null) {
+            clearInterval(this.m_ssaoGraveyardTimer);
+            this.m_ssaoGraveyardTimer = undefined;
+        }
+    }
+
+    /**
+     * Create-or-refresh the persistent IBL factor target. The TEXTURE is
+     * adopted by `ssaoFactorTextureNode` exactly once and never swapped (see
+     * the field comment for why the value-swap route was abandoned); a graph
+     * rebuild only re-points the CONTENT node at the new build's faded-AO
+     * chain (the previous build's chain is parked/disposed and must not be
+     * rendered from).
+     */
+    private ensureSsaoIblTarget(aoChain: unknown): void {
+        if (this.m_ssaoIblTarget == null) {
+            this.m_ssaoIblTarget = new THREE.RenderTarget(1, 1, {
+                depthBuffer: false,
+                type: THREE.HalfFloatType
+            });
+            this.m_ssaoIblTarget.texture.name = "SSAO.IBLFactor";
+            this.ssaoFactorTextureNode.value = this.m_ssaoIblTarget.texture;
+        }
+        // × on + (1-on): on=1 bakes the AO chain, on=0 bakes neutral white —
+        // the mode/toggle switch is a uniform write, not a graph rebuild.
+        const chain = (aoChain as { mul: (v: unknown) => unknown })
+            .mul(this.m_ssaoIblOn)
+            .add(this.m_ssaoIblOn.oneMinus()) as THREE.Node;
+        if (this.m_ssaoIblMaterial.fragmentNode !== chain) {
+            this.m_ssaoIblMaterial.fragmentNode = chain;
+            this.m_ssaoIblMaterial.needsUpdate = true;
+        }
+    }
+
+    /**
+     * Bake the current factor content into the persistent IBL target. Driven
+     * manually in render() (see the drive comment there), like the SSAO node
+     * itself — nothing in the dispatched graph updates it.
+     */
+    private renderSsaoIblTarget(): void {
+        const rt = this.m_ssaoIblTarget;
+        if (rt == null) {
+            return;
+        }
+        const size = this.renderer.getDrawingBufferSize(_ssaoIblSizeScratch);
+        if (rt.width !== size.width || rt.height !== size.height) {
+            rt.setSize(size.width, size.height);
+        }
+        this.m_ssaoIblRendererState = THREE.RendererUtils.resetRendererState(
+            this.renderer,
+            this.m_ssaoIblRendererState
+        );
+        this.renderer.setRenderTarget(rt);
+        this.m_ssaoIblQuad.render(this.renderer);
+        THREE.RendererUtils.restoreRendererState(this.renderer, this.m_ssaoIblRendererState);
+    }
+
     applyUniformParams(): void {
         if (this.m_bloomNode != null) {
             this.m_bloomNode.strength.value = this.config.bloom.intensity;
@@ -981,6 +1438,8 @@ export class ViewRenderManager implements IViewRenderManager {
 
         this.m_vignetteUniforms.offset.value = this.config.vignette.offset;
         this.m_vignetteUniforms.darkness.value = this.config.vignette.darkness;
+
+        this.m_sharpenUniforms.amount.value = this.config.sharpen.amount;
 
         // `hueSaturation` has no hue term in the shader (only saturation is
         // applied), so there is nothing to write for `config.hueSaturation.hue`.
@@ -997,6 +1456,31 @@ export class ViewRenderManager implements IViewRenderManager {
         // Recreated per rebuild, all params are uniforms (resolution changes
         // are applied by its own updateBefore sizing).
         this.ssrNode?.setConfig(this.config.ssr);
+
+        if (this.ssaoNode != null) {
+            this.ssaoNode.radius.value = this.config.ssao.radius;
+            this.ssaoNode.intensity.value = this.config.ssao.intensity;
+            this.ssaoNode.bias.value = this.config.ssao.bias;
+            this.ssaoNode.samples.value = this.config.ssao.samples;
+            this.ssaoNode.blurSharpness.value = this.config.ssao.blurSharpness;
+            // JS-side props (blurEnabled gates the two blur quad passes;
+            // resolutionScale feeds setSize on the next frame) — no rebuild.
+            this.ssaoNode.resolutionScale = this.config.ssao.resolutionScale;
+            this.m_ssaoFadeStart!.value = this.config.ssao.fadeStart;
+            this.m_ssaoFadeEnd!.value = this.config.ssao.fadeEnd;
+        }
+
+        {
+            const u = this.config.screenSpaceShadow;
+            const su = this.screenSpaceShadowUniforms;
+            su.maxRayDistance.value = u.maxRayDistance;
+            su.thickness.value = u.thickness;
+            su.samples.value = u.samples;
+            su.intensity.value = u.intensity;
+            su.fadeStart.value = u.fadeStart;
+            su.fadeEnd.value = u.fadeEnd;
+            su.debug.value = u.debug;
+        }
     }
 
     getColorTexture(): THREE.Texture | null {

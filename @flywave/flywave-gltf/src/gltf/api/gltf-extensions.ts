@@ -57,6 +57,7 @@ export const EXTENSIONS: GLTFExtensionPlugin[] = [
     EXT_texture_webp,
     // Basisu should come after webp, we want basisu to be preferred if both are provided
     KHR_texture_basisu,
+    EXT_meshopt_compression,
     KHR_draco_mesh_compression,
     KHR_lights_punctual,
     KHR_materials_unlit,

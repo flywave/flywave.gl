@@ -18,6 +18,15 @@ export interface PostEffects {
     fogLight?: IFogLightEffect;
     /** Screen-space reflections; reflective surfaces are tagged per object. */
     ssr?: ISSREffect;
+    /** Screen-space ambient occlusion (contact darkening in creases/corners). */
+    ssao?: ISSAOEffect;
+    /** Unsharp-mask sharpening applied after anti-aliasing (crisp imagery/text). */
+    sharpen?: ISharpenEffect;
+    /**
+     * Screen-space directional (sun) shadow — the resolution floor under the
+     * cascaded shadow map. Requires the atmosphere sun.
+     */
+    screenSpaceShadow?: IScreenSpaceShadowEffect;
     /**
      * Anti-aliasing strategy selector (mutually exclusive). Replaces the
      * legacy `taa?: boolean` field; `taa: true` is still accepted as a
@@ -184,6 +193,91 @@ export interface ISSREffect {
      * 2 — the unpacked view-space surface normal, remapped to RGB.
      */
     debug?: number;
+}
+
+/**
+ * Screen-space ambient occlusion (SSAO). Darkens contact areas and creases
+ * (pillar/ground junctions, building bases, gully lines) using three's
+ * SSAONode: a per-pixel rotated Vogel disk over the scene depth plus a
+ * depth-aware blur denoiser. Enabling it switches the scene pass to
+ * single-sampled (it consumes scene depth), which trades MSAA for the AO
+ * signal — pair it with TAA/SMAA for anti-aliasing.
+ */
+/**
+ * Unsharp-mask sharpening applied AFTER the anti-aliasing stage (taa/smaa)
+ * and before outlines: a 5-tap laplacian at screen resolution that restores
+ * the crispness AA softens on imagery, text and building edges. `amount` is
+ * the mix of (center − blurred) added back; 0.25–0.5 is the useful range,
+ * above ~0.7 halos appear on high-contrast edges.
+ */
+export interface ISharpenEffect {
+    /** Toggling rebuilds the render pipeline once. */
+    enabled: boolean;
+    /** Sharpening strength (center-minus-cross mix). Defaults to 0.3. */
+    amount?: number;
+}
+
+/**
+ * Screen-space directional shadow (UE5 `ScreenSpaceShadowRayCast.ush`
+ * family). From each pixel the sun ray is marched in screen space and scene
+ * depth is tested along the way, producing the tight dark lines at contact
+ * points that the cascaded shadow map's bias/resolution leaves open. Runs
+ * inline in the composite; cost scales with `samples`.
+ */
+export interface IScreenSpaceShadowEffect {
+    /** Toggling rebuilds the render pipeline once. */
+    enabled: boolean;
+    /** March reach along the sun ray in meters. Defaults to 120. */
+    maxRayDistance?: number;
+    /** View-space thickness shell for hit acceptance, meters. Defaults to 1.5. */
+    thickness?: number;
+    /** March step count (8–24). Defaults to 12. */
+    samples?: number;
+    /** Shadow strength 0-1. Defaults to 0.8. */
+    intensity?: number;
+    /**
+     * Distance fade (UE-style): view distance in meters where the shadow
+     * starts fading toward neutral (default 2000) and where it is fully gone
+     * (default 6000). Suppresses false-occlusion banding on far, grazing
+     * terrain.
+     */
+    fadeStart?: number;
+    fadeEnd?: number;
+    /** Debug visualization selector (0 off; 1 depth, 2 dir, 3 center, 4 occ, 5 vis). */
+    debug?: number;
+}
+
+export interface ISSAOEffect {
+    /** Toggling rebuilds the render pipeline once. */
+    enabled: boolean;
+    /**
+     * Where the AO factor is applied: "post" multiplies the whole frame
+     * color (default, works for every material); "material" exposes the SSAO
+     * texture via `viewRenderManager.ssaoFactorTextureNode` for
+     * AO-aware materials (AoStandardMaterial) that apply it to their indirect
+     * term only — the post multiply is skipped. Changing rebuilds once.
+     */
+    applyMode?: "post" | "material";
+    /** World-space occlusion gather radius in meters. Defaults to 8. */
+    radius?: number;
+    /** Occlusion strength multiplier. Defaults to 1. */
+    intensity?: number;
+    /** Angle bias suppressing self-occlusion on near-flat surfaces. Defaults to 0.025. */
+    bias?: number;
+    /** Vogel-disk sample count per pixel (8–32). Defaults to 16. */
+    samples?: number;
+    /** Blur edge-rejection strength relative to the AO radius. Defaults to 2. */
+    blurSharpness?: number;
+    /** AO pass resolution relative to the drawing buffer. Defaults to 0.5. */
+    resolutionScale?: number;
+    /**
+     * Distance fade (UE-style): view distance in meters where the AO starts
+     * fading toward neutral (default 2000) and where it is fully gone
+     * (default 6000). Keeps contact darkening near the camera and suppresses
+     * false-occlusion banding on far, grazing terrain.
+     */
+    fadeStart?: number;
+    fadeEnd?: number;
 }
 
 export interface ITranslucentLayerConfig {

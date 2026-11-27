@@ -3,8 +3,8 @@
 /**
  * Theme-level post-effects lab: the analytic grading stages of
  * `theme.postEffects` (vignette / brightnessContrast / hueSaturation / sepia)
- * side by side with the anti-aliasing selector (`none | taa | smaa`) and
- * screen-space reflections.
+ * side by side with the anti-aliasing selector (`none | taa | smaa`),
+ * screen-space reflections, and screen-space ambient occlusion.
  *
  * SSR is a per-object effect: the pass itself is switched on by
  * `postEffects.ssr`, but WHICH surfaces reflect is decided by
@@ -13,9 +13,11 @@
  * reflectivity mask into the scene pass MRT; the SSR pass reflects the
  * already-rendered frame onto those pixels (no second scene render).
  *
- * All controls go through `mapView.patchTheme`, i.e. exactly the same path a
- * theme JSON takes — no private APIs. Changing any switch rebuilds the
- * post-processing chain once, which is why the toggles are explicit.
+ * SSAO darkens contact areas between the pillars and the plaza/terrain
+ * (screen-space, world-space radius). Every folder goes through
+ * `mapView.patchTheme`, i.e. exactly the same path a theme JSON takes —
+ * no private APIs. Changing any switch rebuilds the post-processing chain
+ * once, which is why the toggles are explicit.
  */
 
 import {
@@ -58,10 +60,40 @@ const SSR_DEFAULTS = {
     debug: 0
 };
 
+/**
+ * SSAO starts on too: the pillar/plaza contact darkening is the AO showcase.
+ * fadeEnd silences false-occlusion banding on far terrain (distance fade).
+ */
+const SSAO_DEFAULTS = {
+    enabled: true,
+    radius: 8,
+    intensity: 1,
+    samples: 16,
+    resolutionScale: 0.5,
+    fadeStart: 2000,
+    fadeEnd: 6000
+};
+
+/** Post-AA sharpening starts on: imagery/text crispness is immediate. */
+const SHARPEN_DEFAULTS = {
+    enabled: true,
+    amount: 0.35
+};
+
 /** GUI state mirrored into the theme through {@link applyLabState}. */
 interface ILabState {
     antialiasing: "none" | "taa" | "smaa";
     ssr: { enabled: boolean; resolutionScale: number; intensity: number; debug: number };
+    ssao: {
+        enabled: boolean;
+        radius: number;
+        intensity: number;
+        samples: number;
+        resolutionScale: number;
+        fadeStart: number;
+        fadeEnd: number;
+    };
+    sharpen: { enabled: boolean; amount: number };
     vignette: { enabled: boolean; offset: number; darkness: number };
     brightnessContrast: { enabled: boolean; brightness: number; contrast: number };
     hueSaturation: { enabled: boolean; hue: number; saturation: number };
@@ -81,6 +113,8 @@ function buildTheme(): Theme {
         postEffects: {
             antialiasing: "smaa",
             ssr: { ...SSR_DEFAULTS },
+            ssao: { ...SSAO_DEFAULTS },
+            sharpen: { ...SHARPEN_DEFAULTS },
             vignette: { ...GRADING_DEFAULTS.vignette },
             brightnessContrast: { ...GRADING_DEFAULTS.brightnessContrast },
             hueSaturation: { ...GRADING_DEFAULTS.hueSaturation },
@@ -136,6 +170,8 @@ function applyLabState(mapView: MapView, state: ILabState): void {
         postEffects: {
             antialiasing: state.antialiasing,
             ssr: { ...state.ssr },
+            ssao: { ...state.ssao },
+            sharpen: { ...state.sharpen },
             vignette: { ...state.vignette },
             brightnessContrast: { ...state.brightnessContrast },
             hueSaturation: { ...state.hueSaturation },
@@ -150,6 +186,8 @@ function setupLabGui(mapView: MapView): void {
     const state: ILabState = {
         antialiasing: "smaa",
         ssr: { ...SSR_DEFAULTS },
+        ssao: { ...SSAO_DEFAULTS },
+        sharpen: { ...SHARPEN_DEFAULTS },
         vignette: { ...GRADING_DEFAULTS.vignette },
         brightnessContrast: { ...GRADING_DEFAULTS.brightnessContrast },
         hueSaturation: { ...GRADING_DEFAULTS.hueSaturation },
@@ -171,9 +209,23 @@ function setupLabGui(mapView: MapView): void {
         .onChange(apply);
     ssrFolder.open();
 
+    const ssaoFolder = gui.addFolder("SSAO");
+    ssaoFolder.add(state.ssao, "enabled").name("enabled").onChange(apply);
+    ssaoFolder.add(state.ssao, "radius", 2, 80, 1).name("radius (m)").onChange(apply);
+    ssaoFolder.add(state.ssao, "intensity", 0, 3, 0.05).name("intensity").onChange(apply);
+    ssaoFolder.add(state.ssao, "samples", 8, 32, 1).name("samples").onChange(apply);
+    ssaoFolder.add(state.ssao, "resolutionScale", 0.25, 1, 0.05).name("resolution").onChange(apply);
+    ssaoFolder.add(state.ssao, "fadeEnd", 1000, 20000, 500).name("fade end (m)").onChange(apply);
+    ssaoFolder.open();
+
     const aaFolder = gui.addFolder("Antialiasing");
     aaFolder.add(state, "antialiasing", ["none", "taa", "smaa"]).name("mode").onChange(apply);
     aaFolder.open();
+
+    const sharpenFolder = gui.addFolder("Sharpen (post-AA)");
+    sharpenFolder.add(state.sharpen, "enabled").name("enabled").onChange(apply);
+    sharpenFolder.add(state.sharpen, "amount", 0, 1, 0.01).name("amount").onChange(apply);
+    sharpenFolder.open();
 
     const vignetteFolder = gui.addFolder("Vignette");
     vignetteFolder.add(state.vignette, "enabled").onChange(apply);

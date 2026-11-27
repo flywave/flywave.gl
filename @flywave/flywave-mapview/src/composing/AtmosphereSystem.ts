@@ -71,23 +71,25 @@ export class AtmosphereSystem {
     private static readonly SHADOW_MINIMUM_DISTANCE = 20000;
 
     /**
-     * Faint sky fill so the night side of the globe keeps a natural (moonlit) look instead of
-     * going pitch black — the same role the ambient night light plays in other globe engines.
-     * The sun dominates the day side, so the fill is barely perceptible there.
-     */
-    private static readonly NIGHT_AMBIENT_INTENSITY = 0.4;
-
     private currentDate?: Date;
     private targetDate?: Date;
     private m_sunTimeTransitionDuration: number = 2000;
     private m_lastSunTimeUpdateMs: number = 0;
+    /** Current SkyEnvironmentNode instance (recreated on atmosphere enable). */
+    private m_skyEnvironmentNode?: { aoFactorTextureNode?: unknown };
+    /**
+     * The VRM's STABLE SSAO factor texture node (its `.value` swaps between a
+     * white placeholder and the live SSAO render target). Assigned to the
+     * sky environment node once — later value swaps are live in material
+     * graphs without any rebuild.
+     */
+    private m_envAOFactorNode?: unknown;
     private readonly m_celestialDirections: EarthCelestialDirections;
     private m_atmosphereContext?: AtmosphereContext;
     /** Guards async LUT rebuilds against superseded parameter changes. */
     private m_atmosphereRebuildGeneration = 0;
     private m_skyNode?: SkyNode;
     private m_atmosphereLight?: AtmosphereLight;
-    private m_nightAmbientLight?: THREE.HemisphereLight;
     private m_csmShadowNode?: CascadedShadowMapsNode;
     private m_atmosphereEnabled: boolean = true;
     private m_cloudsEnabled: boolean = false;
@@ -163,6 +165,14 @@ export class AtmosphereSystem {
 
         const lutNode = new AtmosphereLUTNode(baseParams);
         const context = new AtmosphereContext(baseParams, lutNode);
+        // LUT chunks compute one per rendered frame; under the on-demand loop
+        // a startup page can stop rendering after 1-2 frames and hold a black
+        // sky forever (nothing flags a new render once the loop goes idle).
+        // Each chunk completion schedules the next render until all four have
+        // landed, then the loop goes idle on a fully lit frame. Also covers
+        // rebuilds, where the same hold would freeze the frame on stale
+        // published tables.
+        lutNode.addEventListener("update", () => this.mapView.update());
         context.camera = this.mapView.camera;
         context._overrideCameraPositionECEF = this.mapView.camera.position;
         context.showGround = this.m_showGround;
@@ -277,14 +287,6 @@ export class AtmosphereSystem {
         this.m_csmShadowNode.fade = false;
         this.m_atmosphereLight.shadow.shadowNode = this.m_csmShadowNode;
 
-        // Night-side sky fill: a faint bluish hemisphere light keeps the unlit hemisphere
-        // readable (moonlit look) instead of rendering pure black.
-        this.m_nightAmbientLight = new THREE.HemisphereLight(
-            0x33455e,
-            0x0a0c10,
-            AtmosphereSystem.NIGHT_AMBIENT_INTENSITY
-        );
-
         this.mapView.ready.then(() => {
             const renderer = this.mapView.renderer as Renderer & {
                 contextNode?: { value: Record<string, unknown> };
@@ -360,11 +362,6 @@ export class AtmosphereSystem {
             this.m_atmosphereLight.layers.enable(TRANSLUCENT_LAYER_BIT);
             this.mapView.scene.add(this.m_atmosphereLight);
 
-            if (this.m_nightAmbientLight != null) {
-                this.m_nightAmbientLight.layers.enable(TRANSLUCENT_LAYER_BIT);
-                this.mapView.scene.add(this.m_nightAmbientLight);
-            }
-
             this.applyAtmosphereEnabled();
         });
     }
@@ -400,6 +397,35 @@ export class AtmosphereSystem {
             if (this.m_atmosphereLight != null) {
                 this.m_atmosphereLight.target.position.set(0, 0, 0);
                 this.m_atmosphereLight.target.updateMatrixWorld();
+            }
+
+            // Feed the screen-space shadow pass (the CSM proxy for "atmosphere
+            // sun present" gates its wiring); the scene frame is an ECEF
+            // translation, so the context's ECEF direction carries over.
+            const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
+            if (vrm?.screenSpaceShadowUniforms != null) {
+                const ecef = (
+                    this.m_atmosphereContext as unknown as {
+                        sunDirectionECEF?: { value?: THREE.Vector3 };
+                    }
+                ).sunDirectionECEF;
+                if (ecef?.value != null) {
+                    vrm.screenSpaceShadowUniforms.sunDirection.value.copy(ecef.value);
+                }
+            }
+
+            // Universal AO: hand the sky environment node the VRM's STABLE
+            // SSAO factor texture node, so every material's indirect light
+            // (terrain tiles, buildings, glTF) receives ambient occlusion
+            // without any per-material wiring. The VRM value-swaps the node's
+            // texture on SSAO enable/disable — live in built material graphs,
+            // identity-compared here so the assignment happens once.
+            if (vrm != null && this.m_envAOFactorNode !== vrm.ssaoFactorTextureNode) {
+                this.m_envAOFactorNode = vrm.ssaoFactorTextureNode;
+                const envNode = this.m_skyEnvironmentNode;
+                if (envNode != null) {
+                    envNode.aoFactorTextureNode = this.m_envAOFactorNode;
+                }
             }
         }
     }
@@ -734,7 +760,11 @@ export class AtmosphereSystem {
         this.m_lastSunTimeUpdateMs = now;
 
         const target = this.targetDate;
-        const duration = this.m_sunTimeTransitionDuration;
+        // ?? 2000: a lost duration (undefined) used to poison alpha into NaN,
+        // which constructed an Invalid Date that permanently stuck the
+        // transition (the completion check `NaN < 1` is never true) and NaN'd
+        // the whole atmosphere context — black scene after any sunTime change.
+        const duration = this.m_sunTimeTransitionDuration ?? 2000;
 
         if (duration <= 0) {
             this.currentDate = new Date(target.getTime());
@@ -778,7 +808,8 @@ export class AtmosphereSystem {
             return;
         }
 
-        const timeConstant = duration / 5;
+        // NaN/undefined-proof interpolation (duration guarded above).
+        const timeConstant = Math.max(duration, 1) / 5;
         const alpha = 1 - Math.exp(-deltaMs / timeConstant);
         const newTod = curTod + diff * alpha;
 
@@ -787,7 +818,7 @@ export class AtmosphereSystem {
             ((newTod % AtmosphereSystem.MS_PER_DAY) + AtmosphereSystem.MS_PER_DAY) %
             AtmosphereSystem.MS_PER_DAY;
         const totalSec = Math.floor(wrappedTod / 1000);
-        this.currentDate = new Date(
+        const constructed = new Date(
             target.getFullYear(),
             target.getMonth(),
             target.getDate(),
@@ -796,6 +827,16 @@ export class AtmosphereSystem {
             totalSec % 60,
             Math.round(wrappedTod % 1000)
         );
+        if (Number.isNaN(constructed.getTime())) {
+            // Self-heal: never let an invalid intermediate date latch the
+            // transition (Invalid's own getters return NaN, so the completion
+            // check below can never fire again once poisoned).
+            this.currentDate = new Date(target.getTime());
+            this.targetDate = undefined;
+            this.m_lastSunTimeUpdateMs = 0;
+            return;
+        }
+        this.currentDate = constructed;
     }
 
     private loadMoonTextures(): void {
@@ -963,8 +1004,14 @@ export class AtmosphereSystem {
             backgroundNode?: THREE.Scene["backgroundNode"];
             environmentNode?: THREE.Scene["environmentNode"];
         };
+        // Enabled side MUST also compare environmentNode: an environment-less
+        // but background-matching scene (detach, partial HMR reset) would
+        // early-return here forever and the SSAO material-mode factor (which
+        // rides scene.environmentNode → SkyEnvironmentNode) silently dies.
         const sceneNeedsUpdate = effective
-            ? scene.backgroundNode !== (this.m_skyNode as THREE.Scene["backgroundNode"])
+            ? scene.backgroundNode !== (this.m_skyNode as THREE.Scene["backgroundNode"]) ||
+              scene.environmentNode !==
+                  (this.m_skyEnvironmentNode as THREE.Scene["environmentNode"])
             : scene.backgroundNode != null || scene.environmentNode != null;
 
         if (!vrmChanged && !lightNeedsUpdate && !sceneNeedsUpdate) {
@@ -974,22 +1021,30 @@ export class AtmosphereSystem {
         if (lightNeedsUpdate && this.m_atmosphereLight != null) {
             this.m_atmosphereLight.visible = effective;
             this.m_atmosphereLight.castShadow = effective && this.mapView.shadowsEnabled;
-            // Without the atmosphere there is no sun; theme lights take over, so the night
-            // fill must not double up with them.
-            if (this.m_nightAmbientLight != null) {
-                this.m_nightAmbientLight.visible = effective;
-            }
         }
 
         if (sceneNeedsUpdate) {
             if (effective) {
                 scene.background = null;
                 scene.backgroundNode = this.m_skyNode as THREE.Scene["backgroundNode"];
-                scene.environmentNode =
-                    skyEnvironment() as unknown as THREE.Scene["environmentNode"];
+                const skyEnvNode = skyEnvironment() as unknown as {
+                    aoFactorTextureNode?: unknown;
+                } & THREE.Scene["environmentNode"];
+                // Re-attach the universal AO factor node. Wire it DIRECTLY
+                // from the VRM's stable texture node — NOT from
+                // m_envAOFactorNode (which the per-frame sync fills LATER):
+                // assigning undefined at creation leaves the node with a null
+                // factor, the material graphs built at that moment cache the
+                // multiply-less chain, and later property updates never
+                // rebuild them (the SSAO factor silently dies).
+                this.m_skyEnvironmentNode = skyEnvNode;
+                const vrm = this.mapView.mapRenderingManager.viewRenderManager;
+                skyEnvNode.aoFactorTextureNode = vrm ? vrm.ssaoFactorTextureNode : null;
+                scene.environmentNode = skyEnvNode as THREE.Scene["environmentNode"];
             } else {
                 scene.backgroundNode = null;
                 scene.environmentNode = null;
+                this.m_skyEnvironmentNode = undefined;
             }
         }
 

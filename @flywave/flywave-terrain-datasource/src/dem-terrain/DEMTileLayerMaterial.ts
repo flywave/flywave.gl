@@ -23,6 +23,8 @@ import {
 import * as THREE from "three/webgpu";
 import { MeshBasicNodeMaterial, MeshStandardNodeMaterial } from "three/webgpu";
 
+import { AoStandardMaterial } from "@flywave/flywave-materials";
+
 function dummyTex(alpha: number = 255): THREE.DataTexture {
     const t = new THREE.DataTexture(
         new Uint8Array([255, 255, 255, alpha]),
@@ -483,6 +485,21 @@ export class DEMTileBaseMaterial extends MeshStandardNodeMaterial {
         super({ wireframe: false, transparent: false, blending: THREE.NoBlending, ...parameters });
         this.positionNode = s_sharedNodes.positionNode;
         this.colorNode = s_baseNodes.colorNode;
+        // Engine-wide material-mode SSAO: adopt the shared factor node the
+        // VRM published before any tile streams in. All instances reference
+        // the SAME node, so the customProgramCacheKey stays identical and
+        // every tile still shares ONE compiled pipeline.
+        if (AoStandardMaterial.globalAoNode != null && this.aoLightFactorNode == null) {
+            this.aoLightFactorNode = AoStandardMaterial.globalAoNode;
+        }
+    }
+
+    setupOutput(builder: unknown, outputNode: unknown) {
+        // Whole-lit-output AO multiply (see AoStandardMaterial.setupOutput for
+        // why indirect-only is invisible under the flywave atmosphere).
+        const factor = (this as { aoLightFactorNode?: unknown }).aoLightFactorNode;
+        const out = factor != null ? (outputNode as { mul: (v: unknown) => unknown }).mul(factor) : outputNode;
+        return super.setupOutput(builder, out);
     }
 
     public setupNormal(builder: unknown) {

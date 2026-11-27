@@ -42,6 +42,7 @@ export {
     HorizontalAlignment
 } from "@flywave/flywave-text-canvas";
 export {
+    AoStandardMaterial,
     EdgeMaterial,
     MapMeshBasicMaterial,
     MapMeshStandardMaterial,

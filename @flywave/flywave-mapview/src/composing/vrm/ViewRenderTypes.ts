@@ -151,6 +151,78 @@ export interface ISSRConfig {
     debug: number;
 }
 
+/**
+ * Screen-space ambient occlusion config. Mirrors three's `SSAONode` knobs
+ * (Vogel-disk sampling with a depth-aware blur denoiser). Everything except
+ * `enabled` feeds uniforms / JS-side node props, so edits never rebuild the
+ * node graph (see MapRenderingManager.syncConfigToViewRenderManager).
+ */
+/** Mirrors the theme-facing `ISharpenEffect` from datasource-protocol. */
+export interface ISharpenConfig {
+    enabled: boolean;
+    /** Sharpening strength (center-minus-cross mix); 0.25–0.5 is the useful range. */
+    amount: number;
+}
+
+/**
+ * Screen-space directional (sun) shadow config. Requires the atmosphere sun
+ * (wired when the CSM node exists); `enabled` is the only graph-structural
+ * field.
+ */
+export interface IScreenSpaceShadowConfig {
+    enabled: boolean;
+    /** March reach along the sun ray, meters. Defaults to 120. */
+    maxRayDistance: number;
+    /** View-space thickness shell for hit acceptance, meters. Defaults to 1.5. */
+    thickness: number;
+    /** March step count (8–24; cost scales linearly). Defaults to 12. */
+    samples: number;
+    /** Shadow strength 0-1. Defaults to 0.8. */
+    intensity: number;
+    /** Distance fade start (meters). Defaults to 2000. */
+    fadeStart: number;
+    /** Distance fade end (meters). Defaults to 6000. */
+    fadeEnd: number;
+    /** Debug visualization selector (0 off; 1 depth, 2 dir, 3 center, 4 occ, 5 vis). */
+    debug: number;
+}
+
+export interface ISSAOConfig {
+    enabled: boolean;
+    /**
+     * Where the AO factor is applied:
+     *  - "post": multiplied onto the whole frame color in the composite —
+     *    darkens sunlit faces too (physically wrong, works for every material).
+     *  - "material": the SSAO texture is exposed via
+     *    `viewRenderManager.ssaoFactorTextureNode` and materials that opt in
+     *    (see @flywave/flywave-materials AoStandardMaterial) multiply it onto
+     *    their INDIRECT (IBL) term only — the post multiply is skipped.
+     *    Changing this rebuilds the graph once.
+     */
+    applyMode: "post" | "material";
+    /** World-space occlusion gather radius (meters). */
+    radius: number;
+    /** Occlusion strength multiplier (1 = three's default). */
+    intensity: number;
+    /** Angle bias suppressing self-occlusion on near-flat surfaces. */
+    bias: number;
+    /** Vogel-disk sample count per pixel (8–32; runtime cost scales linearly). */
+    samples: number;
+    /** Blur edge-rejection strength relative to the AO radius. */
+    blurSharpness: number;
+    /** AO pass resolution relative to the drawing buffer (0.25–1). */
+    resolutionScale: number;
+    /**
+     * Distance fade (UE-style): view distance in meters where the AO signal
+     * starts fading toward neutral, and where it is fully gone. three's disk
+     * sampler has no per-sample depth rejection, so far, grazing terrain
+     * self-occludes in banded false-occlusion stripes — the fade keeps the
+     * contact darkening near the camera and silences the far field.
+     */
+    fadeStart: number;
+    fadeEnd: number;
+}
+
 export interface IViewRenderConfig {
     aerialPerspective: IAerialPerspectiveConfig;
     bloom: IBloomConfig;
@@ -161,6 +233,9 @@ export interface IViewRenderConfig {
     colorGradingLUT: IColorGradingLUTConfig;
     fogLight: IFogLightConfig;
     ssr: ISSRConfig;
+    ssao: ISSAOConfig;
+    sharpen: ISharpenConfig;
+    screenSpaceShadow: IScreenSpaceShadowConfig;
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;
@@ -235,4 +310,10 @@ export interface IViewRenderManager {
     getPickedObject(pickId: number): THREE.Object3D | undefined;
     /** Camera-relative render camera for unprojecting GPU depth. */
     readonly pickCamera?: THREE.Camera;
+    /**
+     * Stable TextureNode carrying the current SSAO factor texture (1×1 white
+     * until SSAO is on; the value swaps across graph rebuilds without one).
+     * AO-aware materials (AoStandardMaterial.aoFactorNode) sample it.
+     */
+    readonly ssaoFactorTextureNode: THREE.TextureNode;
 }

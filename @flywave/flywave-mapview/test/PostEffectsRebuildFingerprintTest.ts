@@ -40,7 +40,10 @@ const UNIFORM_FED_SECTIONS = [
     "sepia",
     "colorGradingLUT",
     "fogLight",
-    "ssr"
+    "ssr",
+    "ssao",
+    "sharpen",
+    "screenSpaceShadow"
 ] as const;
 
 /** A real VRM without a renderer: only its config/uniform bookkeeping is used. */
@@ -99,6 +102,10 @@ describe("post-effects rebuild fingerprint", function () {
         mrm.fogLight.density = 0.004;
         mrm.ssr.intensity = 0.55;
         mrm.ssr.maxRayDistance = 1234;
+        mrm.ssao.radius = 12.5;
+        mrm.ssao.samples = 24;
+        mrm.sharpen.amount = 0.55;
+        mrm.screenSpaceShadow.maxRayDistance = 150;
         mrm.syncPostEffectsToVRM();
 
         assert.equal(vrm.config.bloom.intensity, 3.25);
@@ -115,6 +122,10 @@ describe("post-effects rebuild fingerprint", function () {
         assert.equal(vrm.config.fogLight.density, 0.004);
         assert.equal(vrm.config.ssr.intensity, 0.55);
         assert.equal(vrm.config.ssr.maxRayDistance, 1234);
+        assert.equal(vrm.config.ssao.radius, 12.5);
+        assert.equal(vrm.config.ssao.samples, 24);
+        assert.equal(vrm.config.sharpen.amount, 0.55);
+        assert.equal(vrm.config.screenSpaceShadow.maxRayDistance, 150);
     });
 
     // Table-driven on purpose: adding a new field to one of these sections must
@@ -128,6 +139,9 @@ describe("post-effects rebuild fingerprint", function () {
 
             for (const key of Object.keys(target)) {
                 if (key === "enabled") continue;
+                // ssao.applyMode is a STRUCTURAL selector (post vs material
+                // application path) with its own dedicated test below.
+                if (section === "ssao" && key === "applyMode") continue;
                 // The LUT url swap is async by design (no rebuild either way);
                 // its dedicated path is covered by color-grading tests.
                 if (section === "colorGradingLUT" && key === "url") continue;
@@ -202,6 +216,22 @@ describe("post-effects rebuild fingerprint", function () {
             assert.isTrue(vrm.needsUpdate, `outline.${name} is baked at build time`);
         });
     }
+
+    it("ssao.applyMode (post vs material application) is structural", function () {
+        const { mrm, vrm } = createWiredManager();
+        // Explicit start value: the engine default is now "material", so
+        // switching TO "material" from the default would be a no-op and the
+        // toggle would never look structural. Always traverse post → material.
+        mrm.ssao.applyMode = "post";
+        mrm.syncPostEffectsToVRM();
+        vrm.needsUpdate = false;
+        mrm.ssao.applyMode = "material";
+        mrm.syncPostEffectsToVRM();
+        assert.isTrue(
+            vrm.needsUpdate,
+            "the application path changes the composite and must rebuild once"
+        );
+    });
 
     it("antialiasing mode changes are structural", function () {
         const { mrm, vrm } = createWiredManager();
@@ -297,6 +327,46 @@ describe("ViewRenderManager uniform write-back", function () {
         vrm.applyUniformParams();
 
         assert.strictEqual(node.lastConfig, vrm.config.ssr);
+    });
+
+    it("SSAO params reach the live SSAO node uniforms without a rebuild", function () {
+        const vrm = createVrm();
+        const node = {
+            radius: { value: -1 },
+            intensity: { value: -1 },
+            bias: { value: -1 },
+            samples: { value: -1 },
+            blurSharpness: { value: -1 },
+            resolutionScale: -1
+        };
+        (vrm as any).ssaoNode = node;
+        (vrm as any).m_ssaoFadeStart = { value: -1 };
+        (vrm as any).m_ssaoFadeEnd = { value: -1 };
+
+        vrm.config.ssao = {
+            enabled: true,
+            applyMode: "post",
+            radius: 14,
+            intensity: 1.6,
+            bias: 0.01,
+            samples: 24,
+            blurSharpness: 3,
+            resolutionScale: 0.75,
+            fadeStart: 1500,
+            fadeEnd: 4500
+        };
+        vrm.needsUpdate = false;
+        vrm.applyUniformParams();
+
+        assert.equal(node.radius.value, 14);
+        assert.equal(node.intensity.value, 1.6);
+        assert.equal(node.bias.value, 0.01);
+        assert.equal(node.samples.value, 24);
+        assert.equal(node.blurSharpness.value, 3);
+        assert.equal(node.resolutionScale, 0.75);
+        assert.equal((vrm as any).m_ssaoFadeStart.value, 1500);
+        assert.equal((vrm as any).m_ssaoFadeEnd.value, 4500);
+        assert.isFalse(vrm.needsUpdate, "SSAO params are uniform-fed and never rebuild");
     });
 
     it("lensFlare intensity edits never request a rebuild", function () {

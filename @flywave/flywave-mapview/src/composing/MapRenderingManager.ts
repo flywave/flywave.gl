@@ -8,7 +8,10 @@ import {
     type IHueSaturationEffect,
     type IOutlineEffect,
     type ISepiaEffect,
+    type IScreenSpaceShadowEffect,
+    type ISSAOEffect,
     type ISSREffect,
+    type ISharpenEffect,
     type ITranslucentLayerConfig,
     type IVignetteEffect
 } from "@flywave/flywave-datasource-protocol";
@@ -17,7 +20,13 @@ import type { Renderer } from "three/webgpu";
 import type * as THREE from "three/webgpu";
 
 import { type IPassManager } from "./IPassManager";
-import { type AntialiasingMode, type IFogLightDef, type IViewRenderManager } from "./vrm";
+import {
+    type AntialiasingMode,
+    type IFogLightDef,
+    type IScreenSpaceShadowConfig,
+    type ISharpenConfig,
+    type IViewRenderManager
+} from "./vrm";
 import { packOctahedralNormal } from "./vrm/effects/ssr";
 import { OUTLINE_LAYER_BIT, TranslucentLayerEffect } from "./vrm/TranslucentLayerEffect";
 
@@ -112,6 +121,12 @@ export interface IMapRenderingManager extends IPassManager {
     removeIgnoreBloomObject(object: THREE.Object3D): void;
 
     ssr: ISSREffect;
+    /** Screen-space ambient occlusion config (see the property docs below). */
+    ssao: ISSAOEffect;
+    /** Post-AA unsharp-mask sharpening config (see the property docs below). */
+    sharpen: ISharpenConfig;
+    /** Screen-space directional (sun) shadow config. */
+    screenSpaceShadow: IScreenSpaceShadowConfig;
     /**
      * Tag an object subtree as reflective (screen-space reflections). The
      * engine patches each material's `ssrData` MRT output — the material's
@@ -274,6 +289,56 @@ export class MapRenderingManager implements IMapRenderingManager {
      */
     antialiasing: AntialiasingMode = "none";
 
+    /**
+     * Screen-space ambient occlusion (three's SSAONode: Vogel-disk sampling +
+     * depth-aware blur). Theme-facing: `postEffects.ssao` lands here through
+     * `MapView.setPostEffects`, then `syncConfigToViewRenderManager` copies
+     * it into the VRM; only `enabled` is graph-structural, every other field
+     * is a uniform/JS prop (no rebuild). Enabling also forces single-sampled
+     * scene passes (depth consumer). Call `MapView.update` afterwards
+     * (on-demand render loop).
+     */
+    ssao: ISSAOEffect = {
+        enabled: false,
+        applyMode: "material",
+        radius: 8,
+        intensity: 1,
+        bias: 0.025,
+        samples: 16,
+        blurSharpness: 2,
+        resolutionScale: 0.5,
+        fadeStart: 2000,
+        fadeEnd: 6000
+    };
+
+    /**
+     * Post-AA unsharp-mask sharpening. Restores the crispness AA softens on
+     * imagery, text and building edges; runs at screen resolution after
+     * taa/smaa. Copied into `vrm.config.sharpen` by
+     * `syncConfigToViewRenderManager`; only `enabled` is graph-structural.
+     */
+    sharpen: ISharpenConfig = {
+        enabled: false,
+        amount: 0.3
+    };
+
+    /**
+     * Screen-space directional (sun) shadow — the resolution floor under the
+     * cascaded shadow map (bias gaps, small/off-map casters). Requires the
+     * atmosphere sun; enabling without it is a no-op. Only `enabled` is
+     * graph-structural.
+     */
+    screenSpaceShadow: IScreenSpaceShadowConfig = {
+        enabled: false,
+        maxRayDistance: 120,
+        thickness: 1.5,
+        samples: 12,
+        intensity: 0.8,
+        fadeStart: 2000,
+        fadeEnd: 6000,
+        debug: 0
+    };
+
     private m_msaaEnabled: boolean = true;
     private m_width: number = 1;
     private m_height: number = 1;
@@ -341,8 +406,9 @@ export class MapRenderingManager implements IMapRenderingManager {
         // so `needsUpdate` is only set when this fingerprint actually
         // changes. Uniform-fed fields (bloom strength/radius/threshold,
         // vignette offset/darkness, brightness/contrast/hue-saturation/sepia
-        // amounts, LUT opacity, SSR params, fogLight intensity/density) and
-        // the async-swapped LUT url are excluded on purpose;
+        // amounts, LUT opacity, SSR params, SSAO params, fogLight
+        // intensity/density) and the async-swapped LUT url are excluded on
+        // purpose;
         // `vrm.applyUniformParams()` writes them into the live graph instead.
         const signature = () => {
             const c = vrm.config;
@@ -361,7 +427,11 @@ export class MapRenderingManager implements IMapRenderingManager {
                 // is a uniform (written by applyUniformParams).
                 c.colorGradingLUT.opacity > 0,
                 c.fogLight.enabled,
-                c.ssr.enabled
+                c.ssr.enabled,
+                c.ssao.enabled,
+                c.ssao.applyMode,
+                c.sharpen.enabled,
+                c.screenSpaceShadow.enabled
             ]);
         };
         const before = signature();
@@ -423,6 +493,12 @@ export class MapRenderingManager implements IMapRenderingManager {
         vrm.config.fogLight.density = this.fogLight.density ?? 0.002;
 
         Object.assign(vrm.config.ssr, this.ssr);
+
+        Object.assign(vrm.config.ssao, this.ssao);
+
+        Object.assign(vrm.config.sharpen, this.sharpen);
+
+        Object.assign(vrm.config.screenSpaceShadow, this.screenSpaceShadow);
 
         vrm.config.taa.enabled = this.taaEnabled;
         // Resolve the active AA mode: the explicit `antialiasing` field wins,

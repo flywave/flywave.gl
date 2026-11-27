@@ -8,18 +8,34 @@
         "incremental": true,
         "declarationMap": true,
         "paths": {
-            "@flywave/flywave-utils": ["../flywave-utils/src"],
-            "@flywave/flywave-draco": ["../flywave-draco/src"]
+            "@flywave/flywave-utils": [
+                "../flywave-utils/src"
+            ],
+            "@flywave/flywave-draco": [
+                "../flywave-draco/src"
+            ],
+            "@flywave/flywave-materials": [
+                "../flywave-materials/src"
+            ]
         }
     },
-    "include": ["src/**/*"],
-    "exclude": ["dist/**", "test/**", "node_modules"],
+    "include": [
+        "src/**/*"
+    ],
+    "exclude": [
+        "dist/**",
+        "test/**",
+        "node_modules"
+    ],
     "references": [
         {
             "path": "../flywave-utils"
         },
         {
             "path": "../flywave-draco"
+        },
+        {
+            "path": "../flywave-materials"
         }
     ]
 }

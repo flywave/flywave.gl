@@ -47,6 +47,22 @@ export class SkyEnvironmentNode extends TempNode {
 
     private removeLUTUpdate?: () => void;
 
+    /**
+     * Optional screen-space AO factor texture node (single channel, 0-1, per
+     * shaded pixel) multiplied into the IBL output. This is the UNIVERSAL
+     * ambient-occlusion application point: every material's indirect light
+     * samples THIS node, so terrain, buildings and glTF assets all receive AO
+     * without any per-material wiring — the engine-equivalent of UE applying
+     * SSAO once at the lighting stage.
+     *
+     * The node must be a STABLE TextureNode whose `.value` swaps between a
+     * white 1x1 placeholder (neutral) and the live SSAO render target — the
+     * same value-swap mechanism as the LUT node. Swapping the value rebinds
+     * WITHOUT a graph rebuild, so SSAO on/off is live in material mode.
+     * Leave null to disable.
+     */
+    aoFactorTextureNode: unknown = null;
+
     constructor(size = 64) {
         super("vec3");
         this.updateBeforeType = NodeUpdateType.FRAME;
@@ -84,6 +100,21 @@ export class SkyEnvironmentNode extends TempNode {
         this.material.vertexNode = vec4(positionGeometry.xy, 0, 1);
         this.material.fragmentNode = this._skyNode;
         this.pmremNode = pmremTexture(this.renderTarget.texture);
+        // three r187: PMREMNode's inner texture node is created uv-less from a
+        // placeholder (cubeTexture() degrades to a plain TextureNode here),
+        // which flips TextureNode.updateMatrix to TRUE. When an environment
+        // consumer wraps this node in a radiance context whose getUV returns a
+        // vec3 DIRECTION, PMREMNode.setup forwards that vec3 to the inner
+        // sample and getTransformedUV builds vec3(vec3uv, 1) — 4 components
+        // into a vec3() — which fails the whole lighting graph build (black
+        // scene, NaN atmosphere context after a sunTime change). PMREMNode
+        // always passes an explicit uv to the inner sample, so the matrix
+        // branch is dead code for this node: switch it off.
+        const innerTexture = (this.pmremNode as unknown as { _texture?: { setUpdateMatrix?: (value: boolean) => void } })
+            ._texture;
+        if (innerTexture && typeof innerTexture.setUpdateMatrix === "function") {
+            innerTexture.setUpdateMatrix(false);
+        }
     }
 
     override updateBefore({ renderer }: NodeFrame): void {
@@ -151,7 +182,13 @@ export class SkyEnvironmentNode extends TempNode {
             };
         }
 
-        return this.pmremNode;
+        const ibl = this.pmremNode;
+        if (this.aoFactorTextureNode != null) {
+            // Sample the .r SCALAR: the SSAO render target is RedFormat — a
+            // raw vec4 sample would zero the G/B channels of the IBL color.
+            return ibl.mul(this.aoFactorTextureNode.r);
+        }
+        return ibl;
     }
 
     override dispose(): void {

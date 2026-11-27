@@ -8,6 +8,7 @@
  * @packageDocumentation
  */
 
+export * from "./AoStandardMaterial";
 export * from "./CirclePointsMaterial";
 export * from "./DisplacementFeature";
 export * from "./EdgeMaterial";

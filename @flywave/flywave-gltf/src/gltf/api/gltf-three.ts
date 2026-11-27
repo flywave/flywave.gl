@@ -4,6 +4,7 @@ import {
     createGaussianSplatPlaceholder,
     startGaussianSplatPlaceholders
 } from "./gaussian-splat-mesh";
+import { AoStandardMaterial } from "@flywave/flywave-materials";
 import {
     type Camera,
     type InstancedBufferAttribute,
@@ -230,7 +231,13 @@ function createDefaultMaterial(
     gltfMaterial: GLTFMaterialPostprocessed,
     textureMap: Map<string, Texture>
 ): MeshStandardNodeMaterial {
-    const material = new MeshStandardNodeMaterial({
+    // AoStandardMaterial extends MeshStandardNodeMaterial and multiplies an
+    // ambient-occlusion factor onto the INDIRECT (IBL) term only — the direct
+    // sun stays untouched (post-processing AO wrongly darkens sunlit faces).
+    // With `aoFactorNode` unset (the default) it behaves IDENTICALLY to
+    // MeshStandardNodeMaterial; hosts opt in per view by traversing the
+    // loaded scene and assigning the VRM's ssaoFactorTextureNode.
+    const material = new AoStandardMaterial({
         name: gltfMaterial.name || "",
         side: gltfMaterial.doubleSided ? DoubleSide : FrontSide,
         transparent: gltfMaterial.alphaMode === "BLEND",
