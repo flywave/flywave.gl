@@ -118,6 +118,60 @@ describe("MapViewUtils", function () {
             // Make sure the target did not move.
             expect(worldTarget.distanceTo(newWorldTarget)).to.be.closeTo(0, Number.EPSILON);
         });
+        it("zoom out beyond the sphere bounds applies the zoom without moving the camera", () => {
+            const sphereMock = {
+                maxZoomLevel: 20,
+                minZoomLevel: 1,
+                camera: new THREE.PerspectiveCamera(40),
+                projection: sphereProjection,
+                focalLength: 256,
+                pixelRatio: 1.0,
+                // Bounds deliberately offset from the camera target: the removed feasibility
+                // check used to pan the camera rig towards the bounds center (its side effect)
+                // even when the zoom was ultimately rejected, slamming the camera across the
+                // scene on every rejected scroll tick.
+                geoMaxBounds: new GeoBox(
+                    GeoCoordinates.fromDegrees(20.5, 10.5),
+                    GeoCoordinates.fromDegrees(22.5, 12.5)
+                ),
+                worldMaxBounds: undefined as OrientedBox3 | undefined
+            };
+            const sphereMapView = sphereMock as any as MapView;
+            sphereMock.worldMaxBounds = sphereMapView.projection.projectBox(
+                sphereMock.geoMaxBounds,
+                new OrientedBox3()
+            );
+
+            const geoTarget = GeoCoordinates.fromDegrees(10, 20);
+            const worldTarget = sphereMapView.projection.projectPoint(
+                geoTarget,
+                new THREE.Vector3()
+            );
+            const startDistance = MapViewUtils.calculateDistanceFromZoomLevel(sphereMapView, 6);
+            setCamera(
+                sphereMapView.camera,
+                sphereMapView.projection,
+                geoTarget,
+                0,
+                45,
+                startDistance
+            );
+
+            const zoomApplied = MapViewUtils.zoomOnTargetPosition(sphereMapView, 0, 0, 3);
+
+            // The zoom is never rejected: bounds are enforced per frame by the camera
+            // pipeline instead.
+            expect(zoomApplied).to.be.true;
+
+            const { target: newWorldTarget, distance: newDistance } =
+                MapViewUtils.getTargetAndDistance(sphereMapView.projection, sphereMapView.camera);
+            const expectedDistance = MapViewUtils.calculateDistanceFromZoomLevel(sphereMapView, 3);
+            expect(newDistance).to.be.closeTo(expectedDistance, expectedDistance * 1e-6);
+
+            // The view center stays where it was — the camera only moved by the zoom.
+            // (Quaternion pan round-off leaves sub-millimetre drift.)
+            expect(worldTarget.distanceTo(newWorldTarget)).to.be.closeTo(0, 1e-2);
+        });
     });
     [
         { projection: mercatorProjection, ppalPoint: { x: 0, y: 0 } },
@@ -661,16 +715,21 @@ describe("MapViewUtils", function () {
                         mapView
                     );
 
-                    const boundsCenter = (mapViewMock.worldMaxBounds as THREE.Box3).getCenter(
-                        new THREE.Vector3()
-                    );
                     if (mapView.projection.type === ProjectionType.Planar) {
+                        // Plane: the view outgrows the bounds, so the zoom is capped —
+                        // distance reduced, target at the bounds center.
+                        const boundsCenter = (mapViewMock.worldMaxBounds as THREE.Box3).getCenter(
+                            new THREE.Vector3()
+                        );
                         boundsCenter.setZ(worldTarget.z);
+                        expect(constrained.target).deep.equals(boundsCenter);
+                        expect(constrained.distance).to.be.lessThan(distance);
                     } else {
-                        boundsCenter.setLength(worldTarget.length());
+                        // Sphere: the distance is never modified (the zoom stays free) and
+                        // the target — already inside the bounds — is left untouched.
+                        expect(constrained.distance).equals(distance);
+                        expect(constrained.target).deep.equals(worldTarget);
                     }
-                    expect(constrained.target).deep.equals(boundsCenter);
-                    expect(constrained.distance).to.be.lessThan(distance);
 
                     const constrainedGeoTarget = mapView.projection.unprojectPoint(
                         constrained.target

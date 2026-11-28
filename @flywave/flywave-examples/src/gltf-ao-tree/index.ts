@@ -39,21 +39,26 @@ import {
 
 const logger = LoggerManager.instance.create("flywave-examples/gltf-ao-tree");
 
-/** Placement: flat Shandong site (same DEM neighborhood as the probe range). */
-// The bench site sits on a ~870 m mountain slope; the slab floats above the
-// valley floor at 500 m so the trees read against the sky/valley background.
-// Do NOT query elevationProvider here: before the terrain tiles load it
-// returns 0 (miss) and the whole bench sinks 870 m underground.
-// Flat open-sea site (Yellow Sea): no DEM tiles out here, so the ground is
-// the 0 m ellipsoid and lookAt's ground raycast cannot drift into a mountain
-// slope (the previous inland mountain site put the camera 270 m below the
-// bench). alt 2 keeps the slab just above the water.
-const ANCHOR = { lat: 37.40, lng: 122.60, alt: 2 };
+/** Placement: flat open-sea site (central Yellow Sea). */
+// The bench MUST sit on genuine open water: onshore sites carry real DEM
+// elevation (the previous 37.40/122.60 site turned out to be ~85 m land near
+// the Chengshan cape, burying the alt-2 slab under the terrain), and lookAt's
+// ground raycast then lifts the camera onto the mountain slope. ~130 km east
+// of the peninsula tip the ground is the 0 m ellipsoid and the imagery is
+// plain water. alt 2 keeps the slab just above the surface.
+const ANCHOR = { lat: 37.40, lng: 123.80, alt: 2 };
 
-/** Customs building from the freight-yard-twin project (customer asset). */
-const MODEL_URL = "/customs-building.glb";
+/** Bench model: defaults to the Xbot clay bench; `?model=<file-or-url>` loads
+ * any other self-contained GLB with its NATIVE materials (tree foliage etc.),
+ * and `?size=<m>` overrides the auto-fit target (default 16 in model mode,
+ * 6 for the Xbot bench). */
+const pageParams = new URLSearchParams(window.location.search);
+const MODEL_URL = pageParams.get("model") ?? "/Xbot.glb";
 /** Auto-fit target for the model's longest dimension (m). */
-const MODEL_TARGET_SIZE = 30;
+const MODEL_TARGET_SIZE = Number(pageParams.get("size")) || (pageParams.get("model") != null ? 16 : 6);
+/** Clay override only for the default bench: arbitrary models keep their own
+ * materials (cutout foliage textures are the point of a tree test). */
+const CLAY_OVERRIDE = pageParams.get("model") == null;
 /** Slab-top height in group-local z (slab spans z ∈ [0, 1]). */
 const SLAB_TOP_Z = 1;
 
@@ -67,29 +72,41 @@ const SLAB_TOP_Z = 1;
  * Auto-fit scales the longest dimension to MODEL_TARGET_SIZE and seats the
  * model's bounding-box bottom on the slab.
  *
- * NOTE: the local Sponza copy (resources/sponza) has corrupted geometry
- * (215k non-finite floats) — dropped. loadGLTF also cannot serve
- * external-resource .gltf files (no resourcePath is forwarded to
- * GLTFLoader.parse), so packed self-contained GLBs are the supported input.
+ * NOTE: the local Sponza copy (resources/sponza) is incomplete — 15 of its
+ * 69 textures are missing on disk — so the bench uses Xbot instead.
+ * loadGLTF also cannot serve external-resource .gltf files (no resourcePath
+ * is forwarded to GLTFLoader.parse), which is another reason to prefer the
+ * packed GLB here.
  */
 async function loadBenchModel(): Promise<Group | undefined> {
     try {
         const gltf = await loadGLTF(MODEL_URL, GLTFLoader);
         const processed = postProcessGLTF(gltf);
         const { scene } = createThreeSceneFromGLTF(processed);
-        // 按客户原样加载（保留模型自带材质）——复现 customer app 的渲染状态。
+        // 白膜（clay，仅默认台）：所有 mesh 共享一份纯白 AoStandardMaterial——
+        // AO 是纯几何遮蔽效果，贴图模型上读不出暗带。共享单材质 = 单管线。
+        // ?model= 模式保留模型自带材质（镂空树冠贴图正是测试点）。
+        const clay = new AoStandardMaterial({
+            color: new Color(0xffffff),
+            roughness: 0.85,
+            metalness: 0,
+            side: THREE.DoubleSide
+        });
         scene.traverse(object => {
             const mesh = object as Mesh;
             if (mesh.isMesh === true) {
+                if (CLAY_OVERRIDE) {
+                    mesh.material = clay;
+                }
                 mesh.castShadow = true;
                 mesh.receiveShadow = true;
-                // This Sponza copy carries ~192 corrupted vertices in one
-                // primitive's POSITION data (poly.pizza download artifact —
-                // the GLB bytes themselves are clean, the NaNs appear during
-                // GLTFLoader's decode). NaN vertices poison every bounding
-                // box and make the WHOLE model invisible; dropping them to
-                // the origin leaves a black star of degenerate triangles.
-                // So: drop every triangle that references a NaN vertex.
+                // Generic NaN-vertex guard: corrupted GLB POSITION data
+                // (seen on a poly.pizza Sponza copy, ~192 vertices) poisons
+                // every bounding box and makes the WHOLE model invisible;
+                // dropping them to the origin leaves a black star of
+                // degenerate triangles. So: drop every triangle that
+                // references a NaN vertex. Xbot is clean — this is a no-op
+                // there, kept as defense for future bench models.
                 const posAttr = mesh.geometry.attributes.position;
                 const idxAttr = mesh.geometry.index;
                 if (posAttr && idxAttr) {
@@ -127,7 +144,7 @@ async function loadBenchModel(): Promise<Group | undefined> {
                         mesh.geometry.computeBoundingBox();
                         mesh.geometry.computeBoundingSphere();
                         logger.warn(
-                            `Sponza primitive: dropped ${dropped} triangles touching ${bad.size} NaN vertices`
+                            `primitive: dropped ${dropped} triangles touching ${bad.size} NaN vertices`
                         );
                     }
                 }
@@ -143,13 +160,14 @@ async function loadBenchModel(): Promise<Group | undefined> {
         const raw = new Box3().setFromObject(wrap);
         const rawSize = raw.getSize(new Vector3());
         wrap.scale.setScalar(MODEL_TARGET_SIZE / Math.max(rawSize.x, rawSize.y, rawSize.z));
-        // Seat: re-measure after scaling, center on the slab slot next to the
-        // white boxes, drop the bounding-box bottom onto the slab top.
+        // Seat: re-measure after scaling. Default bench: slab slot next to the
+        // white boxes, bottom on the slab top. ?model= mode: standalone model,
+        // centered on the anchor, bottom at the anchor plane (z=0).
         const fitted = new Box3().setFromObject(wrap);
         const center = fitted.getCenter(new Vector3());
-        wrap.position.x += -2 - center.x;
-        wrap.position.y += -10 - center.y;
-        wrap.position.z += SLAB_TOP_Z - fitted.min.z;
+        wrap.position.x += 0 - center.x;
+        wrap.position.y += (CLAY_OVERRIDE ? -4 : 0) - center.y;
+        wrap.position.z += (CLAY_OVERRIDE ? SLAB_TOP_Z : 0) - fitted.min.z;
         return wrap;
     } catch (error) {
         logger.warn(`could not load ${MODEL_URL}; the bench continues with the boxes only.`, error);
@@ -284,26 +302,27 @@ async function main(): Promise<void> {
     group.anchor = new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt);
     mapView.mapAnchors.add(group);
 
-    // 白膜 SSAO 测试场景：白色底板 + 三个相互靠近的白盒。
+    // 白膜 SSAO 测试场景（仅默认台）：白色底板 + 三个相互靠近的白盒。
     // 白色材质下接触暗带/缝隙 AO 一目了然；盒子相互靠近产生可验证的
-    // 遮挡关系（A 遮 B、B 贴 C）。
-    const whiteMat = new AoStandardMaterial({ color: new Color(0xffffff) });
-    const slab2 = new Mesh(new BoxGeometry(60, 1, 60), whiteMat);
-    slab2.position.setZ(0.5);
-    group.add(slab2);
+    // 遮挡关系（A 遮 B、B 贴 C）。?model= 模式完全独立：只有模型。
+    if (CLAY_OVERRIDE) {
+        const whiteMat = new AoStandardMaterial({ color: new Color(0xffffff) });
+        const slab2 = new Mesh(new BoxGeometry(60, 1, 60), whiteMat);
+        slab2.position.setZ(0.5);
+        group.add(slab2);
 
-    const mkBox = (w: number, h: number, d: number, x: number, y: number): void => {
-        const b = new Mesh(new BoxGeometry(w, h, d), whiteMat);
-        b.position.set(x, y, h / 2 + 1);
-        group.add(b);
-    };
-    // 白盒挪到板角保留（简化对照）；画面中心让给 Xbot 模型。
-    mkBox(10, 10, 10, 18, 20);
-    mkBox(6, 14, 6, 26, 9);
-    mkBox(14, 4, 6, 18, 27);
+        const mkBox = (w: number, h: number, d: number, x: number, y: number): void => {
+            const b = new Mesh(new BoxGeometry(w, h, d), whiteMat);
+            b.position.set(x, y, h / 2 + 1);
+            group.add(b);
+        };
+        mkBox(10, 10, 10, 18, 20);
+        mkBox(6, 14, 6, 26, 9);
+        mkBox(14, 4, 6, 18, 27);
+    }
 
-    // 复杂模型：Xbot（three.js 官方示例角色资产；材质经引擎管线输出为
-    // AoStandardMaterial，自动携带材质模式 AO 因子）。
+    // 复杂模型：Xbot（three.js 官方示例角色资产；白膜共享单材质，经引擎
+    // 管线输出为 AoStandardMaterial，自动携带材质模式 AO 因子）。
     const benchModel = await loadBenchModel();
     if (benchModel != null) {
         group.add(benchModel);
@@ -340,13 +359,12 @@ async function main(): Promise<void> {
 
     await mapView.getTheme();
 
-    // Initial framing: Sponza fills the frame on load (distance tuned for a
-    // 24 m model + contact bands), then hand control back to the user
+    // Initial framing: the model fills the frame on load, then hand control
+    // back to the user
     // (controls stay ENABLED — the camera remains operable).
     mapView.lookAt({
         target: { latitude: ANCHOR.lat, longitude: ANCHOR.lng, altitude: ANCHOR.alt + 6 },
         distance: 60,
-        zoomLevel: 20,
         tilt: 38,
         heading: 205
     });
@@ -384,7 +402,6 @@ async function main(): Promise<void> {
     mapView.lookAt({
         target: { latitude: ANCHOR.lat, longitude: ANCHOR.lng, altitude: ANCHOR.alt + 6 },
         distance: 60,
-        zoomLevel: 20,
         tilt: 38,
         heading: 205
     });

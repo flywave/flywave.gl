@@ -176,6 +176,16 @@ const DEFAULT_MAX_ZOOM_LEVEL = 20;
  * Default minimum camera height.
  */
 const DEFAULT_MIN_CAMERA_HEIGHT = 20;
+/**
+ * Wall-resting dead zone for the bounds/altitude clamps, in degrees. A camera resting
+ * exactly on a wall re-reads a few ulps past it after the geo round-trip every frame;
+ * correcting that sub-noise overshoot would loop forever and keep flagging the pose as
+ * externally rewritten (which zeroes MapControls' smooth-zoom damping — the wheel would
+ * die while resting on a wall). Overshoots below this are left alone.
+ */
+const CAM_WALL_EPS = 1e-9;
+/** Wall-resting dead zone for altitude clamps, in meters. */
+const CAM_WALL_ALT_EPS = 1e-6;
 
 /**
  * Style set used by {@link PolarTileDataSource} by default.
@@ -414,6 +424,23 @@ export interface MapViewOptions extends TextElementsRendererOptions, Partial<Loo
      * Determines the minimum camera height, in meters.
      */
     minCameraHeight?: number;
+
+    /**
+     * Enforce {@link MapView.minCameraHeight} as a per-frame floor: the camera altitude
+     * never drops below `minCameraHeight` above the ground elevation (above the reference
+     * surface when the elevation is unknown). The default `false` keeps the recovery-only
+     * behavior — only a genuinely buried camera (clearance below zero) is lifted — which
+     * suits top-down map usage; 3D scene / digital-twin views enable the floor so the
+     * camera can never clip below the ground plane.
+     */
+    minCameraHeightFloor?: boolean;
+
+    /**
+     * Maximum camera altitude in meters above the projection reference surface. The camera
+     * is pushed back down along the surface normal when its altitude exceeds the ceiling.
+     * `undefined` (default) leaves the zoom-out unbounded.
+     */
+    maxCameraHeight?: number;
 
     /**
      * The maximum zoom level. The default is `14`.
@@ -4131,51 +4158,111 @@ export class MapView extends EventDispatcher {
     }
 
     /**
-     * Apply minimum camera height constraint to prevent the camera from getting too close to the ground.
+     * Keeps the camera eye inside {@link MapView.geoMaxBounds} as a full 3D wall. The constrain
+     * of the view center (target) walls in what the camera looks at, but a tilted camera's eye
+     * can sit outside the bounds while looking back into them — clamping the eye's
+     * longitude/latitude keeps the whole camera within the bounds horizontally. When the bounds
+     * declare a vertical extent (`minAltitude`/`maxAltitude`), the eye's altitude is clamped in
+     * as well, which also bounds the zoom-out distance (the eye cannot leave the bounds column,
+     * so the eye-to-target distance stays finite). Each component is clamped independently and
+     * the position is re-projected in place — the correction only removes the overshoot, it
+     * never teleports the camera. Runs per frame inside the camera pipeline
+     * ({@link updateLookAtSettings}), so the clamped pose is what gets rendered.
      */
-    private applyMinCameraHeightConstraint(altitude?: number): void {
-        if (altitude === undefined) {
+    private constrainCameraPositionToBounds(): void {
+        const bounds = this.m_geoMaxBounds;
+        if (bounds === undefined) {
             return;
         }
-        // Get current camera position
         const cameraPos = this.camera.position;
-
-        // Get camera geographic coordinates
         const geoCoords = this.projection.unprojectPoint(cameraPos);
-
-        const actualDistance = geoCoords.altitude - altitude;
-
-        if (!Number.isFinite(actualDistance)) {
-            return;
+        const minLng = bounds.southWest.longitude;
+        const maxLng = bounds.northEast.longitude;
+        const minLat = bounds.southWest.latitude;
+        const maxLat = bounds.northEast.latitude;
+        // Sub-noise overshoot must NOT be corrected: the geo round-trip is not idempotent,
+        // so a camera resting exactly on a wall reads back a few ulps past it every frame.
+        // Rewriting the pose each frame for that would (a) never converge and (b) look like
+        // a foreign camera write to MapControls, which would keep zeroing its smooth-zoom
+        // damping — the wheel would stop working entirely while resting on a wall.
+        const clampedLng =
+            Math.abs(geoCoords.longitude - minLng) < CAM_WALL_EPS ||
+            Math.abs(geoCoords.longitude - maxLng) < CAM_WALL_EPS
+                ? geoCoords.longitude
+                : Math.min(Math.max(geoCoords.longitude, minLng), maxLng);
+        const clampedLat =
+            Math.abs(geoCoords.latitude - minLat) < CAM_WALL_EPS ||
+            Math.abs(geoCoords.latitude - maxLat) < CAM_WALL_EPS
+                ? geoCoords.latitude
+                : Math.min(Math.max(geoCoords.latitude, minLat), maxLat);
+        let clampedAlt = geoCoords.altitude;
+        const minAltitude = bounds.minAltitude;
+        if (minAltitude !== undefined && clampedAlt < minAltitude - CAM_WALL_ALT_EPS) {
+            clampedAlt = minAltitude;
         }
-
-        // Only recover a genuinely buried camera; the minCameraHeight is the
-        // push-out target for that recovery, not a per-frame floor. Enforcing
-        // it as a floor made legitimate low-altitude views jump upwards while
-        // the user was simply looking up from near the ground.
-        if (actualDistance >= 0) {
-            return;
+        const maxAltitude = bounds.maxAltitude;
+        if (maxAltitude !== undefined && clampedAlt > maxAltitude + CAM_WALL_ALT_EPS) {
+            clampedAlt = maxAltitude;
         }
-
-        const correction = this.minCameraHeight - actualDistance;
-
-        // For adjustment direction, use vertical direction as simplification
-        const normal = this.projection.surfaceNormal(cameraPos, cache.vector3[0]).negate();
-
-        cameraPos.x -= correction * normal.x;
-        cameraPos.y -= correction * normal.y;
-        cameraPos.z -= correction * normal.z;
-
         if (
-            !Number.isFinite(cameraPos.x) ||
-            !Number.isFinite(cameraPos.y) ||
-            !Number.isFinite(cameraPos.z)
+            clampedLng === geoCoords.longitude &&
+            clampedLat === geoCoords.latitude &&
+            clampedAlt === geoCoords.altitude
         ) {
             return;
         }
+        geoCoords.longitude = clampedLng;
+        geoCoords.latitude = clampedLat;
+        geoCoords.altitude = clampedAlt;
+        this.projection.projectPoint(geoCoords, cameraPos);
+        this.camera.updateMatrixWorld(true);
+    }
 
-        // Update camera position
-        this.camera.position.copy(cameraPos);
+    /**
+     * Camera altitude constraints, evaluated per frame inside the camera pipeline:
+     * - floor (`minCameraHeightFloor` enabled): the camera altitude never drops below
+     *   `minCameraHeight` above the ground elevation (above the reference surface when the
+     *   elevation is unknown) — the camera can never clip below the ground plane;
+     * - recovery (default): only a genuinely buried camera (clearance below zero) is lifted
+     *   back to `minCameraHeight` above the ground, so legitimate low-altitude views never
+     *   jump upwards;
+     * - ceiling (`maxCameraHeight` set): the camera is pushed back down when its altitude
+     *   exceeds the ceiling.
+     *
+     * @param groundElevation - Ground elevation at the camera position in meters, when known
+     * (undefined leaves the recovery branch inert and floors against the reference surface).
+     */
+    private applyCameraAltitudeConstraints(groundElevation?: number): void {
+        const cameraPos = this.camera.position;
+        const geoCoords = this.projection.unprojectPoint(cameraPos);
+        const altitude = geoCoords.altitude;
+        if (altitude === undefined || !Number.isFinite(altitude)) {
+            return;
+        }
+
+        const floorEnforced = this.m_options.minCameraHeightFloor === true;
+        let constrainedAltitude = altitude;
+        if (floorEnforced) {
+            const floor = (groundElevation ?? 0) + this.minCameraHeight;
+            if (constrainedAltitude < floor - CAM_WALL_ALT_EPS) {
+                constrainedAltitude = floor;
+            }
+        } else if (groundElevation !== undefined) {
+            const clearance = altitude - groundElevation;
+            if (clearance < 0) {
+                constrainedAltitude = groundElevation + this.minCameraHeight;
+            }
+        }
+        const ceiling = this.m_options.maxCameraHeight;
+        if (ceiling !== undefined && constrainedAltitude > ceiling + CAM_WALL_ALT_EPS) {
+            constrainedAltitude = ceiling;
+        }
+        if (constrainedAltitude === altitude) {
+            return;
+        }
+
+        geoCoords.altitude = constrainedAltitude;
+        this.projection.projectPoint(geoCoords, cameraPos);
         this.camera.updateMatrixWorld(true);
     }
 
@@ -4220,10 +4307,37 @@ export class MapView extends EventDispatcher {
             // also restores the min-height constraint (altitude) that the
             // GPU fast-path skips.
             gpuTargetUsed = distance >= this.camera.near;
+            // The depth slot also cannot tell a plausible ground hit from a
+            // depth-edge artifact (background sphere rim, cloud/card edge,
+            // tile seam): in views pinned against the bounds ceiling those
+            // alternate frame by frame, and the flapping target feeds both
+            // the bounds-constrain pan and the controls' balance pass, which
+            // then swing the camera wall-to-wall. When the GPU target
+            // disagrees with the analytic ground intersection by half the
+            // claimed distance, treat the slot as unreliable for this frame
+            // and take the analytic value instead. Genuine near-ground hits
+            // (rooftops etc.) deviate by far less and keep the fast path.
+            if (gpuTargetUsed) {
+                const analytic = MapViewUtils.getTargetAndDistance(
+                    this.projection,
+                    this.camera,
+                    this.elevationProvider
+                );
+                if (analytic.hitGround && analytic.target.distanceTo(target) > 0.5 * distance) {
+                    gpuTargetUsed = false;
+                }
+            }
         }
         if (gpuTargetUsed) {
             final = true;
-            altitude = undefined;
+            // The GPU fast-path skips the CPU branch's elevation lookup. Recover it here so
+            // the min-height constraint keeps recovering a genuinely buried camera
+            // (clearance < 0) instead of being skipped for as long as the fast path hits —
+            // with the depth slot active on every frame, a buried camera could never
+            // recover.
+            altitude = this.m_elevationProvider?.getHeight(
+                this.projection.unprojectPoint(this.camera.position)
+            );
         } else {
             // GPU miss (cold slot / sky / on-surface degeneracy — at global zoom the
             // center often faces the sky or the background sphere; pickId=0 clears the
@@ -4295,9 +4409,14 @@ export class MapView extends EventDispatcher {
                 distance,
                 this
             ));
+            // Wall the camera eye in as well: the constrain above clamps the view center
+            // (target), but a tilted camera's eye can sit outside the bounds while looking
+            // back into them. Runs inside the camera pipeline, so the clamped pose is what
+            // gets rendered this frame.
+            this.constrainCameraPositionToBounds();
         }
-        // Apply minCameraHeight constraint
-        this.applyMinCameraHeightConstraint(altitude);
+        // Apply camera altitude constraints (floor / burial recovery / ceiling)
+        this.applyCameraAltitudeConstraints(altitude);
 
         this.m_targetWorldPos.copy(target);
         this.m_targetGeoPos = this.projection.unprojectPoint(this.m_targetWorldPos);

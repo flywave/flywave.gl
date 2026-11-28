@@ -1824,4 +1824,198 @@ describe("MapView", function () {
         expect(clearCacheSpy.called).to.be.true;
         expect(disposeSpy.called).to.be.true;
     });
+
+    describe("camera bounds constraints", function () {
+        const placeCameraAt = (mv: MapView, geo: GeoCoordinates) => {
+            mv.projection.projectPoint(geo, mv.camera.position);
+            mv.camera.updateMatrixWorld(true);
+        };
+        // Sphere altitude round-trips through the ellipsoid radius (~6.4e6 m), so a
+        // 1e-2 m tolerance is the fp noise floor; mercator is far tighter.
+        const ALT_EPS = 1e-2;
+        const cameraAltitude = (mv: MapView) =>
+            mv.projection.unprojectPoint(mv.camera.position).altitude!;
+
+        [mercatorProjection, sphereProjection].forEach(projection => {
+            const projName = getProjectionName(projection);
+            describe(`${projName} projection`, function () {
+                it("floor lifts a camera below the ground floor", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        minCameraHeight: 50,
+                        minCameraHeightFloor: true
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 10));
+
+                    (mapView as any).applyCameraAltitudeConstraints(100);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(150, ALT_EPS);
+                });
+
+                it("floor leaves a camera above the floor untouched", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        minCameraHeight: 50,
+                        minCameraHeightFloor: true
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 200));
+
+                    (mapView as any).applyCameraAltitudeConstraints(100);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(200, ALT_EPS);
+                });
+
+                it("recovery-only (default) lifts a buried camera", function () {
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 90));
+
+                    (mapView as any).applyCameraAltitudeConstraints(100);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(120, ALT_EPS);
+                });
+
+                it("recovery-only (default) keeps a legitimate low-altitude view", function () {
+                    // Regression guard: enforcing minCameraHeight as a per-frame floor used to
+                    // jump legitimate low-altitude views upwards while the user was simply
+                    // looking up from near the ground.
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 105));
+
+                    (mapView as any).applyCameraAltitudeConstraints(100);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(105, ALT_EPS);
+                });
+
+                it("unknown ground elevation leaves the recovery inert", function () {
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 105));
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(105, ALT_EPS);
+                });
+
+                it("unknown ground elevation floors against the reference surface", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        minCameraHeightFloor: true
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, -10));
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(20, ALT_EPS);
+                });
+
+                it("ceiling pushes a camera above the ceiling back down", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        maxCameraHeight: 500
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 800));
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(500, ALT_EPS);
+                });
+
+                it("ceiling leaves a camera below the ceiling untouched", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        maxCameraHeight: 500
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 300));
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(300, ALT_EPS);
+                });
+
+                it("eye inside the bounds is left untouched", function () {
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 500));
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(-30, -20),
+                        new GeoCoordinates(30, 40)
+                    );
+                    const positionBefore = mapView.camera.position.clone();
+
+                    (mapView as any).constrainCameraPositionToBounds();
+
+                    expect(mapView.camera.position).deep.equals(positionBefore);
+                });
+
+                it("eye outside the bounds is clamped in, altitude preserved", function () {
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(20, 20, 500));
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(-10, 10),
+                        new GeoCoordinates(10, 30)
+                    );
+
+                    (mapView as any).constrainCameraPositionToBounds();
+
+                    const eye = mapView.projection.unprojectPoint(mapView.camera.position);
+                    expect(eye.latitude).to.be.closeTo(10, 1e-6);
+                    expect(eye.longitude).to.be.closeTo(20, 1e-6);
+                    expect(eye.altitude!).to.be.closeTo(500, ALT_EPS);
+                });
+
+                it("bounds with altitude clamp the eye altitude both ways", function () {
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(-10, 10, 100),
+                        new GeoCoordinates(10, 30, 1000)
+                    );
+
+                    // Above the bounds ceiling
+                    placeCameraAt(mapView, new GeoCoordinates(0, 20, 5000));
+                    (mapView as any).constrainCameraPositionToBounds();
+                    let eye = mapView.projection.unprojectPoint(mapView.camera.position);
+                    expect(eye.altitude!).to.be.closeTo(1000, ALT_EPS);
+                    expect(eye.latitude).to.be.closeTo(0, 1e-6);
+
+                    // Below the bounds floor
+                    placeCameraAt(mapView, new GeoCoordinates(0, 20, -50));
+                    (mapView as any).constrainCameraPositionToBounds();
+                    eye = mapView.projection.unprojectPoint(mapView.camera.position);
+                    expect(eye.altitude!).to.be.closeTo(100, ALT_EPS);
+                });
+
+                it("sub-noise overshoot resting on a wall does not rewrite the pose", function () {
+                    // Regression: the geo round-trip is not idempotent, so a camera resting on
+                    // a wall re-reads a few ulps past it every frame. Rewriting for that kept
+                    // MapControls' foreign-write detector firing, which zeroed the smooth-zoom
+                    // damping every frame — the wheel stopped working entirely on a wall.
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        maxCameraHeight: 1000
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 1000 + 1e-9));
+                    const before = mapView.camera.position.clone();
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(mapView.camera.position).deep.equals(before);
+
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(-10, 10, 0),
+                        new GeoCoordinates(10, 30, 2000)
+                    );
+                    placeCameraAt(mapView, new GeoCoordinates(0, 30 + 1e-12, 500));
+                    const beforeLng = mapView.camera.position.clone();
+
+                    (mapView as any).constrainCameraPositionToBounds();
+
+                    expect(mapView.camera.position).deep.equals(beforeLng);
+                });
+            });
+        });
+    });
 });

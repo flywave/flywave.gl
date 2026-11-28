@@ -1400,10 +1400,16 @@ export class ViewRenderManager implements IViewRenderManager {
         // raw NaN would bake into the factor target and every AoStandard-
         // Material sampling it outputs NaN → WebGPU NaN pixels render BLACK.
         // A NaN AO sample means "no valid occlusion" → treat as white (1).
-        // `equal(v, v)` is false exactly for NaN, so select() maps NaN → 1.
+        // `equal(v, v)` is TRUE exactly for valid numbers, and select() is
+        // "cond ? a : b" (r187 ConditionalNode) — so the AO chain is kept on
+        // the equal=true lanes and the NaN lanes (equal=false) map to 1.
+        // Branch order matters: the inverted form select(float(1), aoChain)
+        // maps every VALID AO sample to 1 and kills material-mode SSAO
+        // entirely (measured: factor RT uniform 1.0 while the SSAO node's
+        // own RT carried 0.56-1.0 content).
         const aoSafe = (aoChain as { equal: (v: unknown) => unknown })
             .equal(aoChain)
-            .select(float(1), aoChain) as THREE.Node;
+            .select(aoChain, float(1)) as THREE.Node;
         // × on + (1-on): on=1 bakes the AO chain, on=0 bakes neutral white —
         // the mode/toggle switch is a uniform write, not a graph rebuild.
         const chain = (aoSafe as { mul: (v: unknown) => unknown })

@@ -38,6 +38,13 @@ const groundNormalPlanarProj = new THREE.Vector3(0, 0, 1);
 const groundPlane = new THREE.Plane(groundNormalPlanarProj.clone());
 const rayCaster = new THREE.Raycaster();
 const epsilon = 1e-5;
+/**
+ * Maximum target-clamp angular delta (radians) that the camera rig follows with a pan in
+ * {@link constrainTargetAndDistanceToViewBounds}. Gestures move the view center by a fraction
+ * of a degree per frame; a delta beyond this is noise (wall fighting a noisy derived target)
+ * or a transient (large lookAt) — the rig must not be swung across the scene for those.
+ */
+const MAX_TARGET_CLAMP_PAN_RAD = 0.05;
 
 /**
  * Cached ThreeJS instances for realtime maths.
@@ -137,8 +144,12 @@ export namespace MapViewUtils {
      * @param targetNDCy - Target y position in NDC space.
      * @param zoomLevel - The desired zoom level.
      * @param maxTiltAngle - The maximum tilt angle to comply by, in globe projection, in radian.
-     * @returns `false` if requested zoom cannot be achieved due to the map view's maximum bounds
-     * {@link MapView.geoMaxBounds},`true` otherwise.
+     * @returns `true` once the zoom has been applied. Maximum bounds are enforced per frame by
+     * {@link constrainTargetAndDistanceToViewBounds} (the view center is clamped into the
+     * bounds), so a zoom request is never rejected here — checking feasibility by invoking the
+     * constrain used to mutate the camera (pan + distance re-placement) even when the zoom was
+     * ultimately rejected, which slammed the camera toward the bounds center on every
+     * rejected scroll tick.
      */
     export function zoomOnTargetPosition(
         mapView: MapView,
@@ -169,20 +180,6 @@ export namespace MapViewUtils {
         ).target;
         const newCameraDistance = calculateDistanceFromZoomLevel(mapView, zoomLevel);
 
-        if (mapView.geoMaxBounds) {
-            // If map view has maximum bounds set, constrain camera target and distance to ensure
-            // they remain within bounds.
-            const constrained = constrainTargetAndDistanceToViewBounds(
-                cameraTarget,
-                newCameraDistance,
-                mapView
-            );
-            if (constrained.distance !== newCameraDistance) {
-                // Only indicate failure when zooming out. This avoids zoom in cancellations when
-                // camera is already at the maximum distance allowed by the view bounds.
-                return zoomLevel >= mapView.zoomLevel;
-            }
-        }
         // Set the camera distance according to the given zoom level.
         camera
             .getWorldDirection(camera.position)
@@ -602,11 +599,11 @@ export namespace MapViewUtils {
         /**
          * Constraints are checked similarly for planar and sphere. The extents of a top down view
          * (even if camera isn't top down) using the given camera distance are compared with those
-         * of the maximum bounds to compute a scale. There are two options:
-         * a) scale > 1. The view covers a larger area than the maximum bounds. The distance is
-         * is reduced to match the bounds extents and the target is set at the bounds center.
-         * b) scale <= 1. The view may fit within the bounds without changing the distance, only the
-         * target is moved to fit the whole view within the bounds.
+         * of the maximum bounds to compute a scale. On the plane the scale decides between
+         * zoom-capping (scale > 1: reduce distance, target at bounds center) and clamping the
+         * target into the view-shrunk bounds (scale <= 1). On the sphere the target is always
+         * clamped into the bounds (scale > 1: into the bounds as-is, since the shrunk region
+         * would degenerate) and the distance is never modified.
          **/
 
         const boundsSize = worldMaxBounds.getSize(cache.vector3[1]);
@@ -649,66 +646,70 @@ export namespace MapViewUtils {
             return constrained;
         }
 
-        // Spherical projection
-        if (scale > 1) {
-            // Set target to center of max bounds but keeping same height as unconstrained target.
-            worldMaxBounds.getCenter(constrained.target);
-            constrained.target.setLength(unconstrained.target.length());
-            constrained.distance /= scale;
-        } else {
-            // Compute the bounds where the target must be to ensure a top down view remains within
-            // the maximum bounds.
-            const targetMaxBounds = cache.obox3[0];
-            targetMaxBounds.copy(worldMaxBounds as OrientedBox3);
-            targetMaxBounds.position.setLength(unconstrained.target.length());
+        // Spherical projection — clamp the view center (target) into the bounds as a hard
+        // wall. The zoom distance is never modified and the target is never teleported:
+        // teleporting to the bounds center while shrinking the distance (the old scale>1
+        // branch) slammed the camera across the scene whenever the view outgrew the
+        // bounds, and re-placing the camera from the stale view direction at that shrunk
+        // distance produced the violent pull-back / below-terrain dive. The camera rig
+        // pans with the same angular delta as the target instead (radius preserving,
+        // altitude untouched), keeping the camera-to-target geometry consistent.
+        const targetMaxBounds = cache.obox3[0];
+        targetMaxBounds.copy(worldMaxBounds as OrientedBox3);
+        targetMaxBounds.position.setLength(unconstrained.target.length());
+        // With a top-down view larger than the bounds (scale > 1) the view-half-size
+        // shrink degenerates (negative extents), so the target clamps against the
+        // bounds as-is: the view center stays walled in while the zoom distance
+        // remains free.
+        if (scale <= 1) {
             targetMaxBounds.extents.sub(viewHalfSize);
-
-            // Project unconstrained target to local tangent plane at the max bounds center.
-            const rotMatrix = targetMaxBounds.getRotationMatrix(cache.matrix4[0]);
-            const localTarget = cache.vector3[1]
-                .copy(constrained.target)
-                .sub(targetMaxBounds.position)
-                .applyMatrix4(cache.matrix4[1].copy(rotMatrix).transpose())
-                .setZ(0);
-
-            // Clamp the projected target with the target bounds and check if it changes.
-            const constrainedLocalTarget = cache.vector3[2]
-                .copy(localTarget)
-                .clamp(
-                    cache.vector3[3].copy(targetMaxBounds.extents).multiplyScalar(-1),
-                    targetMaxBounds.extents
-                );
-            if (constrainedLocalTarget.equals(localTarget)) {
-                return unconstrained;
-            }
-
-            // Project the local constrained target back into the sphere.
-            constrained.target
-                .copy(constrainedLocalTarget)
-                .applyMatrix4(rotMatrix)
-                .add(targetMaxBounds.position);
-            const targetHeightSq = targetMaxBounds.position.lengthSq();
-            const constTargetDistSq = constrained.target.distanceToSquared(
-                targetMaxBounds.position
-            );
-            const constTargetDistToGround =
-                Math.sqrt(targetHeightSq) - Math.sqrt(targetHeightSq - constTargetDistSq);
-            constrained.target.addScaledVector(targetMaxBounds.zAxis, -constTargetDistToGround);
-
-            // Set the constrained target to the same height as the unconstrained one.
-            constrained.target.setLength(unconstrained.target.length());
         }
 
-        // Pan camera to constrained target and set constrained distance.
-        MapViewUtils.panCameraAroundGlobe(
-            mapView,
-            cache.vector3[1].copy(constrained.target),
-            cache.vector3[2].copy(unconstrained.target)
-        );
-        camera
-            .getWorldDirection(camera.position)
-            .multiplyScalar(-constrained.distance)
-            .add(constrained.target);
+        // Project unconstrained target to local tangent plane at the max bounds center.
+        const rotMatrix = targetMaxBounds.getRotationMatrix(cache.matrix4[0]);
+        const localTarget = cache.vector3[1]
+            .copy(constrained.target)
+            .sub(targetMaxBounds.position)
+            .applyMatrix4(cache.matrix4[1].copy(rotMatrix).transpose())
+            .setZ(0);
+
+        // Clamp the projected target with the target bounds and check if it changes.
+        const constrainedLocalTarget = cache.vector3[2]
+            .copy(localTarget)
+            .clamp(
+                cache.vector3[3].copy(targetMaxBounds.extents).multiplyScalar(-1),
+                targetMaxBounds.extents
+            );
+        if (constrainedLocalTarget.equals(localTarget)) {
+            return unconstrained;
+        }
+
+        // Project the local constrained target back into the sphere.
+        constrained.target
+            .copy(constrainedLocalTarget)
+            .applyMatrix4(rotMatrix)
+            .add(targetMaxBounds.position);
+        const targetHeightSq = targetMaxBounds.position.lengthSq();
+        const constTargetDistSq = constrained.target.distanceToSquared(targetMaxBounds.position);
+        const constTargetDistToGround =
+            Math.sqrt(targetHeightSq) - Math.sqrt(targetHeightSq - constTargetDistSq);
+        constrained.target.addScaledVector(targetMaxBounds.zAxis, -constTargetDistToGround);
+
+        // Set the constrained target to the same height as the unconstrained one.
+        constrained.target.setLength(unconstrained.target.length());
+
+        // Pan the camera rig with the same angular delta as the target — but only for
+        // plausible deltas. A huge one (walls fighting noisy derived targets, or a large
+        // transient lookAt) must not swing the rig across the scene: only the logical
+        // target is clamped then, the camera stays where it is and the next frame
+        // re-derives the target from the resting pose.
+        if (unconstrained.target.angleTo(constrained.target) <= MAX_TARGET_CLAMP_PAN_RAD) {
+            MapViewUtils.panCameraAroundGlobe(
+                mapView,
+                cache.vector3[1].copy(constrained.target),
+                cache.vector3[2].copy(unconstrained.target)
+            );
+        }
         return constrained;
     }
     /**
