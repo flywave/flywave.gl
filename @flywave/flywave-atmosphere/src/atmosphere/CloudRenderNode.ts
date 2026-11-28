@@ -47,10 +47,13 @@ import {
 
 import { CascadedShadowMaps } from "../clouds/CascadedShadowMaps";
 import { type CloudLayerLike, CloudLayers } from "../clouds/CloudLayer";
+import { type CloudShadowSource, unlinkCloudShadow } from "../clouds/cloudShadowBinding";
 import { CloudTextures } from "../clouds/CloudTextures";
 import { createCloudRenderer } from "../clouds/cloudTsl";
 import { CloudUniforms } from "../clouds/CloudUniforms";
-import { type QualityPreset } from "../clouds/QualityPresets";
+import { clampShadowCascadeCount, type QualityPreset } from "../clouds/QualityPresets";
+import { ShapeDetailOverride } from "../clouds/ShapeDetailOverride";
+import { computeCloudReprojectionMatrices } from "../clouds/viewReprojection";
 import { resolveResourceUrl } from "../resourceResolver";
 import { inverseProjectionMatrix } from "../tsl/accessors";
 import { TempNode, type Node } from "../tsl/node";
@@ -80,11 +83,15 @@ const _neighborOffsets9 = [
 ];
 
 const _getClosestFragment = Fn(([velocityTex, coord]: any) => {
+    // 9-tap neighborhood, nearest fragment: r holds the ray distance to the
+    // fragment (larger = farther), so the MINIMUM is the closest one. Its
+    // velocity drives the history lookup, as in the reference
+    // cloudsResolve.frag getClosestFragment (neighbor.r < result.r).
     const result = velocityTex.load(coord).toVar();
     for (const [x, y] of _neighborOffsets9) {
         if (x === 0 && y === 0) continue;
         const neighbor = velocityTex.load(coord.add(ivec2(x, y))).toConst();
-        result.assign(neighbor.r.greaterThan(result.r).select(neighbor, result));
+        result.assign(neighbor.r.lessThan(result.r).select(neighbor, result));
     }
     return result;
 });
@@ -167,6 +174,7 @@ export class CloudRenderNode extends TempNode {
     // (cloudRenderReady == false). Applied at the end of ensureCloudInit so
     // user-supplied quality/parameters take effect over the "high" default.
     private pendingConfig: Record<string, unknown> | null = null;
+    private readonly m_shapeDetailOverride = new ShapeDetailOverride();
     private renderCloudsFn: ((a: any, b: any, c: any) => any) | null = null;
     private shadowMarchFn: ((cascadeIndex?: number) => any) | null = null;
     // Virtual camera for the cloud-shadow cascade — only used when the RTE
@@ -195,15 +203,11 @@ export class CloudRenderNode extends TempNode {
     private prevFrameTime = 0;
     private readonly prevProjectionMatrix: Matrix4 = new Matrix4();
     private readonly prevViewMatrix: Matrix4 = new Matrix4();
-    private readonly prevCamPos = new Vector3();
     private hasPrevCamTransform = false;
 
     private readonly _tmpJitteredProj = new Matrix4();
     private readonly _tmpCurVP = new Matrix4();
     private readonly _tmpReprojection = new Matrix4();
-    private readonly _tmpDeltaRot = new Matrix4();
-    private readonly _tmpDeltaTrans = new Matrix4();
-    private readonly _tmpDelta = new Matrix4();
     private readonly _tmpE2wRot = new Matrix4();
     private readonly _tmpSurfaceNormal = new Vector3();
     private readonly _tmpSunWorld = new Vector3();
@@ -510,7 +514,7 @@ export class CloudRenderNode extends TempNode {
             u.secondaryStepScale.value = config.secondaryStepScale;
 
         if (config.shadowCascadeCount != null)
-            u.shadowCascadeCount.value = config.shadowCascadeCount;
+            u.shadowCascadeCount.value = clampShadowCascadeCount(config.shadowCascadeCount);
         if (config.maxShadowFilterRadius != null)
             u.maxShadowFilterRadius.value = config.maxShadowFilterRadius;
 
@@ -585,22 +589,18 @@ export class CloudRenderNode extends TempNode {
         if (config.turbulence != null) u.turbulenceEnabled.value = config.turbulence ? 1 : 0;
         if (config.opticalDepthTailScale != null)
             u.opticalDepthTailScale.value = config.opticalDepthTailScale;
-        if (config.shapeDetail != null) {
-            // Restore or zero out per-layer shapeDetailAmount based on the flag
-            for (const layer of u.layers) {
-                layer.shapeDetailAmount = config.shapeDetail ? layer.userShapeDetailAmount ?? 1 : 0;
-            }
-            if (!config.shapeDetail) {
-                // Cache the current amounts so they can be restored later
-                for (const layer of u.layers) {
-                    layer.userShapeDetailAmount = layer.shapeDetailAmount;
-                }
-            }
+
+        // Layers first, then the shapeDetail switch on top of them: the switch
+        // is documented to override every layer when it is `false`.
+        if (config.layers != null) {
+            // A theme `layers` array replaces the stack. Slots it leaves out
+            // become inert instead of keeping a previous layer.
+            u.layers.replace(config.layers);
+            this.m_shapeDetailOverride.reset();
             u.updateLayers();
         }
-
-        if (config.layers != null) {
-            u.layers.set(config.layers);
+        if (config.shapeDetail != null) {
+            this.m_shapeDetailOverride.apply(u.layers, config.shapeDetail);
             u.updateLayers();
         }
     }
@@ -782,6 +782,22 @@ export class CloudRenderNode extends TempNode {
         this.hasPrevCam = true;
     }
 
+    /**
+     * Clamp the configured cascade count and make the cascade layout follow it.
+     * Returns the effective count for this frame.
+     */
+    private syncShadowCascadeCount(): number {
+        const count = clampShadowCascadeCount(this.cloudUniforms.shadowCascadeCount.value);
+        this.cloudUniforms.shadowCascadeCount.value = count;
+        if (count !== this.cascadedShadowMaps.cascadeCount) {
+            this.cascadedShadowMaps.cascadeCount = count;
+            // Fresh splits: restart the shadow temporal bootstrap so no cascade
+            // blends against a history laid out for the previous count.
+            this._shadowResolveFrameCount = 0;
+        }
+        return count;
+    }
+
     override updateBefore({ renderer }: NodeFrame): void {
         if (renderer == null || !this.cloudRenderReady || this.renderCloudsFn == null) {
             return;
@@ -887,6 +903,12 @@ export class CloudRenderNode extends TempNode {
                     cascadeCam = vcam;
                 }
 
+                // The sampled cascade count drives the frustum splits, so the
+                // cascades always tile the whole shadow range. A quality preset
+                // lowering the count used to keep three-way splits: everything
+                // past the second split then fell outside every sampled
+                // cascade and lost its cloud shadow.
+                const cascadeCount = this.syncShadowCascadeCount();
                 this.cascadedShadowMaps.update(cascadeCam, sunWorld, undefined, shadowDistance);
 
                 this.cloudUniforms.shadowViewMatrix.value.copy(cascadeCam.matrixWorldInverse);
@@ -908,7 +930,7 @@ export class CloudRenderNode extends TempNode {
                     );
                 }
 
-                for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
+                for (let i = 0; i < cascadeCount; i++) {
                     const cascade = this.cascadedShadowMaps.cascades[i];
                     this.cloudUniforms.shadowMatrices[i].value.copy(cascade.matrix);
                     this.cloudUniforms.inverseShadowMatrices[i].value.copy(cascade.inverseMatrix);
@@ -960,11 +982,11 @@ export class CloudRenderNode extends TempNode {
 
                 // Push shadow data to AtmosphereContext for ground shadow projection.
                 atmoCtx.cloudShadowEnabled = true;
-                atmoCtx.cloudShadowCascadeCount = SHADOW_CASCADE_COUNT;
+                atmoCtx.cloudShadowArrayNode = this.shadowArrayNode;
+                atmoCtx.cloudShadowCascadeCount = cascadeCount;
                 atmoCtx.cloudShadowFar = this.cascadedShadowMaps.far;
                 atmoCtx.cloudShadowTopHeight = this.cloudUniforms.shadowTopHeight.value;
-                atmoCtx.cloudShadowArrayNode = this.shadowArrayNode;
-                for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
+                for (let i = 0; i < cascadeCount; i++) {
                     atmoCtx.cloudShadowMatrices[i].copy(this.cloudUniforms.shadowMatrices[i].value);
                     atmoCtx.cloudShadowIntervals[i].copy(
                         this.cloudUniforms.shadowIntervals[i].value as Vector2
@@ -1028,32 +1050,13 @@ export class CloudRenderNode extends TempNode {
                 reprojection.elements[8] += jitterDx * 2;
                 reprojection.elements[9] += jitterDy * 2;
             }
-            reprojection.multiply(this.prevViewMatrix);
-            this.cloudUniforms.prevViewProjection.value.copy(reprojection);
-
-            const deltaRot = this._tmpDeltaRot.multiplyMatrices(
+            computeCloudReprojectionMatrices(
+                reprojection,
                 this.prevViewMatrix,
-                jitterCamera.matrixWorld
+                jitterCamera.matrixWorld,
+                this.cloudUniforms.prevViewProjection.value,
+                this.viewReprojectionMatrix.value
             );
-            deltaRot.elements[12] = 0;
-            deltaRot.elements[13] = 0;
-            deltaRot.elements[14] = 0;
-            const dx = jitterCamera.position.x - this.prevCamPos.x;
-            const dy = jitterCamera.position.y - this.prevCamPos.y;
-            const dz = jitterCamera.position.z - this.prevCamPos.z;
-            const deltaTrans = this._tmpDeltaTrans.makeTranslation(
-                this.prevViewMatrix.elements[0] * dx +
-                    this.prevViewMatrix.elements[4] * dy +
-                    this.prevViewMatrix.elements[8] * dz,
-                this.prevViewMatrix.elements[1] * dx +
-                    this.prevViewMatrix.elements[5] * dy +
-                    this.prevViewMatrix.elements[9] * dz,
-                this.prevViewMatrix.elements[2] * dx +
-                    this.prevViewMatrix.elements[6] * dy +
-                    this.prevViewMatrix.elements[10] * dz
-            );
-            const delta = this._tmpDelta.multiplyMatrices(deltaRot, deltaTrans);
-            this.viewReprojectionMatrix.value.multiplyMatrices(reprojection, delta);
         }
 
         renderer.setRenderTarget(this.lowResRT);
@@ -1079,7 +1082,6 @@ export class CloudRenderNode extends TempNode {
 
         this.prevProjectionMatrix.copy(jitterCamera.projectionMatrix);
         this.prevViewMatrix.copy(jitterCamera.matrixWorldInverse);
-        this.prevCamPos.copy(jitterCamera.position);
         this.hasPrevCamTransform = true;
 
         this.cloudResolveCountNode.value = this._cloudResolveFrameCount;
@@ -1157,7 +1159,6 @@ export class CloudRenderNode extends TempNode {
         for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
             this.cloudUniforms.shadowTextureNodes[i] = this.shadowNodes[i];
         }
-        this.cloudUniforms.shadowCascadeCount.value = SHADOW_CASCADE_COUNT;
 
         const u = this.cloudUniforms;
 
@@ -1487,8 +1488,6 @@ export class CloudRenderNode extends TempNode {
 
         // Combined shadow MRT: all cascades in 1 pass
         if (this.shadowMarchFn != null) {
-            this.cloudUniforms.shadowCascadeCount.value = SHADOW_CASCADE_COUNT;
-
             // Shadow render: 1 MRT pass, all cascades
             {
                 const mrtEntries: Record<string, any> = {};
@@ -1592,6 +1591,7 @@ export class CloudRenderNode extends TempNode {
     }
 
     override dispose(): void {
+        this.releaseGroundShadow();
         this.lowResRT.dispose();
         this.historyRT.dispose();
         this.resolveRT.dispose();
@@ -1605,6 +1605,23 @@ export class CloudRenderNode extends TempNode {
         this.shadowResolveMaterial.dispose();
         this.mesh.geometry.dispose();
         super.dispose();
+    }
+
+    /**
+     * Unlink this node's shadow atlas from the atmosphere context. The
+     * atmosphere light samples it through that context, and nothing else ever
+     * cleared it: with the clouds switched off the ground kept reading the
+     * atlas of this (now disposed) node.
+     */
+    private releaseGroundShadow(): void {
+        if (this._renderer == null) return;
+        let context: CloudShadowSource;
+        try {
+            context = getAtmosphereContext(this._renderer);
+        } catch {
+            return; // The atmosphere context is already gone (teardown).
+        }
+        unlinkCloudShadow(context, this.shadowArrayNode);
     }
 }
 

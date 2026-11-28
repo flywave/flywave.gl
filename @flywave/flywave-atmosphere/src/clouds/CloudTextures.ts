@@ -31,11 +31,16 @@ export class CloudTextures {
         const existing = _textureCache.get(resolvedPath);
         if (existing) return existing;
 
-        const promise = (async () => {
+        const promise: Promise<CloudTextures> = (async () => {
             const instance = new CloudTextures();
             await instance._doLoad(resolvedPath);
             return instance;
-        })();
+        })().catch((error: unknown) => {
+            // Never memoize a failure: the next load() retries instead of every
+            // caller receiving the same rejected promise until the page reloads.
+            _textureCache.delete(resolvedPath);
+            throw error;
+        });
 
         _textureCache.set(resolvedPath, promise);
         return promise;

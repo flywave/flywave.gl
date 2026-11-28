@@ -103,7 +103,7 @@ export class CascadedShadowMaps {
         const splits = this.splits;
         const far = this.far;
         splitFrustum(this.splitMode, cascadeCount, camera.near, far, this.splitLambda, splits);
-        this.cameraFrustum.setFromCamera(camera.projectionMatrixInverse, far);
+        this.cameraFrustum.setFromCamera(camera, far);
         this.cameraFrustum.split(splits, this.frusta);
 
         const cascades = this.cascades;

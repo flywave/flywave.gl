@@ -144,3 +144,74 @@ describe("CloudUniforms（质量预设与动态更新）", function () {
         expect(u.maxIterationCount.value).to.equal(500);
     });
 });
+
+describe("CloudUniforms（第 4 层，alpha 通道）", function () {
+    const layerSummary = (u: CloudUniforms): number[] => [
+        u.minHeight.value,
+        u.maxHeight.value,
+        u.shadowBottomHeight.value,
+        u.shadowTopHeight.value
+    ];
+
+    it("四层全配时第 4 层计入 marching 壳与阴影范围", function () {
+        const u = new CloudUniforms(
+            new CloudLayers([
+                { altitude: 1500, height: 1000, densityScale: 0.2, shadow: true },
+                { altitude: 5000, height: 800, densityScale: 0.05, shadow: true },
+                { altitude: 9000, height: 600, densityScale: 0.01, shadow: true },
+                { channel: "a", altitude: 12000, height: 1500, densityScale: 0.05, shadow: true }
+            ])
+        );
+        // maxHeight/shadowTop at 13500: the fourth layer sits above the other three,
+        // so leaving it out of the loops put it outside the march shell for good.
+        expect(layerSummary(u)).to.deep.equal([1500, 13500, 1500, 13500]);
+        expect(u.shadowLayerMask.value.toArray()).to.deep.equal([1, 1, 1, 1]);
+    });
+
+    it("第 4 层在最底层时下移壳底与阴影底", function () {
+        // The low layer must sit in slot 3: slots 1 and 2 are left inert.
+        const u = new CloudUniforms(
+            new CloudLayers([
+                { altitude: 3000, height: 1000, densityScale: 0.2, shadow: true },
+                {},
+                {},
+                { channel: "a", altitude: 500, height: 400, densityScale: 0.1, shadow: true }
+            ])
+        );
+        expect(layerSummary(u)).to.deep.equal([500, 4000, 500, 4000]);
+    });
+
+    it("只给前三层时结果与以往一致（第 4 槽惰性）", function () {
+        const u = new CloudUniforms(
+            new CloudLayers([
+                { altitude: 1500, height: 1000, densityScale: 0.2, shadow: true },
+                { altitude: 5000, height: 800, densityScale: 0.05, shadow: true },
+                { altitude: 9000, height: 600, densityScale: 0.01, shadow: false }
+            ])
+        );
+        expect(layerSummary(u)).to.deep.equal([1500, 9600, 1500, 5800]);
+    });
+
+    it("第 4 层 shadow=false 不进阴影范围，但仍在 marching 壳内", function () {
+        const u = new CloudUniforms(
+            new CloudLayers([
+                { altitude: 1500, height: 1000, densityScale: 0.2, shadow: true },
+                { channel: "a", altitude: 12000, height: 1500, densityScale: 0.05, shadow: false }
+            ])
+        );
+        expect(layerSummary(u)).to.deep.equal([1500, 13500, 1500, 2500]);
+    });
+
+    it("replace 后重算：换一套层数包络跟随", function () {
+        const u = new CloudUniforms(new CloudLayers(CloudLayers.DEFAULT));
+        u.layers.replace([
+            { channel: "r", altitude: 1400, height: 900, densityScale: 0.18, shadow: true },
+            { channel: "g", altitude: 8000, height: 500, densityScale: 0.02, shadow: false }
+        ]);
+        u.updateLayers();
+        expect(layerSummary(u)).to.deep.equal([1400, 8500, 1400, 2300]);
+        // Slots the array does not mention are inert, not the default cirrus.
+        expect(u.maxLayerHeights.value.z).to.equal(0);
+        expect(u.densityScales.value.z).to.equal(0.2);
+    });
+});

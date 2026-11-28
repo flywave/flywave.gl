@@ -186,6 +186,23 @@ export class CloudLayers extends Array<CloudLayer> {
         return this;
     }
 
+    /** Every slot back to the inert {@link CloudLayer.DEFAULT} (height 0 renders nothing). */
+    reset(): this {
+        for (let i = 0; i < 4; ++i) {
+            this[i].copy(CloudLayer.DEFAULT);
+        }
+        return this;
+    }
+
+    /**
+     * Replace the stack with `options`. Unlike {@link set}, which is a per-slot
+     * partial update, slots that `options` does not mention become inert instead
+     * of keeping whatever layer was there before.
+     */
+    replace(options?: readonly CloudLayerLike[]): this {
+        return this.reset().set(options);
+    }
+
     get localWeatherChannels(): string {
         return this[0].channel + this[1].channel + this[2].channel + this[3].channel;
     }

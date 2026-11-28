@@ -159,4 +159,42 @@ describe("CloudLayers（4 层容器 + 打包）", function () {
         expect(layers[3].shadow).to.equal(true);
         expect(layers[0].densityScale).to.equal(0.2); // fields not provided are kept
     });
+
+    it("reset：全部槽位回到惰性默认层（height 0）", function () {
+        const layers = new CloudLayers(CloudLayers.DEFAULT);
+        layers.reset();
+        for (let i = 0; i < 4; ++i) {
+            expect(layers[i].height, `layer ${i}`).to.equal(0);
+            expect(layers[i].altitude, `layer ${i}`).to.equal(0);
+            expect(layers[i].shadow, `layer ${i}`).to.equal(false);
+            expect(layers[i].channel, `layer ${i}`).to.equal("r");
+        }
+    });
+
+    it("replace：数组替换整栈，未提供的槽位惰性而不是保留旧层", function () {
+        const layers = new CloudLayers(CloudLayers.DEFAULT);
+        layers.replace([{ altitude: 1400, height: 900, densityScale: 0.18, shadow: true }]);
+        expect(layers[0].altitude).to.equal(1400);
+        expect(layers[0].shadow).to.equal(true);
+        // The default mid cumulus (1000-2200) and cirrus (7500-8000) are gone.
+        expect(layers[1].height).to.equal(0);
+        expect(layers[2].height).to.equal(0);
+        expect(layers[3].height).to.equal(0);
+        expect(layers[1].shadow).to.equal(false);
+    });
+
+    it("replace(undefined) 等价于 reset", function () {
+        const layers = new CloudLayers(CloudLayers.DEFAULT);
+        layers.replace(undefined);
+        expect(layers[0].height).to.equal(0);
+        expect(layers[2].height).to.equal(0);
+    });
+
+    it("replace 之后 set 仍是逐槽部分更新", function () {
+        const layers = new CloudLayers();
+        layers.replace([{ altitude: 100, height: 50 }]);
+        layers.set([{ shadow: true }]);
+        expect(layers[0].altitude).to.equal(100);
+        expect(layers[0].shadow).to.equal(true);
+    });
 });

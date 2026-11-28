@@ -54,6 +54,7 @@ import {
 } from "../atmosphere/runtime";
 import { stbn, stbnFixed } from "../tsl/STBNTextureNode";
 import type { CloudUniforms } from "./CloudUniforms";
+import { MAX_SHADOW_CASCADE_COUNT } from "./QualityPresets";
 
 const RECIPROCAL_PI = 1.0 / Math.PI;
 const RECIPROCAL_PI4 = 1.0 / (4.0 * Math.PI);
@@ -726,6 +727,67 @@ export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number =
 /*  Shadow sampling: reconstruct optical depth from BSM texture                 */
 /* -------------------------------------------------------------------------- */
 
+/* -------------------------------------------------------------------------- */
+/*  Cascade selection with stochastic fade                                    */
+/*  Transliteration of the reference getFadedCascadeIndex                      */
+/*  (three-geospatial core/cascadedShadowMaps.glsl).                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Picks the shadow cascade of a fragment, dithering across the split between
+ * two cascades. Walks the cascades in order, each interval widened by half its
+ * fade margin: the last one containing `orthoDepth` becomes `next` and the one
+ * before it `prev`. The jitter then picks `next` with a probability that RISES
+ * with depth through the widened band, so the nearer cascade is used below the
+ * split and the farther one above it. Returns -1 when no cascade applies.
+ *
+ * `orthoDepth` is the view depth normalized to [near, far] of the shadow window.
+ */
+const createSelectShadowCascade = (u: CloudUniforms) =>
+    Fn(([orthoDepth, jitter]: [any, any]) => {
+        const nextIndex = int(-1).toVar();
+        const prevIndex = int(-1).toVar();
+        const alpha = float(0).toVar();
+
+        for (let i = 0; i < MAX_SHADOW_CASCADE_COUNT; i++) {
+            const x = u.shadowIntervals[i].x;
+            const y = u.shadowIntervals[i].y;
+
+            // The fade margin grows with the squared distance of the nearest
+            // split edge: wider where the cascades are coarse.
+            const center = x.add(y).mul(0.5);
+            const closestEdge = orthoDepth.lessThan(center).select(x, y);
+            const margin = closestEdge.mul(closestEdge).mul(0.5);
+            const extX = x.sub(margin.mul(0.5));
+            const extY = y.add(margin.mul(0.5));
+            const depthToX = orthoDepth.sub(extX);
+
+            // The last cascade is never faded out: it owns everything past its
+            // near edge. Cascades past the configured count do not exist.
+            const isLast = u.shadowCascadeCount.equal(float(i + 1));
+            const hit = u.shadowCascadeCount
+                .greaterThan(float(i))
+                .and(
+                    isLast.select(
+                        orthoDepth.greaterThanEqual(extX),
+                        orthoDepth.greaterThanEqual(extX).and(orthoDepth.lessThan(extY))
+                    )
+                );
+            const a = isLast
+                .select(depthToX, min(depthToX, extY.sub(orthoDepth)))
+                .div(margin.max(1e-7))
+                .clamp(0, 1);
+
+            If(hit, () => {
+                prevIndex.assign(nextIndex);
+                nextIndex.assign(int(i));
+                alpha.assign(a);
+            });
+        }
+
+        return jitter.lessThanEqual(alpha).select(nextIndex, prevIndex);
+    });
+
 export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
     // Helper: compute cascade-specific projection (UV + inBounds) for given index.
     // Input position is in corrected ECEF; convert to world space (matching reference).
@@ -841,6 +903,7 @@ export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
             .sub(u.shadowCameraNear)
             .div(u.shadowCameraFar.sub(u.shadowCameraNear));
 
+        const selectShadowCascade = createSelectShadowCascade(u);
         const sampleCascade = (idx: number) =>
             radius
                 .lessThan(0.1)
@@ -852,74 +915,15 @@ export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
         const od = float(0).toVar();
 
         If(earlyOut.not(), () => {
-            const i0x = u.shadowIntervals[0].x;
-            const i0y = u.shadowIntervals[0].y;
-            const i1x = u.shadowIntervals[1].x;
-            const i1y = u.shadowIntervals[1].y;
-
-            const cascadeIdx = int(0).toVar();
-            const useNext = float(0).toVar();
-
-            const c0Center = i0x.add(i0y).mul(0.5);
-            const c0Closest = orthoDepth.lessThan(c0Center).select(i0x, i0y);
-            const c0Margin = c0Closest.mul(c0Closest).mul(0.5);
-            const c0IntX = i0x.sub(c0Margin.mul(0.5));
-            const c0IntY = i0y.add(c0Margin.mul(0.5));
-            const c0Alpha = min(orthoDepth.sub(c0IntX), c0IntY.sub(orthoDepth))
-                .div(c0Margin.max(1e-7))
-                .clamp(0, 1);
-
-            const c1Center = i1x.add(i1y).mul(0.5);
-            const c1Closest = orthoDepth.lessThan(c1Center).select(i1x, i1y);
-            const c1Margin = c1Closest.mul(c1Closest).mul(0.5);
-            const c1IntX = i1x.sub(c1Margin.mul(0.5));
-            const c1IntY = i1y.add(c1Margin.mul(0.5));
-            const c1Alpha = orthoDepth.sub(c1IntX).div(c1Margin.max(1e-7)).clamp(0, 1);
-
-            If(u.shadowCascadeCount.greaterThan(2).and(orthoDepth.greaterThanEqual(c1IntY)), () => {
-                cascadeIdx.assign(int(2));
-            })
-                .ElseIf(
-                    u.shadowCascadeCount.greaterThan(1).and(orthoDepth.greaterThanEqual(c0IntY)),
-                    () => {
-                        cascadeIdx.assign(int(1));
-                        If(
-                            u.shadowCascadeCount
-                                .greaterThan(2)
-                                .and(orthoDepth.greaterThanEqual(c1IntX))
-                                .and(c1Alpha.lessThan(1)),
-                            () => {
-                                useNext.assign(
-                                    jitterVal.lessThanEqual(c1Alpha).select(float(1), float(0))
-                                );
-                            }
-                        );
-                    }
-                )
-                .Else(() => {
-                    cascadeIdx.assign(int(0));
-                    If(
-                        u.shadowCascadeCount
-                            .greaterThan(1)
-                            .and(orthoDepth.greaterThanEqual(c0IntX))
-                            .and(c0Alpha.lessThan(1)),
-                        () => {
-                            useNext.assign(
-                                jitterVal.lessThanEqual(c0Alpha).select(float(1), float(0))
-                            );
-                        }
-                    );
-                });
-
-            const finalIdx = useNext.greaterThan(0.5).select(cascadeIdx.add(int(1)), cascadeIdx);
-
-            If(finalIdx.equal(int(0)), () => {
+            const cascadeIndex = selectShadowCascade(orthoDepth, jitterVal);
+            // -1 (no cascade): the fragment is outside every cascade.
+            If(cascadeIndex.equal(int(0)), () => {
                 od.assign(sampleCascade(0));
             })
-                .ElseIf(finalIdx.equal(int(1)), () => {
+                .ElseIf(cascadeIndex.equal(int(1)), () => {
                     od.assign(sampleCascade(1));
                 })
-                .Else(() => {
+                .ElseIf(cascadeIndex.equal(int(2)), () => {
                     od.assign(sampleCascade(2));
                 });
         });
@@ -997,85 +1001,20 @@ export const createSampleShadowOpticalDepthSingle = (u: CloudUniforms) => {
 
         const sampleCascade = (idx: number) =>
             sampleCascadeSingle(idx, rayPosition, distanceToTop, distanceOffset, jitter);
+        const selectShadowCascade = createSelectShadowCascade(u);
 
         const od = float(0).toVar();
 
         If(earlyOut.not(), () => {
-            // Compute cascade index with stochastic fade
-            // Interval 0: [0, c0End], Interval 1: [c0End, c1End], Interval 2: [c1End, 1]
-            const i0x = u.shadowIntervals[0].x;
-            const i0y = u.shadowIntervals[0].y;
-            const i1x = u.shadowIntervals[1].x;
-            const i1y = u.shadowIntervals[1].y;
-
-            // Check each cascade for fade
-            const cascadeIdx = int(0).toVar();
-            const useNext = float(0).toVar();
-
-            // Check cascade 0 → 1 boundary
-            const c0Center = i0x.add(i0y).mul(0.5);
-            const c0Closest = orthoDepth.lessThan(c0Center).select(i0x, i0y);
-            const c0Margin = c0Closest.mul(c0Closest).mul(0.5);
-            const c0IntX = i0x.sub(c0Margin.mul(0.5));
-            const c0IntY = i0y.add(c0Margin.mul(0.5));
-            const c0Alpha = min(orthoDepth.sub(c0IntX), c0IntY.sub(orthoDepth))
-                .div(c0Margin.max(1e-7))
-                .clamp(0, 1);
-
-            // Check cascade 1 → 2 boundary
-            const c1Center = i1x.add(i1y).mul(0.5);
-            const c1Closest = orthoDepth.lessThan(c1Center).select(i1x, i1y);
-            const c1Margin = c1Closest.mul(c1Closest).mul(0.5);
-            const c1IntX = i1x.sub(c1Margin.mul(0.5));
-            const c1IntY = i1y.add(c1Margin.mul(0.5));
-            const c1Alpha = orthoDepth.sub(c1IntX).div(c1Margin.max(1e-7)).clamp(0, 1);
-
-            If(u.shadowCascadeCount.greaterThan(2).and(orthoDepth.greaterThanEqual(c1IntY)), () => {
-                cascadeIdx.assign(int(2));
-            })
-                .ElseIf(
-                    u.shadowCascadeCount.greaterThan(1).and(orthoDepth.greaterThanEqual(c0IntY)),
-                    () => {
-                        // In c1 region, possibly fading to c2
-                        cascadeIdx.assign(int(1));
-                        If(
-                            u.shadowCascadeCount
-                                .greaterThan(2)
-                                .and(orthoDepth.greaterThanEqual(c1IntX))
-                                .and(c1Alpha.lessThan(1)),
-                            () => {
-                                useNext.assign(
-                                    jitterVal.lessThanEqual(c1Alpha).select(float(1), float(0))
-                                );
-                            }
-                        );
-                    }
-                )
-                .Else(() => {
-                    // In c0 region, possibly fading to c1
-                    cascadeIdx.assign(int(0));
-                    If(
-                        u.shadowCascadeCount
-                            .greaterThan(1)
-                            .and(orthoDepth.greaterThanEqual(c0IntX))
-                            .and(c0Alpha.lessThan(1)),
-                        () => {
-                            useNext.assign(
-                                jitterVal.lessThanEqual(c0Alpha).select(float(1), float(0))
-                            );
-                        }
-                    );
-                });
-
-            const finalIdx = useNext.greaterThan(0.5).select(cascadeIdx.add(int(1)), cascadeIdx);
-
-            If(finalIdx.equal(int(0)), () => {
+            const cascadeIndex = selectShadowCascade(orthoDepth, jitterVal);
+            // -1 (no cascade): the fragment is outside every cascade.
+            If(cascadeIndex.equal(int(0)), () => {
                 od.assign(sampleCascade(0));
             })
-                .ElseIf(finalIdx.equal(int(1)), () => {
+                .ElseIf(cascadeIndex.equal(int(1)), () => {
                     od.assign(sampleCascade(1));
                 })
-                .Else(() => {
+                .ElseIf(cascadeIndex.equal(int(2)), () => {
                     od.assign(sampleCascade(2));
                 });
         });

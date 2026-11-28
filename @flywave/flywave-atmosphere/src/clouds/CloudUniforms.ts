@@ -268,16 +268,24 @@ export class CloudUniforms {
         this.minIntervalHeights.value.copy(minInt);
         this.maxIntervalHeights.value.copy(maxInt);
 
-        const alts = [layers[0].altitude, layers[1].altitude, layers[2].altitude];
+        const alts = [
+            layers[0].altitude,
+            layers[1].altitude,
+            layers[2].altitude,
+            layers[3].altitude
+        ];
         const topHeights = [
             layers[0].altitude + layers[0].height,
             layers[1].altitude + layers[1].height,
-            layers[2].altitude + layers[2].height
+            layers[2].altitude + layers[2].height,
+            layers[3].altitude + layers[3].height
         ];
-        // Match reference: only layers with non-zero densityScale contribute to bounds.
+        // Only layers with non-zero densityScale and a height contribute to the
+        // bounds. Every slot counts, the fourth (alpha-channel) layer included:
+        // leaving it out puts it outside the march shell and it never renders.
         let minH = Infinity;
         let maxH = 0;
-        for (let i = 0; i < 3; ++i) {
+        for (let i = 0; i < 4; ++i) {
             if (layers[i].densityScale > 0 && layers[i].height > 0) {
                 if (alts[i] < minH) minH = alts[i];
                 if (topHeights[i] > maxH) maxH = topHeights[i];
@@ -288,7 +296,7 @@ export class CloudUniforms {
         // shadowTopHeight/shadowBottomHeight: only layers with shadow=true contribute.
         let shadowTopH = 0;
         let shadowBottomH = Infinity;
-        for (let i = 0; i < 3; ++i) {
+        for (let i = 0; i < 4; ++i) {
             if (layers[i].shadow && layers[i].height > 0) {
                 if (topHeights[i] > shadowTopH) shadowTopH = topHeights[i];
                 if (alts[i] < shadowBottomH) shadowBottomH = alts[i];

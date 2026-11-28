@@ -2,7 +2,11 @@
 
 import { expect } from "chai";
 
-import { qualityPresets } from "../../src/clouds/QualityPresets";
+import {
+    clampShadowCascadeCount,
+    MAX_SHADOW_CASCADE_COUNT,
+    qualityPresets
+} from "../../src/clouds/QualityPresets";
 
 describe("QualityPresets（云质量预设）", function () {
     it("四个预设全部存在", function () {
@@ -81,6 +85,35 @@ describe("QualityPresets（云质量预设）", function () {
             expect(p.shadowMinTransmittance, `${name}.shadowMinTransmittance`).to.be.above(0);
             expect(p.maxIterationCountToSun, `${name}.sunMarch`).to.be.at.least(0);
             expect(p.shadowCascadeCount, `${name}.cascades`).to.be.within(1, 4);
+        }
+    });
+});
+
+describe("clampShadowCascadeCount（级联数钳制）", function () {
+    it("钳制到 [1, MAX]，取整，非有限值回退 MAX", function () {
+        const cases: ReadonlyArray<[number, number]> = [
+            [-5, 1],
+            [0, 1],
+            [0.4, 1],
+            [1, 1],
+            [2, 2],
+            [2.6, 3],
+            [3, 3],
+            [4, 3],
+            [99, 3],
+            [Number.NaN, 3],
+            [Number.POSITIVE_INFINITY, 3]
+        ];
+        for (const [value, expected] of cases) {
+            expect(clampShadowCascadeCount(value), `value ${value}`).to.equal(expected);
+        }
+        expect(clampShadowCascadeCount(7, 2)).to.equal(2);
+    });
+
+    it("MAX 与管线实际渲染的级联数一致", function () {
+        expect(MAX_SHADOW_CASCADE_COUNT).to.equal(qualityPresets.high.shadowCascadeCount);
+        for (const p of Object.values(qualityPresets)) {
+            expect(clampShadowCascadeCount(p.shadowCascadeCount)).to.equal(p.shadowCascadeCount);
         }
     });
 });

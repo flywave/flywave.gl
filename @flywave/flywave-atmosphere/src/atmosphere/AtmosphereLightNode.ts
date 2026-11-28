@@ -36,6 +36,7 @@ import {
     Vector2
 } from "three/webgpu";
 
+import { hashValues } from "../tsl/utils";
 import { type AtmosphereContext, getAtmosphereContext } from "./AtmosphereContext";
 import type { AtmosphereLight } from "./AtmosphereLight";
 import { getTransmittanceToSun } from "./common";
@@ -76,6 +77,9 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
     private readonly cloudShadowRawTextureNodes: any[] = [null, null, null, null];
     private cloudShadowArrayNode: any = null;
     private _cloudShadowTexReady = false;
+    // Bumped whenever the bound cloud shadow atlas changes; folded into the
+    // program cache key so lit materials rebuild against the new binding.
+    private m_cloudShadowBinding = 0;
 
     private readonly _setupDone = false;
 
@@ -86,7 +90,8 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
 
     override customCacheKey(): number {
         const baseKey = super.customCacheKey?.() ?? 0;
-        return baseKey * 2 + (this._cloudShadowTexReady ? 1 : 0);
+        if (!this._cloudShadowTexReady) return baseKey * 2;
+        return hashValues(baseKey * 2 + 1, this.m_cloudShadowBinding);
     }
 
     override updateBefore(frame: NodeFrame): void {
@@ -119,12 +124,23 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                     this.cloudShadowIntervals[i].value.copy(ctx.cloudShadowIntervals[i]);
                 }
             }
-            if (ctx.cloudShadowArrayNode != null && !this._cloudShadowTexReady) {
+            // Bind by identity. The cloud node is recreated, atlas included,
+            // whenever clouds are switched back on: a latch that could only go
+            // true kept sampling the atlas of the disposed node forever.
+            if (
+                ctx.cloudShadowArrayNode != null &&
+                ctx.cloudShadowArrayNode !== this.cloudShadowArrayNode
+            ) {
                 this.cloudShadowArrayNode = ctx.cloudShadowArrayNode;
                 this._cloudShadowTexReady = true;
+                this.m_cloudShadowBinding++;
             }
         } else {
             this.cloudShadowEnabled.value = 0;
+            // Drop the binding so the next cloud node binds its own atlas; the
+            // cache-key flip rebuilds the lit materials against it.
+            this._cloudShadowTexReady = false;
+            this.cloudShadowArrayNode = null;
         }
     }
 

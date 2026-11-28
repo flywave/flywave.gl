@@ -138,7 +138,7 @@ export interface CloudConfig {
      * - `"low"` — fastest, coarsest, ~200 steps.
      * - `"medium"` — balanced.
      * - `"high"` — default-quality reference (~500 steps).
-     * - `"ultra"` — accurate phase function, smaller steps, 1024-shadow-map.
+     * - `"ultra"` — accurate phase function, smaller steps.
      *
      * @default "high"
      */
@@ -165,9 +165,10 @@ export interface CloudConfig {
      * {@link temporalUpscale} is `true` (when `false`, clouds always render at
      * full resolution regardless of this value).
      *
-     * Range: `{ 1, 2, 4, 8 }` recommended (must divide the frame evenly).
-     * Larger = faster but coarser (more temporal ghosting). 4 is the
-     * reference default; 2 is a quality/perform middle ground; 8 for mobile.
+     * Only `4` is currently supported: the jitter pattern and the temporal
+     * resolve are built around a 4×4 pixel block, and any other value misplaces
+     * the per-frame samples (visible wobble and grid artefacts). Larger values
+     * would be faster but coarser once they are supported.
      *
      * @default 4
      */
@@ -191,7 +192,8 @@ export interface CloudConfig {
      * visible god-rays / light shafts through cloud gaps near the sun.
      *
      * Implemented as `maxShadowLengthIterationCount > 0`; disabling sets it to
-     * 0. Costly — disabled in the `"low"` preset.
+     * 0. Costly — the `"low"` preset keeps it on with a cheaper march (200
+     * instead of 500 iterations).
      *
      * @default true
      */
@@ -201,7 +203,9 @@ export interface CloudConfig {
      * Whether shape-detail high-frequency noise is sampled. When `false`, only
      * the low-frequency shape texture is used (smoother, cheaper clouds). This
      * is a runtime check on `shapeDetailAmount`; setting `false` here overrides
-     * all layers to `shapeDetailAmount = 0`.
+     * all layers to `shapeDetailAmount = 0`, and switching it back to `true`
+     * restores the amounts the layers had before. A new `layers` array always
+     * applies its own amounts.
      *
      * @default true
      */
@@ -245,6 +249,10 @@ export interface CloudConfig {
      * Per-layer definitions. Up to four layers (R/G/B/A channels). When
      * omitted, three Earth-like default layers are used (low cumulus,
      * mid cumulus, high cirrus).
+     *
+     * The array replaces the stack: slots it does not list render nothing
+     * (height 0). A listed entry is a partial update of its slot — fields it
+     * leaves out take the layer defaults, never a previously configured value.
      *
      * @default CloudLayers.DEFAULT (3 layers)
      */
@@ -323,6 +331,9 @@ export interface CloudConfig {
 
     /**
      * Multiplier on bounced light from the ground illuminating cloud bases.
+     *
+     * NOTE: ground bounce is not implemented yet. The value is stored but never
+     * read, so it currently has no effect.
      *
      * Range: `[0, +∞)`. Typical 0–2.
      *
@@ -442,6 +453,9 @@ export interface CloudConfig {
     /**
      * Maximum march steps toward the ground when computing ground-bounce.
      *
+     * NOTE: ground bounce is not implemented yet. The value is stored but never
+     * read, so it currently has no effect.
+     *
      * Range: `[0, +∞)`. Typical 0–4.
      *
      * @default 3
@@ -469,9 +483,11 @@ export interface CloudConfig {
     // ─── Shadows (cascaded shadow maps) ──────────────────────────────────
 
     /**
-     * Number of shadow cascades. Hard-capped at `3` by the shader and render
-     * targets (a 4th uniform slot exists but is never sampled). Values >3 are
-     * clamped to 3 at runtime.
+     * Number of shadow cascades that are sampled, clamped to `[1, 3]` at
+     * runtime (the pipeline renders three; a 4th uniform slot exists but is
+     * never sampled). The frustum splits follow the count, so the sampled
+     * cascades always cover the whole shadow range. The `"low"` preset
+     * selects 2.
      *
      * Range: `[1, 3]`.
      *
@@ -494,7 +510,7 @@ export interface CloudConfig {
 
     /**
      * Maximum radius (in texels) of the PCF kernel used to soften shadow
-     * edges. Larger = softer but slower; coupled with `sunAngularRadius`.
+     * edges. Larger = softer but slower.
      *
      * Range: `[0, +∞)`. Typical 2–16.
      *
@@ -684,7 +700,11 @@ export interface CloudConfig {
 
     /**
      * Apparent angular radius of the sun, in radians. Earth: ~0.00465 rad
-     * (0.2666°). Larger values soften shadow penumbras (wider PCF).
+     * (0.2666°).
+     *
+     * NOTE: stored but not applied. The cloud-shadow PCF radius is driven by
+     * {@link maxShadowFilterRadius} alone, so this value currently has no
+     * effect.
      *
      * Range: `(0, π/2]`. Typical 0.004–0.01.
      *

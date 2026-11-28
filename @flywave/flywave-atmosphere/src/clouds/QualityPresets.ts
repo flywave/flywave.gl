@@ -4,6 +4,19 @@ import { Vector2 } from "three/webgpu";
 
 export type QualityPreset = "low" | "medium" | "high" | "ultra";
 
+/** Cascade count the cloud shadow pipeline renders and samples. */
+export const MAX_SHADOW_CASCADE_COUNT = 3;
+
+/**
+ * Clamp a configured cascade count to what the cloud shadow pipeline can sample.
+ * The frustum splits follow the clamped count, so the sampled cascades always
+ * cover the whole shadow range.
+ */
+export function clampShadowCascadeCount(value: number, max = MAX_SHADOW_CASCADE_COUNT): number {
+    if (!Number.isFinite(value)) return max;
+    return Math.min(max, Math.max(1, Math.round(value)));
+}
+
 export interface QualityPresetConfig {
     resolutionScale: number;
     hazeEnabled: boolean;
