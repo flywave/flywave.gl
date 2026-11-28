@@ -21,6 +21,8 @@ interface FakeContext {
     cloudShadowCascadeCount: number;
     cloudShadowFar: number;
     cloudShadowTopHeight: number;
+    // Absent on purpose in makeContext(): the node must fall back to the default.
+    cloudShadowMapSize?: number;
     cloudShadowMatrices: Matrix4[];
     cloudShadowIntervals: Vector2[];
 }
@@ -189,5 +191,41 @@ describe("AtmosphereLightNode（太阳角大小的半影输入）", function () 
         expect(node.cloudShadowSunAngularRadius.value).to.equal(0.00465);
         expect(node.cloudShadowTexelWorldSizes.value.toArray()).to.deep.equal([1, 1, 1, 1]);
         expect(node.cloudShadowMaxFilterRadius.value).to.equal(6);
+    });
+});
+
+describe("AtmosphereLightNode（地面云影的阴影图尺寸）", function () {
+    // The adaptive filter radius counts texels of the shadow maps behind the
+    // atlas, so both must follow the size the cloud node allocated them at.
+    interface SizeUniforms {
+        cloudShadowMapSize: { value: number };
+        cloudShadowTexelSize: { value: Vector2 };
+    }
+
+    it("阴影图尺寸与图集纹素大小跟随上下文，换预设后跟着变", function () {
+        const context = makeContext();
+        context.cloudShadowEnabled = true;
+        context.cloudShadowArrayNode = { id: "A" };
+        const node = makeNode(context) as unknown as SizeUniforms & NodeInternals;
+
+        context.cloudShadowMapSize = 256;
+        node.updateBefore({});
+        expect(node.cloudShadowMapSize.value).to.equal(256);
+        expect(node.cloudShadowTexelSize.value.toArray()).to.deep.equal([1 / 256, 1 / 256]);
+
+        context.cloudShadowMapSize = 512;
+        node.updateBefore({});
+        expect(node.cloudShadowMapSize.value).to.equal(512);
+        expect(node.cloudShadowTexelSize.value.toArray()).to.deep.equal([1 / 512, 1 / 512]);
+    });
+
+    it("上下文没有尺寸信息时回退到默认的 512", function () {
+        const context = makeContext();
+        context.cloudShadowEnabled = true;
+        context.cloudShadowArrayNode = { id: "A" };
+        const node = makeNode(context) as unknown as SizeUniforms & NodeInternals;
+        node.updateBefore({});
+        expect(node.cloudShadowMapSize.value).to.equal(512);
+        expect(node.cloudShadowTexelSize.value.toArray()).to.deep.equal([1 / 512, 1 / 512]);
     });
 });

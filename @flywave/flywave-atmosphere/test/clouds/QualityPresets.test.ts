@@ -2,14 +2,18 @@
 
 import { expect } from "chai";
 
-import type { QualityPreset } from "../../src/clouds/QualityPresets";
+import type { QualityPreset, QualityPresetConfig } from "../../src/clouds/QualityPresets";
 
 import {
     clampShadowCascadeCount,
+    DEFAULT_SHADOW_MAP_SIZE,
     lightShaftIterations,
     MAX_SHADOW_CASCADE_COUNT,
+    MAX_SHADOW_MAP_SIZE,
+    MIN_SHADOW_MAP_SIZE,
     qualityPresets,
-    type QualityPreset
+    type QualityPreset,
+    snapShadowMapSize
 } from "../../src/clouds/QualityPresets";
 
 describe("QualityPresets（云质量预设）", function () {
@@ -41,8 +45,15 @@ describe("QualityPresets（云质量预设）", function () {
         expect(p.shadowMapSize).to.equal(512);
         expect(p.shadowMaxIterationCount).to.equal(50);
         expect(p.shadowMinStepSize).to.equal(100);
+        // 200 m with about 8 samples across the shell: indistinguishable from
+        // 100 m in the cloud image at 25-35% less frame time; 100 m again for
+        // thin shells and high sun, where 200 m thins the shadows.
+        expect(p.shadowMaxStepSize).to.equal(200);
+        expect(p.shadowSamplesPerShell).to.equal(8);
         expect(p.shadowMinTransmittance).to.equal(1e-4);
         expect(p.maxShadowLengthIterationCount).to.equal(500);
+        expect(p.minShadowLengthStepSize).to.equal(50);
+        expect(p.maxShadowLengthRayDistance).to.equal(2e5);
     });
 
     it("low：迭代/级联/影长全面收缩", function () {
@@ -54,27 +65,56 @@ describe("QualityPresets（云质量预设）", function () {
         expect(low.shadowMapSize).to.be.below(high.shadowMapSize);
         expect(low.shadowMaxIterationCount).to.be.below(high.shadowMaxIterationCount);
         expect(low.maxShadowLengthIterationCount).to.be.below(high.maxShadowLengthIterationCount);
+        // Light shafts: longer first steps and shorter rays, on top of the count
+        expect(low.minShadowLengthStepSize).to.be.above(high.minShadowLengthStepSize);
+        expect(low.maxShadowLengthRayDistance).to.be.below(high.maxShadowLengthRayDistance);
         // Sampling density thresholds are looser (more aggressive early exit)
         expect(low.minDensity).to.be.above(high.minDensity);
         expect(low.minTransmittance).to.be.above(high.minTransmittance);
+        // The shadow step keeps its sizing by the iteration cap alone
+        expect(low.shadowSamplesPerShell).to.equal(50);
+        expect(low.shadowMaxStepSize).to.equal(1000);
     });
 
     it("medium：介于 low 与 high 之间", function () {
         const medium = qualityPresets.medium;
         const high = qualityPresets.high;
+        const low = qualityPresets.low;
         expect(medium.maxIterationCount).to.equal(high.maxIterationCount);
         expect(medium.shadowMapSize).to.equal(qualityPresets.low.shadowMapSize);
         expect(medium.maxShadowLengthIterationCount).to.equal(300);
         expect(medium.maxIterationCountToGround).to.equal(1);
+        expect(medium.minShadowLengthStepSize).to.equal(100);
+        expect(medium.maxShadowLengthRayDistance).to.equal(1e5);
+        // The shadow step keeps its sizing by the iteration cap alone
+        expect(medium.shadowSamplesPerShell).to.equal(50);
+        expect(medium.shadowMaxStepSize).to.equal(1000);
+        // strictly between low and high on both light-shaft parameters
+        expect(medium.minShadowLengthStepSize).to.be.within(
+            high.minShadowLengthStepSize,
+            low.minShadowLengthStepSize
+        );
+        expect(medium.maxShadowLengthRayDistance).to.be.within(
+            low.maxShadowLengthRayDistance,
+            high.maxShadowLengthRayDistance
+        );
     });
 
-    it("ultra：精确相位函数 + 更小步长 + 更大阴影图，其余继承 high", function () {
+    it("ultra：精确相位函数 + 更小步长，其余继承 high", function () {
         const ultra = qualityPresets.ultra;
         expect(ultra.accuratePhaseFunction).to.equal(true);
         expect(ultra.minStepSize).to.equal(10);
-        expect(ultra.shadowMapSize).to.equal(1024);
+        // The map size is allocated as written, and ultra keeps the high
+        // preset's 512 rather than a 1024 that would quadruple the march.
+        expect(ultra.shadowMapSize).to.equal(512);
         expect(ultra.maxIterationCount).to.equal(qualityPresets.high.maxIterationCount);
         expect(ultra.maxShadowLengthIterationCount).to.equal(500);
+        expect(ultra.shadowSamplesPerShell).to.equal(qualityPresets.high.shadowSamplesPerShell);
+        expect(ultra.shadowMaxStepSize).to.equal(qualityPresets.high.shadowMaxStepSize);
+        expect(ultra.minShadowLengthStepSize).to.equal(qualityPresets.high.minShadowLengthStepSize);
+        expect(ultra.maxShadowLengthRayDistance).to.equal(
+            qualityPresets.high.maxShadowLengthRayDistance
+        );
     });
 
     it("所有预设满足数值域不变量（步长/阈值关系）", function () {
@@ -84,12 +124,116 @@ describe("QualityPresets（云质量预设）", function () {
             expect(p.shadowMinStepSize, `${name}.shadowMinStepSize`).to.be.at.most(
                 p.shadowMaxStepSize
             );
+            expect(p.shadowSamplesPerShell, `${name}.shadowSamplesPerShell`).to.be.above(0);
             expect(p.minTransmittance, `${name}.minTransmittance`).to.be.above(0);
             expect(p.minTransmittance, `${name}.minTransmittance<=1`).to.be.at.most(1);
             expect(p.shadowMinTransmittance, `${name}.shadowMinTransmittance`).to.be.above(0);
             expect(p.maxIterationCountToSun, `${name}.sunMarch`).to.be.at.least(0);
             expect(p.shadowCascadeCount, `${name}.cascades`).to.be.within(1, 4);
+            expect(p.minShadowLengthStepSize, `${name}.minShadowLengthStepSize`).to.be.above(0);
+            expect(p.maxShadowLengthRayDistance, `${name}.maxShadowLengthRayDistance`).to.be.above(
+                p.minShadowLengthStepSize
+            );
+            // Allocated as written: the preset must not be snapped to another size
+            expect(snapShadowMapSize(p.shadowMapSize), `${name}.shadowMapSize`).to.equal(
+                p.shadowMapSize
+            );
         }
+    });
+});
+
+describe("阴影步进策略（穿过云层的采样数）", function () {
+    // The shader's step for a ray crossing `path` metres of cloud shell: about
+    // shadowSamplesPerShell samples, never more steps than the iteration cap
+    // asks for, within the step bounds (createShadowMarchClouds in cloudTsl.ts).
+    const step = (p: QualityPresetConfig, path: number): number =>
+        Math.min(
+            p.shadowMaxStepSize,
+            Math.max(
+                p.shadowMinStepSize,
+                path / Math.min(p.shadowSamplesPerShell, p.shadowMaxIterationCount)
+            )
+        );
+    // The sizing before the sample target existed.
+    const legacyStep = (p: QualityPresetConfig, path: number): number =>
+        Math.min(
+            p.shadowMaxStepSize,
+            Math.max(p.shadowMinStepSize, path / p.shadowMaxIterationCount)
+        );
+    // Path through a layer of `thickness` metres when the sun is `elevation` degrees up.
+    const path = (thickness: number, elevation: number): number =>
+        thickness / Math.sin((elevation * Math.PI) / 180);
+
+    it("high：900 m 层在正午太阳下取 200 m，薄层或高太阳回到 100 m，两者之间平滑过渡", function () {
+        const high = qualityPresets.high;
+        expect(step(high, path(900, 34))).to.equal(200);
+        expect(step(high, path(900, 10))).to.equal(200);
+        // A 350 m layer: about 3.5 samples even at the fine step
+        expect(step(high, path(350, 83))).to.equal(100);
+        expect(step(high, path(350, 34))).to.equal(100);
+        // Between the bounds: 8 samples across
+        const mid = path(900, 69);
+        expect(step(high, mid)).to.be.above(100);
+        expect(step(high, mid)).to.be.below(200);
+        expect(mid / step(high, mid)).to.approximately(8, 1e-6);
+        let previous = 0;
+        for (let p = 100; p <= 40000; p += 137) {
+            const s = step(high, p);
+            expect(s, `path ${p}`).to.be.within(100, 200);
+            expect(s, `path ${p}`).to.be.at.least(previous);
+            previous = s;
+        }
+    });
+
+    it("low 与 medium：没有采样目标，步长与改动前逐点一致", function () {
+        for (const name of ["low", "medium"] as const) {
+            const p = qualityPresets[name];
+            for (let path_ = 100; path_ <= 40000; path_ += 97) {
+                expect(step(p, path_), `${name} path ${path_}`).to.equal(legacyStep(p, path_));
+            }
+        }
+    });
+});
+
+describe("snapShadowMapSize（阴影图尺寸规整到管线能分配的值）", function () {
+    it("向下取到 2 的幂并钳制到 [MIN, MAX]；非正/非有限值回退默认", function () {
+        const cases: ReadonlyArray<[number, number]> = [
+            [-5, DEFAULT_SHADOW_MAP_SIZE],
+            [0, DEFAULT_SHADOW_MAP_SIZE],
+            [Number.NaN, DEFAULT_SHADOW_MAP_SIZE],
+            [Number.NEGATIVE_INFINITY, DEFAULT_SHADOW_MAP_SIZE],
+            [Number.POSITIVE_INFINITY, DEFAULT_SHADOW_MAP_SIZE],
+            [1e-9, MIN_SHADOW_MAP_SIZE],
+            [128, MIN_SHADOW_MAP_SIZE],
+            [256, 256],
+            [300, 256],
+            [511.9, 256],
+            [512, 512],
+            [600, 512],
+            [1023, 512],
+            [1024, 1024],
+            [1025, MAX_SHADOW_MAP_SIZE],
+            [4096, MAX_SHADOW_MAP_SIZE]
+        ];
+        for (const [value, expected] of cases) {
+            expect(snapShadowMapSize(value), `value ${value}`).to.equal(expected);
+        }
+    });
+
+    it("回退值可指定；结果只会是范围内的 2 的幂", function () {
+        expect(snapShadowMapSize(Number.NaN, 256)).to.equal(256);
+        expect(snapShadowMapSize(0, 1024)).to.equal(1024);
+        for (let value = -4; value <= 2100; value += 37) {
+            const size = snapShadowMapSize(value);
+            expect(size).to.be.at.least(MIN_SHADOW_MAP_SIZE);
+            expect(size).to.be.at.most(MAX_SHADOW_MAP_SIZE);
+            expect(Math.log2(size) % 1, `value ${value}`).to.equal(0);
+        }
+    });
+
+    it("默认值与范围端点自洽", function () {
+        expect(snapShadowMapSize(DEFAULT_SHADOW_MAP_SIZE)).to.equal(DEFAULT_SHADOW_MAP_SIZE);
+        expect(DEFAULT_SHADOW_MAP_SIZE).to.equal(qualityPresets.high.shadowMapSize);
     });
 });
 

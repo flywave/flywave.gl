@@ -619,9 +619,14 @@ export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number =
         const maxRayDistance = rayFarClamped.sub(rayNear).max(0);
         const rayOrigin = rayNear.mul(rayDirection).add(sunPosition);
 
-        // Structured Volume Sampling: icosahedral plane-based step sizes
+        // Structured Volume Sampling: icosahedral plane-based step sizes. The
+        // step takes about shadowSamplesPerShell samples across the shell this
+        // ray crosses (never more steps than the iteration cap asks for),
+        // within the preset's step bounds: a long crossing (thick shell, low
+        // sun) stops paying for steps the shadow map cannot resolve, a short
+        // one (thin shell, high sun) keeps the fine steps.
         const samplePeriod = maxRayDistance
-            .div(u.shadowMaxIterationCount.toFloat())
+            .div(min(u.shadowSamplesPerShell, u.shadowMaxIterationCount).toFloat())
             .clamp(u.shadowMinStepSize, u.shadowMaxStepSize);
         const structNormal = getIcosahedralStructureNormal(rayDirection, stbn);
         const svsResult = intersectStructuredPlanes(

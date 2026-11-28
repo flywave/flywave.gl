@@ -38,6 +38,7 @@ import {
     Vector4
 } from "three/webgpu";
 
+import { DEFAULT_SHADOW_MAP_SIZE } from "../clouds/QualityPresets";
 import { SUN_ANGULAR_RADIUS_EARTH, sunPenumbraRadius } from "../clouds/sunPenumbra";
 import { hashValues } from "../tsl/utils";
 import { type AtmosphereContext, getAtmosphereContext } from "./AtmosphereContext";
@@ -72,9 +73,12 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
         uniform(new Vector2(0, 1)).setGroup(renderGroup)
     );
 
-    private readonly cloudShadowTexelSize = uniform(new Vector2(1 / 512, 1 / 512)).setGroup(
-        renderGroup
-    );
+    // Edge length in texels of the shadow maps the atlas tiles hold; set from
+    // the context, which the cloud node resizes them through.
+    private readonly cloudShadowMapSize = uniform(DEFAULT_SHADOW_MAP_SIZE).setGroup(renderGroup);
+    private readonly cloudShadowTexelSize = uniform(
+        new Vector2(1 / DEFAULT_SHADOW_MAP_SIZE, 1 / DEFAULT_SHADOW_MAP_SIZE)
+    ).setGroup(renderGroup);
     // Sun-size penumbra inputs: the sun's angular radius, the world size of one
     // shadow texel per cascade and the filter bound (texels).
     private readonly cloudShadowSunAngularRadius =
@@ -128,7 +132,9 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             this.cloudShadowCascadeCount.value = ctx.cloudShadowCascadeCount;
             this.cloudShadowFar.value = ctx.cloudShadowFar;
             this.cloudShadowTopHeight.value = ctx.cloudShadowTopHeight;
-            this.cloudShadowTexelSize.value.set(1 / 512, 1 / 512);
+            const mapSize = ctx.cloudShadowMapSize ?? DEFAULT_SHADOW_MAP_SIZE;
+            this.cloudShadowMapSize.value = mapSize;
+            this.cloudShadowTexelSize.value.set(1 / mapSize, 1 / mapSize);
             this.cloudShadowSunAngularRadius.value =
                 ctx.cloudShadowSunAngularRadius ?? SUN_ANGULAR_RADIUS_EARTH;
             this.cloudShadowTexelWorldSizes.value.fromArray(
@@ -294,7 +300,7 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
         // for all cascades (same shadow map size).
         const c0Clip = this.cloudShadowMatrices[0].mul(vec4(worldPos, 1));
         const c0UV = c0Clip.xy.div(c0Clip.w).mul(0.5).add(0.5);
-        const shadowSize = float(512);
+        const shadowSize = this.cloudShadowMapSize;
         const texelsPerPixel = max(
             dFdx(c0UV).length().mul(shadowSize),
             dFdy(c0UV).length().mul(shadowSize)

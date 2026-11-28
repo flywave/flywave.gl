@@ -191,8 +191,10 @@ export interface CloudConfig {
      * visible god-rays / light shafts through cloud gaps near the sun.
      *
      * Implemented as `maxShadowLengthIterationCount > 0`; disabling sets it to
-     * 0. Costly — the `"low"` preset keeps it on with a cheaper march (200
-     * instead of 500 iterations).
+     * 0. Costly — proportional to the number of march steps per low-res pixel,
+     * which the `quality` preset bounds three ways: the step count, the first
+     * step length (200 m / 100 m / 50 m for low / medium / high) and the
+     * longest view ray followed (50 km / 100 km / 200 km).
      *
      * @default true
      */
@@ -492,10 +494,10 @@ export interface CloudConfig {
 
     /**
      * Number of shadow cascades that are sampled, clamped to `[1, 3]` at
-     * runtime (the pipeline renders three; a 4th uniform slot exists but is
-     * never sampled). The frustum splits follow the count, so the sampled
-     * cascades always cover the whole shadow range. The `"low"` preset
-     * selects 2.
+     * runtime (the pipeline has three slots and marches only the first
+     * `count`; a 4th uniform slot exists but is never sampled). The frustum
+     * splits follow the count, so the sampled cascades always cover the whole
+     * shadow range. The `"low"` preset selects 2.
      *
      * Range: `[1, 3]`.
      *
@@ -506,11 +508,10 @@ export interface CloudConfig {
     /**
      * Shadow map resolution per cascade, in texels.
      *
-     * NOTE: This field is declared for forward-compatibility but is currently
-     * not applied at runtime — the map size is fixed by the `quality` preset
-     * (256/512/1024). Setting it has no effect.
-     *
-     * Recommended power-of-two values: 256, 512, 1024.
+     * NOTE: This field is declared for forward-compatibility and is not applied
+     * on its own. The `quality` preset sets the map size: 256 for `"low"` and
+     * `"medium"`, 512 for `"high"` and `"ultra"`. Setting this field has no
+     * effect.
      *
      * @default 512
      */

@@ -53,8 +53,11 @@ import { createCloudRenderer } from "../clouds/cloudTsl";
 import { CloudUniforms } from "../clouds/CloudUniforms";
 import {
     clampShadowCascadeCount,
+    DEFAULT_SHADOW_MAP_SIZE,
     lightShaftIterations,
-    type QualityPreset
+    type QualityPreset,
+    qualityPresets,
+    snapShadowMapSize
 } from "../clouds/QualityPresets";
 import { ShapeDetailOverride } from "../clouds/ShapeDetailOverride";
 import { isGroundBounceActive } from "../clouds/sunPenumbra";
@@ -71,7 +74,6 @@ import { getAtmosphereContext } from "./AtmosphereContext";
 
 const SHADOW_CASCADE_COUNT = 3;
 const SHADOW_MAX_FAR = 100000;
-const SHADOW_MAP_SIZE = 512;
 
 const _varianceGamma = uniform(2.0);
 const _shadowVarianceGamma = uniform(1.0);
@@ -189,6 +191,9 @@ export class CloudRenderNode extends TempNode {
     private m_shadowTemporalPass = true;
     private m_lightShafts = true;
     private m_quality: QualityPreset = "high";
+    // Edge length in texels of every shadow map and of the ground-shadow atlas
+    // tiles; owned by the quality preset (see setShadowMapSize).
+    private m_shadowMapSize = DEFAULT_SHADOW_MAP_SIZE;
     private m_groundBounce = false;
     private cloudInitialized = false;
     private cloudRenderReady = false;
@@ -206,7 +211,7 @@ export class CloudRenderNode extends TempNode {
 
     private readonly cascadedShadowMaps = new CascadedShadowMaps({
         cascadeCount: SHADOW_CASCADE_COUNT,
-        mapSize: new Vector2(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE),
+        mapSize: new Vector2(DEFAULT_SHADOW_MAP_SIZE, DEFAULT_SHADOW_MAP_SIZE),
         maxFar: SHADOW_MAX_FAR,
         splitLambda: 0.6,
         fade: false
@@ -361,7 +366,7 @@ export class CloudRenderNode extends TempNode {
         this.historyRT.textures[1].magFilter = LinearFilter;
         // Single MRT RT for all shadow cascades
         {
-            const sz = SHADOW_MAP_SIZE;
+            const sz = this.m_shadowMapSize;
             this.shadowMRT = new RenderTarget(sz, sz, {
                 depthBuffer: false,
                 type: HalfFloatType,
@@ -390,8 +395,8 @@ export class CloudRenderNode extends TempNode {
 
         // Combined shadow atlas: cascades stacked vertically (for AtmosphereLightNode).
         this.shadowArrayTexture = new RenderTarget(
-            SHADOW_MAP_SIZE,
-            SHADOW_MAP_SIZE * SHADOW_CASCADE_COUNT,
+            this.m_shadowMapSize,
+            this.m_shadowMapSize * SHADOW_CASCADE_COUNT,
             { depthBuffer: false, type: HalfFloatType }
         );
         this.shadowArrayTexture.texture.minFilter = LinearFilter;
@@ -501,6 +506,7 @@ export class CloudRenderNode extends TempNode {
         if (config.quality != null) {
             this.m_quality = config.quality;
             u.applyQualityPreset(config.quality);
+            this.setShadowMapSize(qualityPresets[config.quality].shadowMapSize);
             // The preset re-seeds the shadow-length march; the lightShafts
             // switch still decides whether that march runs at all.
             if (!this.m_lightShafts) u.maxShadowLengthIterationCount.value = 0;
@@ -690,6 +696,7 @@ export class CloudRenderNode extends TempNode {
             // velocity down to keep the visual drift proportionate.
             this.cloudUniforms.shapeDetailVelocity.value.set(0.0003, 0, 0);
             this.cloudUniforms.applyQualityPreset("high");
+            this.setShadowMapSize(qualityPresets.high.shadowMapSize);
             this.cloudUniforms.skyLightScale.value = 1;
             this.cloudUniforms.powderScale.value = 0.8;
             this.cloudUniforms.powderExponent.value = 150;
@@ -840,6 +847,24 @@ export class CloudRenderNode extends TempNode {
             this._shadowResolveFrameCount = 0;
         }
         return count;
+    }
+
+    /**
+     * Allocate the shadow maps, and the ground-shadow atlas that stacks them,
+     * at a power-of-two size. The shadow history is laid out for the previous
+     * size, so the temporal resolve restarts from its bootstrap copies.
+     */
+    private setShadowMapSize(size: number): void {
+        const mapSize = snapShadowMapSize(size);
+        if (mapSize === this.m_shadowMapSize) return;
+        this.m_shadowMapSize = mapSize;
+        this.shadowMRT.setSize(mapSize, mapSize);
+        this.shadowResolvedMRT.setSize(mapSize, mapSize);
+        this.shadowHistoryMRT.setSize(mapSize, mapSize);
+        this.shadowArrayTexture.setSize(mapSize, mapSize * SHADOW_CASCADE_COUNT);
+        this.cascadedShadowMaps.mapSize.set(mapSize, mapSize);
+        this.cloudUniforms.shadowTexelSize.value.set(1 / mapSize, 1 / mapSize);
+        this._shadowResolveFrameCount = 0;
     }
 
     override updateBefore({ renderer }: NodeFrame): void {
@@ -1000,10 +1025,8 @@ export class CloudRenderNode extends TempNode {
                 this.cloudUniforms.shadowCameraNear.value = cascadeCam.near;
                 this.cloudUniforms.shadowCameraFar.value = this.cascadedShadowMaps.far;
                 this.cloudUniforms.shadowFar.value = this.cascadedShadowMaps.far;
-                this.cloudUniforms.shadowTexelSize.value.set(
-                    1 / SHADOW_MAP_SIZE,
-                    1 / SHADOW_MAP_SIZE
-                );
+                const mapSize = this.m_shadowMapSize;
+                this.cloudUniforms.shadowTexelSize.value.set(1 / mapSize, 1 / mapSize);
 
                 cam.far = origFar;
                 cam.updateProjectionMatrix();
@@ -1022,14 +1045,13 @@ export class CloudRenderNode extends TempNode {
                     this.cloudUniforms.shadowIntervals[i].value.copy(cascade.interval);
                     // The orthographic half-width is 1/elements[0]; a texel
                     // spans twice that divided by the map size.
-                    const texelWorldSize =
-                        2 / (cascade.projectionMatrix.elements[0] * SHADOW_MAP_SIZE);
+                    const texelWorldSize = 2 / (cascade.projectionMatrix.elements[0] * mapSize);
                     this.cloudUniforms.shadowTexelWorldSizes[i].value = texelWorldSize;
                     atmoCtx.cloudShadowTexelWorldSizes[i] = texelWorldSize;
                 }
 
                 // Single MRT pass: all cascades at once
-                this.shadowMRT.setSize(SHADOW_MAP_SIZE, SHADOW_MAP_SIZE);
+                this.shadowMRT.setSize(mapSize, mapSize);
                 renderer.setRenderTarget(this.shadowMRT);
                 this.mesh.material = this.shadowMaterial;
                 this.mesh.render(renderer);
@@ -1058,7 +1080,7 @@ export class CloudRenderNode extends TempNode {
 
                 // Copy resolved to atlas for AtmosphereLightNode
                 for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
-                    this._tmpAtlasOffset.set(0, i * SHADOW_MAP_SIZE, 0);
+                    this._tmpAtlasOffset.set(0, i * mapSize, 0);
                     renderer.copyTextureToTexture(
                         this.shadowResolvedMRT.textures[i],
                         this.shadowArrayTexture.texture,
@@ -1077,6 +1099,7 @@ export class CloudRenderNode extends TempNode {
                 atmoCtx.cloudShadowCascadeCount = cascadeCount;
                 atmoCtx.cloudShadowFar = this.cascadedShadowMaps.far;
                 atmoCtx.cloudShadowTopHeight = this.cloudUniforms.shadowTopHeight.value;
+                atmoCtx.cloudShadowMapSize = mapSize;
                 atmoCtx.cloudShadowSunAngularRadius = this.cloudUniforms.sunAngularRadius.value;
                 atmoCtx.cloudShadowMaxFilterRadius = this.cloudUniforms.maxShadowFilterRadius.value;
                 for (let i = 0; i < cascadeCount; i++) {
@@ -1555,11 +1578,26 @@ export class CloudRenderNode extends TempNode {
 
         // Combined shadow MRT: all cascades in 1 pass
         if (this.shadowMarchFn != null) {
+            // Cascades past the configured count are never sampled, and their
+            // matrices are not even updated: skip their march rather than
+            // integrate a stale cascade. The first always exists.
+            const marchCascade = (cascadeIndex: number): any => {
+                const march = this.shadowMarchFn!(cascadeIndex);
+                if (cascadeIndex === 0) return march();
+                return Fn(() => {
+                    const result = vec4(0).toVar();
+                    If(u.shadowCascadeCount.greaterThan(float(cascadeIndex)), () => {
+                        result.assign(march() as Node);
+                    });
+                    return result;
+                })();
+            };
+
             // Shadow render: 1 MRT pass, all cascades
             {
                 const mrtEntries: Record<string, any> = {};
                 for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
-                    mrtEntries[`c${i}`] = this.shadowMarchFn(i)();
+                    mrtEntries[`c${i}`] = marchCascade(i);
                 }
                 this.shadowMaterial.fragmentNode = mrt(mrtEntries);
                 this.shadowMaterial.needsUpdate = true;

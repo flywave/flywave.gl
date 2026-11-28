@@ -4,7 +4,7 @@ import { expect } from "chai";
 
 import { CloudLayers } from "../../src/clouds/CloudLayer";
 import { CloudUniforms } from "../../src/clouds/CloudUniforms";
-import { qualityPresets } from "../../src/clouds/QualityPresets";
+import { DEFAULT_SHADOW_MAP_SIZE, qualityPresets } from "../../src/clouds/QualityPresets";
 
 describe("CloudUniforms（默认层打包）", function () {
     let u: CloudUniforms;
@@ -110,13 +110,56 @@ describe("CloudUniforms（质量预设与动态更新）", function () {
         expect(u.minStepSize.value).to.equal(100);
         expect(u.shadowCascadeCount.value).to.equal(2);
         expect(u.maxShadowLengthIterationCount.value).to.equal(200);
+        expect(u.minShadowLengthStepSize.value).to.equal(200);
+        expect(u.maxShadowLengthRayDistance.value).to.equal(5e4);
         expect(u.hazeEnabled.value).to.equal(1);
+        expect(u.shadowSamplesPerShell.value).to.equal(50);
         u.applyQualityPreset("high");
         expect(u.maxIterationCount.value).to.equal(500);
         expect(u.shadowCascadeCount.value).to.equal(3);
+        // The shadow step: 100-200 m with about 8 samples across the shell
+        expect(u.shadowMinStepSize.value).to.equal(100);
+        expect(u.shadowMaxStepSize.value).to.equal(200);
+        expect(u.shadowSamplesPerShell.value).to.equal(8);
         u.applyQualityPreset("ultra");
         expect(u.accuratePhaseFunction.value).to.equal(1);
         expect(u.minStepSize.value).to.equal(10);
+    });
+
+    it("没应用过预设时，阴影步长由步数上限单独决定（改动前的取法）", function () {
+        const u = new CloudUniforms();
+        expect(u.shadowSamplesPerShell.value).to.equal(50);
+        expect(u.shadowMaxIterationCount.value).to.be.at.most(u.shadowSamplesPerShell.value);
+    });
+
+    it("光柱的步数、首步步长、最远追踪距离逐个预设落地，且换来换去不残留", function () {
+        const u = new CloudUniforms();
+        for (const preset of ["low", "medium", "high", "ultra", "medium"] as const) {
+            u.applyQualityPreset(preset);
+            const p = qualityPresets[preset];
+            expect(u.maxShadowLengthIterationCount.value, `${preset}.iterations`).to.equal(
+                p.maxShadowLengthIterationCount
+            );
+            expect(u.minShadowLengthStepSize.value, `${preset}.step`).to.equal(
+                p.minShadowLengthStepSize
+            );
+            expect(u.maxShadowLengthRayDistance.value, `${preset}.distance`).to.equal(
+                p.maxShadowLengthRayDistance
+            );
+        }
+        // high is the reference march: the uniforms' own defaults
+        const fresh = new CloudUniforms();
+        u.applyQualityPreset("high");
+        expect(u.minShadowLengthStepSize.value).to.equal(fresh.minShadowLengthStepSize.value);
+        expect(u.maxShadowLengthRayDistance.value).to.equal(fresh.maxShadowLengthRayDistance.value);
+    });
+
+    it("阴影纹素尺寸的默认值是默认阴影图尺寸的倒数", function () {
+        const u = new CloudUniforms();
+        expect(u.shadowTexelSize.value.toArray()).to.deep.equal([
+            1 / DEFAULT_SHADOW_MAP_SIZE,
+            1 / DEFAULT_SHADOW_MAP_SIZE
+        ]);
     });
 
     it("layers.set + updateLayers 后包络重算（set 是逐层部分更新，其余层保持默认）", function () {

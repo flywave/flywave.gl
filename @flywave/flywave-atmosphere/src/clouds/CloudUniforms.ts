@@ -5,7 +5,7 @@ import { mat4, uniform, vec2, vec3, vec4 } from "three/tsl";
 import { Matrix4, Vector2, Vector3, Vector4 } from "three/webgpu";
 
 import { CloudLayers } from "./CloudLayer";
-import { type QualityPreset, qualityPresets } from "./QualityPresets";
+import { type QualityPreset, DEFAULT_SHADOW_MAP_SIZE, qualityPresets } from "./QualityPresets";
 
 export class CloudUniforms {
     // Atmosphere
@@ -43,7 +43,8 @@ export class CloudUniforms {
     minSecondaryStepSize = uniform(100.0);
     secondaryStepScale = uniform(2.0);
 
-    // Shadow length (disabled by default: we approximate without a BSM shadow map)
+    // Shadow length (light shafts). The step count, first step and longest ray
+    // followed all come from the quality preset.
     maxShadowLengthIterationCount = uniform(500);
     minShadowLengthStepSize = uniform(50.0);
     maxShadowLengthRayDistance = uniform(200000.0);
@@ -51,12 +52,18 @@ export class CloudUniforms {
     // Beer Shadow Map (BSM) uniforms
     shadowCascadeCount = uniform(1);
     shadowFar = uniform(50000.0);
-    shadowTexelSize = uniform(new Vector2(1 / 512, 1 / 512));
+    shadowTexelSize = uniform(
+        new Vector2(1 / DEFAULT_SHADOW_MAP_SIZE, 1 / DEFAULT_SHADOW_MAP_SIZE)
+    );
+
     // World size of one shadow texel per cascade, in metres.
     shadowTexelWorldSizes = [uniform(1.0), uniform(1.0), uniform(1.0), uniform(1.0)];
     shadowMaxIterationCount = uniform(50);
     shadowMinStepSize = uniform(100.0);
     shadowMaxStepSize = uniform(1000.0);
+    // About this many samples across the cloud shell, within the step bounds.
+    // 50 leaves the step to the iteration cap.
+    shadowSamplesPerShell = uniform(50);
     shadowMinTransmittance = uniform(1e-4);
     maxShadowFilterRadius = uniform(6.0);
     shadowLayerMask = uniform(new Vector4(1, 1, 0, 0));
@@ -336,7 +343,10 @@ export class CloudUniforms {
         this.shadowMaxIterationCount.value = p.shadowMaxIterationCount;
         this.shadowMinStepSize.value = p.shadowMinStepSize;
         this.shadowMaxStepSize.value = p.shadowMaxStepSize;
+        this.shadowSamplesPerShell.value = p.shadowSamplesPerShell;
         this.shadowMinTransmittance.value = p.shadowMinTransmittance;
         this.maxShadowLengthIterationCount.value = p.maxShadowLengthIterationCount;
+        this.minShadowLengthStepSize.value = p.minShadowLengthStepSize;
+        this.maxShadowLengthRayDistance.value = p.maxShadowLengthRayDistance;
     }
 }

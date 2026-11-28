@@ -17,6 +17,23 @@ export function clampShadowCascadeCount(value: number, max = MAX_SHADOW_CASCADE_
     return Math.min(max, Math.max(1, Math.round(value)));
 }
 
+/** Shadow map size the cloud shadow pipeline allocates unless a preset says otherwise. */
+export const DEFAULT_SHADOW_MAP_SIZE = 512;
+/** Range of shadow map sizes the cloud shadow pipeline allocates. */
+export const MIN_SHADOW_MAP_SIZE = 256;
+export const MAX_SHADOW_MAP_SIZE = 1024;
+
+/**
+ * Snap a shadow map size to what the cloud shadow pipeline allocates: a power
+ * of two in [MIN_SHADOW_MAP_SIZE, MAX_SHADOW_MAP_SIZE]. A size that is not a
+ * positive finite number falls back to `fallback`.
+ */
+export function snapShadowMapSize(value: number, fallback = DEFAULT_SHADOW_MAP_SIZE): number {
+    if (!Number.isFinite(value) || value <= 0) return fallback;
+    const exponent = Math.floor(Math.log2(value));
+    return Math.min(MAX_SHADOW_MAP_SIZE, Math.max(MIN_SHADOW_MAP_SIZE, 2 ** exponent));
+}
+
 /**
  * Iterations of the shadow-length (light shaft) march for a quality preset
  * and the `lightShafts` switch: the preset's count while enabled, 0 while
@@ -45,8 +62,11 @@ export interface QualityPresetConfig {
     shadowMaxIterationCount: number;
     shadowMinStepSize: number;
     shadowMaxStepSize: number;
+    shadowSamplesPerShell: number;
     shadowMinTransmittance: number;
     maxShadowLengthIterationCount: number;
+    minShadowLengthStepSize: number;
+    maxShadowLengthRayDistance: number;
 }
 
 const high: QualityPresetConfig = {
@@ -69,11 +89,21 @@ const high: QualityPresetConfig = {
     // steps; must keep enough steps to sample the cloud layer (~650m thick)
     // — too few and ground cloud shadows disappear.
     shadowMaxIterationCount: 50,
+    // Step bounds with about 8 samples across the cloud shell the ray
+    // crosses: 200 m for a 900 m layer under the noon sun, 100 m again for a
+    // thin shell or a high sun. 200 m everywhere is indistinguishable from
+    // 100 m in the cloud image but thins the light edges of the shadows,
+    // and under a high sun it thins the shadows of a thin layer substantially.
     shadowMinStepSize: 100,
-    shadowMaxStepSize: 1000,
+    shadowMaxStepSize: 200,
+    shadowSamplesPerShell: 8,
     shadowMinTransmittance: 1e-4,
-    // Perf: shadow-length march shared the same raymarcher as the main pass.
-    maxShadowLengthIterationCount: 500
+    // Light shafts (shadow-length march). The march costs its step count per
+    // low-res pixel, so the cheaper presets take longer first steps and follow
+    // shorter view rays instead of only capping the count.
+    maxShadowLengthIterationCount: 500,
+    minShadowLengthStepSize: 50,
+    maxShadowLengthRayDistance: 2e5
 };
 
 export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
@@ -92,9 +122,14 @@ export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
         shadowCascadeCount: 2,
         shadowMapSize: 256,
         shadowMaxIterationCount: 25,
+        // The iteration cap alone sizes the steps (no sample target).
         shadowMinStepSize: 100,
+        shadowMaxStepSize: 1000,
+        shadowSamplesPerShell: 50,
         shadowMinTransmittance: 1e-2,
-        maxShadowLengthIterationCount: 200
+        maxShadowLengthIterationCount: 200,
+        minShadowLengthStepSize: 200,
+        maxShadowLengthRayDistance: 5e4
     },
     medium: {
         ...high,
@@ -107,9 +142,14 @@ export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
         shadowCascadeCount: 3,
         shadowMapSize: 256,
         shadowMaxIterationCount: 50,
+        // The iteration cap alone sizes the steps (no sample target).
         shadowMinStepSize: 100,
+        shadowMaxStepSize: 1000,
+        shadowSamplesPerShell: 50,
         shadowMinTransmittance: 1e-4,
-        maxShadowLengthIterationCount: 300
+        maxShadowLengthIterationCount: 300,
+        minShadowLengthStepSize: 100,
+        maxShadowLengthRayDistance: 1e5
     },
     high: {
         ...high
@@ -117,7 +157,8 @@ export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
     ultra: {
         ...high,
         accuratePhaseFunction: true,
-        minStepSize: 10,
-        shadowMapSize: 1024
+        minStepSize: 10
+        // The shadow map keeps the high preset's 512: its size is applied as
+        // allocated, and 1024 would quadruple the shadow march.
     }
 };
