@@ -165,10 +165,9 @@ export interface CloudConfig {
      * {@link temporalUpscale} is `true` (when `false`, clouds always render at
      * full resolution regardless of this value).
      *
-     * Only `4` is currently supported: the jitter pattern and the temporal
-     * resolve are built around a 4×4 pixel block, and any other value misplaces
-     * the per-frame samples (visible wobble and grid artefacts). Larger values
-     * would be faster but coarser once they are supported.
+     * Supported values are `1`, `2`, `4` and `8`; any other value rounds DOWN
+     * to the previous one (3 → 2, 6 → 4, 16 → 8). Each block size runs its own
+     * N×N jitter cycle (4, 16 or 64 frames). Larger = faster but coarser.
      *
      * @default 4
      */
@@ -330,10 +329,19 @@ export interface CloudConfig {
     skyLightScale?: number;
 
     /**
-     * Multiplier on bounced light from the ground illuminating cloud bases.
+     * Whether light reflected off the ground illuminates the cloud bases from
+     * below. Costs an extra short march to the ground for every sample in the
+     * lower cloud layers, so it is off by default. While enabled,
+     * {@link groundBounceScale} scales the term and {@link maxIterationCountToGround}
+     * is the march length (0 iterations keeps the term off).
      *
-     * NOTE: ground bounce is not implemented yet. The value is stored but never
-     * read, so it currently has no effect.
+     * @default false
+     */
+    groundBounce?: boolean;
+
+    /**
+     * Multiplier on bounced light from the ground illuminating cloud bases.
+     * Only has an effect while {@link groundBounce} is enabled.
      *
      * Range: `[0, +∞)`. Typical 0–2.
      *
@@ -451,10 +459,10 @@ export interface CloudConfig {
     maxIterationCountToSun?: number;
 
     /**
-     * Maximum march steps toward the ground when computing ground-bounce.
-     *
-     * NOTE: ground bounce is not implemented yet. The value is stored but never
-     * read, so it currently has no effect.
+     * Maximum march steps toward the ground when computing ground-bounce. The
+     * quality preset sets it (low 0, medium 1, high and ultra 3); an explicit
+     * value overrides the preset. Only has an effect while
+     * {@link groundBounce} is enabled.
      *
      * Range: `[0, +∞)`. Typical 0–4.
      *
@@ -510,7 +518,8 @@ export interface CloudConfig {
 
     /**
      * Maximum radius (in texels) of the PCF kernel used to soften shadow
-     * edges. Larger = softer but slower.
+     * edges. Larger = softer but slower. It also bounds the widening that
+     * {@link sunAngularRadius} adds.
      *
      * Range: `[0, +∞)`. Typical 2–16.
      *
@@ -699,14 +708,17 @@ export interface CloudConfig {
     // ─── Sun ─────────────────────────────────────────────────────────────
 
     /**
-     * Apparent angular radius of the sun, in radians. Earth: ~0.00465 rad
-     * (0.2666°).
+     * Angular radius of the sun as far as cloud shadows are concerned, in
+     * radians. The real Sun is ~0.00465 rad (0.2666°).
      *
-     * NOTE: stored but not applied. The cloud-shadow PCF radius is driven by
-     * {@link maxShadowFilterRadius} alone, so this value currently has no
-     * effect.
+     * The shadow map already blurs by about a texel, more than the real Sun's
+     * penumbra, so only the size in excess of the real Sun softens cloud
+     * shadows: the filter widens in proportion to it and to the distance to
+     * the cloud, up to {@link maxShadowFilterRadius} texels. The default value
+     * leaves shadows unchanged. Larger values cost more: every cloud-shadow
+     * lookup then takes a multi-tap filter.
      *
-     * Range: `(0, π/2]`. Typical 0.004–0.01.
+     * Range: `(0, π/2)`. Typical 0.004–0.05.
      *
      * @default 0.00465
      */

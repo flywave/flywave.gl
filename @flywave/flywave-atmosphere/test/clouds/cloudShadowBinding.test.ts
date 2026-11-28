@@ -156,3 +156,38 @@ describe("AtmosphereLightNode（地面云影图集绑定）", function () {
         expect(internals.cloudShadowFar.value).to.equal(1e5);
     });
 });
+
+describe("AtmosphereLightNode（太阳角大小的半影输入）", function () {
+    type PenumbraUniforms = {
+        cloudShadowSunAngularRadius: { value: number };
+        cloudShadowTexelWorldSizes: { value: { x: number; y: number; z: number; w: number } };
+        cloudShadowMaxFilterRadius: { value: number };
+    };
+
+    it("太阳角半径、每级联纹素世界尺寸、滤波上限跟随上下文", function () {
+        const context = makeContext() as FakeContext & Record<string, unknown>;
+        Object.assign(context, {
+            cloudShadowEnabled: true,
+            cloudShadowArrayNode: { id: "A" },
+            cloudShadowSunAngularRadius: 0.05,
+            cloudShadowTexelWorldSizes: [36, 75, 268, 1],
+            cloudShadowMaxFilterRadius: 6
+        });
+        const node = makeNode(context) as unknown as PenumbraUniforms & NodeInternals;
+        node.updateBefore({});
+        expect(node.cloudShadowSunAngularRadius.value).to.equal(0.05);
+        expect(node.cloudShadowTexelWorldSizes.value.toArray()).to.deep.equal([36, 75, 268, 1]);
+        expect(node.cloudShadowMaxFilterRadius.value).to.equal(6);
+    });
+
+    it("上下文缺这些字段时回退到真实太阳角半径与安全默认值", function () {
+        const context = makeContext();
+        context.cloudShadowEnabled = true;
+        context.cloudShadowArrayNode = { id: "A" };
+        const node = makeNode(context) as unknown as PenumbraUniforms & NodeInternals;
+        node.updateBefore({});
+        expect(node.cloudShadowSunAngularRadius.value).to.equal(0.00465);
+        expect(node.cloudShadowTexelWorldSizes.value.toArray()).to.deep.equal([1, 1, 1, 1]);
+        expect(node.cloudShadowMaxFilterRadius.value).to.equal(6);
+    });
+});

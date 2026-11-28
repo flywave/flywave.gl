@@ -12,6 +12,7 @@ import {
     Vector3
 } from "three/webgpu";
 
+import { SUN_ANGULAR_RADIUS_EARTH } from "../clouds/sunPenumbra";
 import { AtmosphereContextBase } from "./AtmosphereContextBase";
 import { AtmosphereLUTNode } from "./AtmosphereLUTNode";
 import { AtmosphereParameters } from "./AtmosphereParameters";
@@ -272,6 +273,12 @@ export class AtmosphereContext extends AtmosphereContextBase {
     cloudShadowCascadeCount = 0;
     cloudShadowFar = 50000;
     cloudShadowTopHeight = 8000;
+    // Sun-size penumbra inputs for the ground shadow filter: the sun's angular
+    // radius, the world size of one shadow texel per cascade (metres) and the
+    // filter bound in texels.
+    cloudShadowSunAngularRadius = SUN_ANGULAR_RADIUS_EARTH;
+    cloudShadowTexelWorldSizes: number[] = [1, 1, 1, 1];
+    cloudShadowMaxFilterRadius = 6;
 
     constructor(
         parameters = new AtmosphereParameters(),

@@ -11,6 +11,7 @@ import {
     float,
     fract,
     If,
+    int,
     max,
     min,
     mix,
@@ -33,9 +34,11 @@ import {
     Matrix3,
     Matrix4,
     NodeUpdateType,
-    Vector2
+    Vector2,
+    Vector4
 } from "three/webgpu";
 
+import { SUN_ANGULAR_RADIUS_EARTH, sunPenumbraRadius } from "../clouds/sunPenumbra";
 import { hashValues } from "../tsl/utils";
 import { type AtmosphereContext, getAtmosphereContext } from "./AtmosphereContext";
 import type { AtmosphereLight } from "./AtmosphereLight";
@@ -72,6 +75,14 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
     private readonly cloudShadowTexelSize = uniform(new Vector2(1 / 512, 1 / 512)).setGroup(
         renderGroup
     );
+    // Sun-size penumbra inputs: the sun's angular radius, the world size of one
+    // shadow texel per cascade and the filter bound (texels).
+    private readonly cloudShadowSunAngularRadius =
+        uniform(SUN_ANGULAR_RADIUS_EARTH).setGroup(renderGroup);
+    private readonly cloudShadowTexelWorldSizes = uniform(new Vector4(1, 1, 1, 1)).setGroup(
+        renderGroup
+    );
+    private readonly cloudShadowMaxFilterRadius = uniform(6).setGroup(renderGroup);
 
     private readonly cloudShadowTextureNodes: any[] = [null, null, null, null];
     private readonly cloudShadowRawTextureNodes: any[] = [null, null, null, null];
@@ -118,6 +129,12 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             this.cloudShadowFar.value = ctx.cloudShadowFar;
             this.cloudShadowTopHeight.value = ctx.cloudShadowTopHeight;
             this.cloudShadowTexelSize.value.set(1 / 512, 1 / 512);
+            this.cloudShadowSunAngularRadius.value =
+                ctx.cloudShadowSunAngularRadius ?? SUN_ANGULAR_RADIUS_EARTH;
+            this.cloudShadowTexelWorldSizes.value.fromArray(
+                ctx.cloudShadowTexelWorldSizes ?? [1, 1, 1, 1]
+            );
+            this.cloudShadowMaxFilterRadius.value = ctx.cloudShadowMaxFilterRadius ?? 6;
             for (let i = 0; i < MAX_CASCADES; i++) {
                 if (i < ctx.cloudShadowCascadeCount) {
                     this.cloudShadowMatrices[i].value.copy(ctx.cloudShadowMatrices[i]);
@@ -292,7 +309,6 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             float(52.9829189).mul(fract(dot(screenCoordinate, vec2(0.06711056, 0.00583715))))
         );
         const pcfAngle = ign.mul(float(6.283185307179586));
-        const filterRadius = adaptiveRadius.mul(this.cloudShadowTexelSize);
 
         const od = float(0).toVar();
 
@@ -309,6 +325,30 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             const odSum = float(0).toVar();
             const sliceY = float(idx).div(float(3)); // each cascade occupies 1/3 of atlas height
             const sliceH = float(1).div(float(3));
+            // A sun larger than the real one widens the penumbra by the cloud
+            // distance of the centre tap, in texels and capped like the adaptive
+            // radius.
+            const sunRadiusTexels = float(0).toVar();
+            If(
+                this.cloudShadowSunAngularRadius.greaterThan(float(SUN_ANGULAR_RADIUS_EARTH)),
+                () => {
+                    const centre = texture(
+                        this.cloudShadowArrayNode,
+                        vec2(shadowUV.x, shadowUV.y.mul(sliceH).add(sliceY))
+                    );
+                    const centreDistFront = max(float(0), distanceToTop.sub(centre.r));
+                    sunRadiusTexels.assign(
+                        sunPenumbraRadius(
+                            this.cloudShadowSunAngularRadius,
+                            centreDistFront,
+                            this.cloudShadowTexelWorldSizes.element(int(idx))
+                        ).min(this.cloudShadowMaxFilterRadius)
+                    );
+                }
+            );
+            const filterRadius = max(adaptiveRadius, sunRadiusTexels).mul(
+                this.cloudShadowTexelSize
+            );
             for (let i = 0; i < N; i++) {
                 const fi = float(i);
                 const r = sqrt(fi.add(float(0.5)).div(float(N)));

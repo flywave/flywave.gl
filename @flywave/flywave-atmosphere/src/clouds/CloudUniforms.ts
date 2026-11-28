@@ -52,6 +52,8 @@ export class CloudUniforms {
     shadowCascadeCount = uniform(1);
     shadowFar = uniform(50000.0);
     shadowTexelSize = uniform(new Vector2(1 / 512, 1 / 512));
+    // World size of one shadow texel per cascade, in metres.
+    shadowTexelWorldSizes = [uniform(1.0), uniform(1.0), uniform(1.0), uniform(1.0)];
     shadowMaxIterationCount = uniform(50);
     shadowMinStepSize = uniform(100.0);
     shadowMaxStepSize = uniform(1000.0);
@@ -113,6 +115,9 @@ export class CloudUniforms {
     // Scattering
     skyLightScale = uniform(1.0);
     groundBounceScale = uniform(1.0);
+    // Runtime switch behind CloudConfig.groundBounce (off by default: the term
+    // costs an extra march to the ground per sample in the lower cloud layers).
+    groundBounceEnabled = uniform(0.0);
     powderScale = uniform(0.8);
     powderExponent = uniform(150.0);
 

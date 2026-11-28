@@ -17,6 +17,15 @@ export function clampShadowCascadeCount(value: number, max = MAX_SHADOW_CASCADE_
     return Math.min(max, Math.max(1, Math.round(value)));
 }
 
+/**
+ * Iterations of the shadow-length (light shaft) march for a quality preset
+ * and the `lightShafts` switch: the preset's count while enabled, 0 while
+ * disabled. Both inputs apply every time either of them changes.
+ */
+export function lightShaftIterations(preset: QualityPreset, enabled: boolean): number {
+    return enabled ? qualityPresets[preset].maxShadowLengthIterationCount : 0;
+}
+
 export interface QualityPresetConfig {
     resolutionScale: number;
     hazeEnabled: boolean;

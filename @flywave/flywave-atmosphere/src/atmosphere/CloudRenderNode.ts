@@ -51,8 +51,14 @@ import { type CloudShadowSource, unlinkCloudShadow } from "../clouds/cloudShadow
 import { CloudTextures } from "../clouds/CloudTextures";
 import { createCloudRenderer } from "../clouds/cloudTsl";
 import { CloudUniforms } from "../clouds/CloudUniforms";
-import { clampShadowCascadeCount, type QualityPreset } from "../clouds/QualityPresets";
+import {
+    clampShadowCascadeCount,
+    lightShaftIterations,
+    type QualityPreset
+} from "../clouds/QualityPresets";
 import { ShapeDetailOverride } from "../clouds/ShapeDetailOverride";
+import { isGroundBounceActive } from "../clouds/sunPenumbra";
+import { bayerPhaseOffset, snapUpscaleBlock, upscalePhaseCount } from "../clouds/temporalUpscale";
 import { computeCloudReprojectionMatrices } from "../clouds/viewReprojection";
 import { resolveResourceUrl } from "../resourceResolver";
 import { inverseProjectionMatrix } from "../tsl/accessors";
@@ -137,16 +143,30 @@ const _varianceClippingResolve = Fn(([inputNode, coord, current, history, gamma]
 const { resetRendererState, restoreRendererState } = RendererUtils;
 const sizeScratch = /*#__PURE__*/ new Vector2();
 
-const bayerIndices = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
-
-const bayerOffsets: Array<[number, number]> = Array.from({ length: 16 }, (_, frame) => {
-    for (let i = 0; i < 16; i++) {
-        if (bayerIndices[i] === frame) {
-            return [((i % 4) + 0.5) / 4, (Math.floor(i / 4) + 0.5) / 4];
-        }
+/**
+ * Bayer index of the n×n ordered-dither matrix for integer pixel coordinates
+ * inside an n×n block: the phase at which that pixel displays the frame's
+ * jittered sample. Node-side counterpart of bayerMatrix() in
+ * clouds/temporalUpscale.ts, written with integer arithmetic only:
+ * per bit level M₂(y, x) = 2·(x ⊕ y) + y with x ⊕ y = x + y − 2xy.
+ */
+const bayerIndexNode = (x: any, y: any, n: number): any => {
+    const levels = Math.log2(n);
+    const result = int(0).toVar();
+    for (let level = 0; level < levels; level++) {
+        const scale = int(2 ** level);
+        const xb = x.div(scale).sub(x.div(scale.mul(2)).mul(2));
+        const yb = y.div(scale).sub(y.div(scale.mul(2)).mul(2));
+        const xor = xb.add(yb).sub(xb.mul(yb).mul(2));
+        result.addAssign(
+            xor
+                .mul(2)
+                .add(yb)
+                .mul(int(4 ** (levels - 1 - level)))
+        );
     }
-    return [0, 0];
-});
+    return result;
+};
 
 export class CloudRenderNode extends TempNode {
     static override get type(): string {
@@ -168,6 +188,8 @@ export class CloudRenderNode extends TempNode {
     private m_resolutionScale = 4;
     private m_shadowTemporalPass = true;
     private m_lightShafts = true;
+    private m_quality: QualityPreset = "high";
+    private m_groundBounce = false;
     private cloudInitialized = false;
     private cloudRenderReady = false;
     // Config passed to setConfig() before textures finished loading
@@ -422,6 +444,7 @@ export class CloudRenderNode extends TempNode {
             accuratePhaseFunction: boolean;
             skyLightScale: number;
             groundBounceScale: number;
+            groundBounce: boolean;
             powderScale: number;
             powderExponent: number;
             maxIterationCount: number;
@@ -475,7 +498,13 @@ export class CloudRenderNode extends TempNode {
         }
         const u = this.cloudUniforms;
 
-        if (config.quality != null) u.applyQualityPreset(config.quality);
+        if (config.quality != null) {
+            this.m_quality = config.quality;
+            u.applyQualityPreset(config.quality);
+            // The preset re-seeds the shadow-length march; the lightShafts
+            // switch still decides whether that march runs at all.
+            if (!this.m_lightShafts) u.maxShadowLengthIterationCount.value = 0;
+        }
         if (config.coverage != null) u.coverage.value = config.coverage;
         if (config.scatteringCoefficient != null)
             u.scatteringCoefficient.value = config.scatteringCoefficient;
@@ -551,21 +580,17 @@ export class CloudRenderNode extends TempNode {
             this._fragmentNodesBuilt = false;
         }
         if (config.resolutionScale != null) {
-            this.m_resolutionScale = Math.max(1, Math.floor(config.resolutionScale));
+            this.m_resolutionScale = snapUpscaleBlock(config.resolutionScale);
             this._fragmentNodesBuilt = false;
         }
         if (config.lightShafts != null) {
+            // lightShafts is implemented as maxShadowLengthIterationCount > 0:
+            // 0 while disabled, the current preset's count while enabled.
             this.m_lightShafts = config.lightShafts;
-            // lightShafts is implemented as maxShadowLengthIterationCount > 0.
-            // When disabling, force the count to 0; when (re-)enabling, restore
-            // the current preset's value if it had been zeroed.
-            if (config.lightShafts) {
-                if (u.maxShadowLengthIterationCount.value === 0) {
-                    u.maxShadowLengthIterationCount.value = 500; // "high" default
-                }
-            } else {
-                u.maxShadowLengthIterationCount.value = 0;
-            }
+            u.maxShadowLengthIterationCount.value = lightShaftIterations(
+                this.m_quality,
+                config.lightShafts
+            );
         }
         if (config.shadowTemporalPass != null) {
             this.m_shadowTemporalPass = config.shadowTemporalPass;
@@ -577,6 +602,9 @@ export class CloudRenderNode extends TempNode {
         }
         if (config.shadowSplitMode != null) {
             this.cascadedShadowMaps.splitMode = config.shadowSplitMode;
+        }
+        if (config.groundBounce != null) {
+            this.m_groundBounce = config.groundBounce;
         }
         // Shader-side uniforms.
         if (config.accurateSunSkyLight != null)
@@ -603,6 +631,22 @@ export class CloudRenderNode extends TempNode {
             this.m_shapeDetailOverride.apply(u.layers, config.shapeDetail);
             u.updateLayers();
         }
+        this.syncGroundBounce();
+    }
+
+    /**
+     * The ground-bounce term runs only when its switch is on and both of its
+     * parameters are non-zero (the quality preset owns the iteration count).
+     */
+    private syncGroundBounce(): void {
+        const u = this.cloudUniforms;
+        u.groundBounceEnabled.value = isGroundBounceActive(
+            this.m_groundBounce,
+            u.groundBounceScale.value,
+            u.maxIterationCountToGround.value
+        )
+            ? 1
+            : 0;
     }
 
     setLayer(index: number, config: CloudLayerLike): void {
@@ -611,7 +655,7 @@ export class CloudRenderNode extends TempNode {
     }
 
     setQuality(preset: QualityPreset): void {
-        this.cloudUniforms.applyQualityPreset(preset);
+        this.setConfig({ quality: preset });
     }
 
     async ensureCloudInit(renderer: Renderer): Promise<void> {
@@ -841,6 +885,47 @@ export class CloudRenderNode extends TempNode {
         }
 
         this._rendererState = resetRendererState(renderer, this._rendererState);
+        try {
+            this.renderCloudTargets(renderer, virtualWidth, virtualHeight);
+        } finally {
+            // An exception inside a pass must not leave the renderer bound to one
+            // of the cloud targets with a half-recorded frame in flight.
+            restoreRendererState(renderer, this._rendererState);
+        }
+
+        const now = (typeof performance !== "undefined" ? performance.now() : Date.now()) * 0.001;
+        const dt = this.prevFrameTime > 0 ? Math.min(now - this.prevFrameTime, 0.1) : 0;
+        this.prevFrameTime = now;
+        if (dt > 0) {
+            this.cloudUniforms.localWeatherOffset.value.x +=
+                this.cloudUniforms.localWeatherVelocity.value.x * dt;
+            this.cloudUniforms.localWeatherOffset.value.y +=
+                this.cloudUniforms.localWeatherVelocity.value.y * dt;
+            this.cloudUniforms.shapeOffset.value.x += this.cloudUniforms.shapeVelocity.value.x * dt;
+            this.cloudUniforms.shapeOffset.value.y += this.cloudUniforms.shapeVelocity.value.y * dt;
+            this.cloudUniforms.shapeOffset.value.z += this.cloudUniforms.shapeVelocity.value.z * dt;
+            this.cloudUniforms.shapeDetailOffset.value.x +=
+                this.cloudUniforms.shapeDetailVelocity.value.x * dt;
+            this.cloudUniforms.shapeDetailOffset.value.y +=
+                this.cloudUniforms.shapeDetailVelocity.value.y * dt;
+            this.cloudUniforms.shapeDetailOffset.value.z +=
+                this.cloudUniforms.shapeDetailVelocity.value.z * dt;
+        }
+
+        this.frameIndex++;
+    }
+
+    /**
+     * Records the cloud passes of one frame: shadow maps, the low-resolution
+     * march and the temporal resolve. Runs between resetRendererState and
+     * restoreRendererState in updateBefore, which own the renderer state.
+     */
+    private renderCloudTargets(
+        renderer: Renderer,
+        virtualWidth: number,
+        virtualHeight: number
+    ): void {
+        const atmoCtx = getAtmosphereContext(renderer);
 
         if (this._depthNode != null) {
             const dt = (this._depthNode as any).value ?? (this._depthNode as any).texture;
@@ -935,6 +1020,12 @@ export class CloudRenderNode extends TempNode {
                     this.cloudUniforms.shadowMatrices[i].value.copy(cascade.matrix);
                     this.cloudUniforms.inverseShadowMatrices[i].value.copy(cascade.inverseMatrix);
                     this.cloudUniforms.shadowIntervals[i].value.copy(cascade.interval);
+                    // The orthographic half-width is 1/elements[0]; a texel
+                    // spans twice that divided by the map size.
+                    const texelWorldSize =
+                        2 / (cascade.projectionMatrix.elements[0] * SHADOW_MAP_SIZE);
+                    this.cloudUniforms.shadowTexelWorldSizes[i].value = texelWorldSize;
+                    atmoCtx.cloudShadowTexelWorldSizes[i] = texelWorldSize;
                 }
 
                 // Single MRT pass: all cascades at once
@@ -986,6 +1077,8 @@ export class CloudRenderNode extends TempNode {
                 atmoCtx.cloudShadowCascadeCount = cascadeCount;
                 atmoCtx.cloudShadowFar = this.cascadedShadowMaps.far;
                 atmoCtx.cloudShadowTopHeight = this.cloudUniforms.shadowTopHeight.value;
+                atmoCtx.cloudShadowSunAngularRadius = this.cloudUniforms.sunAngularRadius.value;
+                atmoCtx.cloudShadowMaxFilterRadius = this.cloudUniforms.maxShadowFilterRadius.value;
                 for (let i = 0; i < cascadeCount; i++) {
                     atmoCtx.cloudShadowMatrices[i].copy(this.cloudUniforms.shadowMatrices[i].value);
                     atmoCtx.cloudShadowIntervals[i].copy(
@@ -1018,11 +1111,15 @@ export class CloudRenderNode extends TempNode {
 
         let jitterDx = 0;
         let jitterDy = 0;
-        const frame = this._cloudResolveFrameCount % 16;
         if (this.m_temporalUpscale) {
-            const [ox, oy] = bayerOffsets[frame];
-            jitterDx = ((ox - 0.5) / virtualWidth) * 4;
-            jitterDy = -((oy - 0.5) / virtualHeight) * 4;
+            // An N×N block cycles its own N×N Bayer pattern (one jittered
+            // sample per pixel of the block); full resolution (block 1)
+            // keeps the classic 4×4 TAA jitter across neighbouring pixels.
+            const jitterBlock = Math.max(this.m_resolutionScale, 4);
+            const frame = this._cloudResolveFrameCount % upscalePhaseCount(jitterBlock);
+            const [ox, oy] = bayerPhaseOffset(jitterBlock, frame);
+            jitterDx = ((ox - 0.5) / virtualWidth) * jitterBlock;
+            jitterDy = -((oy - 0.5) / virtualHeight) * jitterBlock;
         }
         this.temporalJitter.value.set(jitterDx, jitterDy);
         this.cloudUniforms.temporalJitter.value.set(jitterDx, jitterDy);
@@ -1105,29 +1202,6 @@ export class CloudRenderNode extends TempNode {
         // Notify external consumers (AerialPerspectiveNode) that RT textures
         // changed due to ping-pong swap, so they update their texture references.
         this.onTexturesSwapped?.();
-
-        restoreRendererState(renderer, this._rendererState);
-
-        const now = (typeof performance !== "undefined" ? performance.now() : Date.now()) * 0.001;
-        const dt = this.prevFrameTime > 0 ? Math.min(now - this.prevFrameTime, 0.1) : 0;
-        this.prevFrameTime = now;
-        if (dt > 0) {
-            this.cloudUniforms.localWeatherOffset.value.x +=
-                this.cloudUniforms.localWeatherVelocity.value.x * dt;
-            this.cloudUniforms.localWeatherOffset.value.y +=
-                this.cloudUniforms.localWeatherVelocity.value.y * dt;
-            this.cloudUniforms.shapeOffset.value.x += this.cloudUniforms.shapeVelocity.value.x * dt;
-            this.cloudUniforms.shapeOffset.value.y += this.cloudUniforms.shapeVelocity.value.y * dt;
-            this.cloudUniforms.shapeOffset.value.z += this.cloudUniforms.shapeVelocity.value.z * dt;
-            this.cloudUniforms.shapeDetailOffset.value.x +=
-                this.cloudUniforms.shapeDetailVelocity.value.x * dt;
-            this.cloudUniforms.shapeDetailOffset.value.y +=
-                this.cloudUniforms.shapeDetailVelocity.value.y * dt;
-            this.cloudUniforms.shapeDetailOffset.value.z +=
-                this.cloudUniforms.shapeDetailVelocity.value.z * dt;
-        }
-
-        this.frameIndex++;
     }
 
     override setup(builder: NodeBuilder): unknown {
@@ -1170,6 +1244,38 @@ export class CloudRenderNode extends TempNode {
         // Read once at Fn build time; changes require _fragmentNodesBuilt
         // reset (see setConfig).
         const BLOCK = this.m_temporalUpscale ? this.m_resolutionScale : 1;
+
+        // Whether this full-res pixel is the one displaying the current
+        // frame's sample. Each of the BLOCK² frames jitters the low-res sample
+        // onto one pixel center of the block, and that pixel takes the sample
+        // while the rest keep their history.
+        const PHASE_COUNT = upscalePhaseCount(BLOCK);
+        const isCurrentPixel = (): any => {
+            const iPixX = screenCoordinate.x.floor().toInt();
+            const iPixY = screenCoordinate.y.floor().toInt();
+            const mx = iPixX.mod(BLOCK).toFloat();
+            const my = iPixY.mod(BLOCK).toFloat();
+            let bayerVal;
+            if (BLOCK === 4) {
+                // The 4×4 matrix as its columns, picked by mx then my.
+                const b0 = vec4(0, 12, 3, 15);
+                const b1 = vec4(8, 4, 11, 7);
+                const b2 = vec4(2, 14, 1, 13);
+                const b3 = vec4(10, 6, 9, 5);
+                const row = mx
+                    .lessThan(1)
+                    .select(b0, mx.lessThan(2).select(b1, mx.lessThan(3).select(b2, b3)));
+                bayerVal = my
+                    .lessThan(1)
+                    .select(
+                        row.x,
+                        my.lessThan(2).select(row.y, my.lessThan(3).select(row.z, row.w))
+                    );
+            } else {
+                bayerVal = bayerIndexNode(iPixX.mod(BLOCK), iPixY.mod(BLOCK), BLOCK);
+            }
+            return bayerVal.sub(this.cloudResolveCountNode.mod(PHASE_COUNT)).abs().lessThan(0.5);
+        };
 
         {
             const lowResResult = struct(
@@ -1279,28 +1385,7 @@ export class CloudRenderNode extends TempNode {
                 const resultShadowLen = currentShadowLen.toVar();
 
                 if (BLOCK > 1) {
-                    const b0 = vec4(0, 12, 3, 15);
-                    const b1 = vec4(8, 4, 11, 7);
-                    const b2 = vec4(2, 14, 1, 13);
-                    const b3 = vec4(10, 6, 9, 5);
-
-                    const iPixX = screenCoordinate.x.floor().toInt();
-                    const iPixY = screenCoordinate.y.floor().toInt();
-                    const mx = iPixX.mod(BLOCK).toFloat();
-                    const my = iPixY.mod(BLOCK).toFloat();
-
-                    const row = mx
-                        .lessThan(1)
-                        .select(b0, mx.lessThan(2).select(b1, mx.lessThan(3).select(b2, b3)));
-                    const bayerVal = my
-                        .lessThan(1)
-                        .select(
-                            row.x,
-                            my.lessThan(2).select(row.y, my.lessThan(3).select(row.z, row.w))
-                        );
-
-                    const frameMod = this.cloudResolveCountNode.mod(16);
-                    const isCurrent = bayerVal.sub(frameMod).abs().lessThan(0.5);
+                    const isCurrent = isCurrentPixel();
 
                     If(isCurrent.not(), () => {
                         const lowCoord2 = ivec2(lowCoordX, lowCoordY);
@@ -1404,25 +1489,7 @@ export class CloudRenderNode extends TempNode {
                 const resultLen = currentLen.toVar();
 
                 if (BLOCK > 1) {
-                    const b0 = vec4(0, 12, 3, 15);
-                    const b1 = vec4(8, 4, 11, 7);
-                    const b2 = vec4(2, 14, 1, 13);
-                    const b3 = vec4(10, 6, 9, 5);
-                    const iPixX2 = screenCoordinate.x.floor().toInt();
-                    const iPixY2 = screenCoordinate.y.floor().toInt();
-                    const mx2 = iPixX2.mod(BLOCK).toFloat();
-                    const my2 = iPixY2.mod(BLOCK).toFloat();
-                    const row2 = mx2
-                        .lessThan(1)
-                        .select(b0, mx2.lessThan(2).select(b1, mx2.lessThan(3).select(b2, b3)));
-                    const bayerVal2 = my2
-                        .lessThan(1)
-                        .select(
-                            row2.x,
-                            my2.lessThan(2).select(row2.y, my2.lessThan(3).select(row2.z, row2.w))
-                        );
-                    const frameMod2 = this.cloudResolveCountNode.mod(16);
-                    const isCurrent2 = bayerVal2.sub(frameMod2).abs().lessThan(0.5);
+                    const isCurrent2 = isCurrentPixel();
 
                     If(isCurrent2.not(), () => {
                         const lowCoord3 = ivec2(lowCoordX2, lowCoordY2);

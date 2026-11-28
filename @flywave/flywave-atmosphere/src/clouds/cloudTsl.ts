@@ -49,12 +49,14 @@ import { getAtmosphereContextBase } from "../atmosphere/AtmosphereContextBase";
 import { getIrradiance, miePhaseFunction, rayleighPhaseFunction } from "../atmosphere/common";
 import {
     getIndirectLuminanceToPoint,
+    getSplitIlluminance,
     getSplitScalarIlluminance,
     getSplitScalarIrradiance
 } from "../atmosphere/runtime";
 import { stbn, stbnFixed } from "../tsl/STBNTextureNode";
 import type { CloudUniforms } from "./CloudUniforms";
 import { MAX_SHADOW_CASCADE_COUNT } from "./QualityPresets";
+import { GROUND_ALBEDO, SUN_ANGULAR_RADIUS_EARTH, sunPenumbraRadius } from "./sunPenumbra";
 
 const RECIPROCAL_PI = 1.0 / Math.PI;
 const RECIPROCAL_PI4 = 1.0 / (4.0 * Math.PI);
@@ -846,8 +848,23 @@ export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
         const { shadowUV, inBounds: baseInBounds } = projectCascade(cascadeIdx, positionECEF);
         const tex = u.shadowTextureNodes[cascadeIdx];
 
-        const r = u.maxShadowFilterRadius;
         const texel = u.shadowTexelSize;
+        // Filter radius in texels: the full width for the grazing-sun path,
+        // widened no further (it is the bound). A sun larger than the real one
+        // adds penumbra width by the cloud distance of the centre tap.
+        const sunRadius = float(0).toVar();
+        If(u.sunAngularRadius.greaterThan(float(SUN_ANGULAR_RADIUS_EARTH)), () => {
+            const centre = texture(tex, shadowUV);
+            const centreDistFront = max(float(0), distanceToTop.sub(distanceOffset).sub(centre.r));
+            sunRadius.assign(
+                sunPenumbraRadius(
+                    u.sunAngularRadius,
+                    centreDistFront,
+                    u.shadowTexelWorldSizes[cascadeIdx]
+                ).min(u.maxShadowFilterRadius)
+            );
+        });
+        const r = max(u.maxShadowFilterRadius, sunRadius);
 
         const SHADOW_SAMPLE_COUNT = 8;
         const odSum = float(0).toVar();
@@ -907,6 +924,7 @@ export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
         const sampleCascade = (idx: number) =>
             radius
                 .lessThan(0.1)
+                .and(u.sunAngularRadius.lessThanEqual(float(SUN_ANGULAR_RADIUS_EARTH)))
                 .select(
                     sampleCascadeSingle(idx, rayPosition, distanceToTop, distanceOffset, jitter),
                     sampleCascadePCF(idx, rayPosition, distanceToTop, distanceOffset, jitter)
@@ -1175,6 +1193,21 @@ export const createMarchClouds = (u: CloudUniforms): any => {
             const minSkyIrradiance = minIrr.get("indirect");
             const maxSkyIrradiance = maxIrr.get("indirect");
 
+            // Ground bounce (reference approximateRadianceFromGround): light
+            // reflected off the ground lights the cloud bases from below. The
+            // fast path takes the ground irradiance once, at the camera's
+            // ground position (as the reference vertex shader does).
+            const groundSunIrradiance = vec3(0).toVar();
+            const groundSkyIrradiance = vec3(0).toVar();
+            If(u.groundBounceEnabled.greaterThan(0.5), () => {
+                const groundIrr = getSplitScalarIlluminance(
+                    u.cameraPosition.mul(u.worldToUnit),
+                    u.sunDirection
+                ).toConst();
+                groundSunIrradiance.assign(groundIrr.get("direct"));
+                groundSkyIrradiance.assign(groundIrr.get("indirect"));
+            });
+
             Loop({ start: 0, end: u.maxIterationCount, type: "int" }, () => {
                 If(rayDistance.greaterThan(maxRayDistance), () => {
                     Break();
@@ -1284,7 +1317,51 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                 approximateMultipleScattering(opticalDepth, cosTheta, u)
                             );
 
-                            // Ground bounce: disabled (maxIterationCountToGround=0)
+                            // Ground bounce (reference approximateRadianceFromGround):
+                            // a fudge factor for the irradiance from the ground,
+                            // only inside the shadowed layers and near the camera.
+                            const groundBounce = vec3(0).toVar();
+                            If(
+                                u.groundBounceEnabled
+                                    .greaterThan(0.5)
+                                    .and(height.lessThan(u.shadowTopHeight))
+                                    .and(mipLevel.lessThan(0.5)),
+                                () => {
+                                    // Transmittance between the sample and the ground.
+                                    const groundOpticalDepth = marchOpticalDepth(
+                                        position,
+                                        n.negate(),
+                                        jitter,
+                                        mipLevel,
+                                        u.maxIterationCountToGround
+                                    ).x;
+                                    const bouncedSunIrradiance = vec3(0).toVar();
+                                    const bouncedSkyIrradiance = vec3(0).toVar();
+                                    If(u.accurateSunSkyLight.greaterThan(0.5), () => {
+                                        // Irradiance on the ground right below the sample.
+                                        const groundIrr = getSplitIlluminance(
+                                            position.sub(n.mul(height)).mul(u.worldToUnit),
+                                            n,
+                                            u.sunDirection
+                                        ).toConst();
+                                        bouncedSunIrradiance.assign(groundIrr.get("direct"));
+                                        bouncedSkyIrradiance.assign(groundIrr.get("indirect"));
+                                    }).Else(() => {
+                                        bouncedSunIrradiance.assign(groundSunIrradiance);
+                                        bouncedSkyIrradiance.assign(groundSkyIrradiance);
+                                    });
+                                    const groundIrradiance = bouncedSkyIrradiance.add(
+                                        u.coverage.oneMinus().mul(bouncedSunIrradiance)
+                                    );
+                                    const bouncedRadiance = groundIrradiance
+                                        .mul(GROUND_ALBEDO * RECIPROCAL_PI)
+                                        .mul(exp(groundOpticalDepth.negate()));
+                                    groundBounce.assign(
+                                        bouncedRadiance.mul(RECIPROCAL_PI4).mul(u.groundBounceScale)
+                                    );
+                                }
+                            );
+                            radiance = radiance.add(groundBounce);
 
                             radiance = radiance.add(
                                 skyIrradiance
@@ -1436,14 +1513,21 @@ export const createCloudRenderer = (u: CloudUniforms) => {
         const resultShadowLen = float(0).toVar();
         const hitClouds = float(0).toVar();
 
-        // shadowRayNearFar: aligned with reference getShadowRayNearFar.
-        // Always start shadow march at cameraNear=1 when camera is below
-        // shadow top — the reference does this unconditionally (not just
-        // for ground-hit pixels), producing longer shadow shafts in open sky.
-        const shadowTopH = u.bottomRadius.add(u.shadowTopHeight);
+        // shadowRayNearFar, as the reference getShadowRayNearFar: the march is
+        // bounded by the shadow-top shell (bottomRadius + shadowTopHeight), the
+        // volume the shadow map covers. Below that shell it starts at the
+        // camera (cameraNear = 1) — unconditionally, not just for ground-hit
+        // pixels, which produces longer shadow shafts in open sky. Above the
+        // shell it starts where the ray enters it.
+        const shadowTopR = u.bottomRadius.add(u.shadowTopHeight);
+        const cShadow = r2.sub(shadowTopR.mul(shadowTopR));
+        const dShadow = b.mul(b).sub(cShadow.mul(4));
+        const QShadow = sqrt(dShadow.max(0));
+        const nearShadowTop = b.negate().sub(QShadow).mul(0.5);
+        const farShadowTop = b.negate().add(QShadow).mul(0.5);
         const camBelowShadowTop = u.cameraHeight.lessThan(u.shadowTopHeight);
-        const shadowNear = camBelowShadowTop.select(float(1), nearMin);
-        const shadowFarRaw = intersectsGround.greaterThan(0.5).select(nearGround, farMax);
+        const shadowNear = camBelowShadowTop.select(float(1), nearShadowTop);
+        const shadowFarRaw = intersectsGround.greaterThan(0.5).select(nearGround, farShadowTop);
         const shadowRayNearFar = vec2(shadowNear, min(shadowFarRaw, u.maxShadowLengthRayDistance));
         const shadowRayValid = shadowRayNearFar.x
             .greaterThanEqual(0)

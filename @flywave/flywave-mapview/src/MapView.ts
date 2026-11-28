@@ -4123,13 +4123,14 @@ export class MapView extends EventDispatcher {
         this.m_rteCamera.copy(this.m_camera);
         this.m_rteCamera.position.setScalar(0);
         this.m_rteCamera.updateMatrixWorld(true);
-        // Rebuild the projection natively instead of copying m_camera's: the
-        // geo camera is never passed to the renderer, so the backend never
-        // flags it for reversed depth, and copying its matrix yields a
-        // NON-reversed projection — with the reversed depth buffer every
-        // fragment then fails the depth test and the frame renders black
-        // (WebGL backend). The RTE camera carries the backend-set
-        // _reversedDepth flag, so its own updateProjectionMatrix produces the
+        // Rebuild the projection natively instead of copying m_camera's. The
+        // scene pass never renders with the geo camera, so nothing here gives
+        // it the backend's reversed-depth flag; when it carries the flag at
+        // runtime that is only a side effect of other passes rendering with it
+        // (e.g. the atmosphere's stars). Copying a NON-reversed matrix makes
+        // every fragment fail the depth test against the reversed depth
+        // buffer, and the frame renders black (WebGL backend). The RTE camera
+        // is rendered with, so its own updateProjectionMatrix produces the
         // correct reversed matrix on both backends.
         this.m_rteCamera.updateProjectionMatrix();
 

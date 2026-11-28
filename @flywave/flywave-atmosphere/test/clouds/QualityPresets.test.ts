@@ -2,10 +2,14 @@
 
 import { expect } from "chai";
 
+import type { QualityPreset } from "../../src/clouds/QualityPresets";
+
 import {
     clampShadowCascadeCount,
+    lightShaftIterations,
     MAX_SHADOW_CASCADE_COUNT,
-    qualityPresets
+    qualityPresets,
+    type QualityPreset
 } from "../../src/clouds/QualityPresets";
 
 describe("QualityPresets（云质量预设）", function () {
@@ -115,5 +119,21 @@ describe("clampShadowCascadeCount（级联数钳制）", function () {
         for (const p of Object.values(qualityPresets)) {
             expect(clampShadowCascadeCount(p.shadowCascadeCount)).to.equal(p.shadowCascadeCount);
         }
+    });
+});
+
+describe("lightShaftIterations（光柱步数 = 预设值 × 开关）", function () {
+    it("开启时等于预设的步数，关闭时恒为 0", function () {
+        for (const [name, p] of Object.entries(qualityPresets)) {
+            expect(lightShaftIterations(name as QualityPreset, true), name).to.equal(
+                p.maxShadowLengthIterationCount
+            );
+            expect(lightShaftIterations(name as QualityPreset, false), name).to.equal(0);
+        }
+    });
+
+    it("low 预设重新开启后回到 200 而不是写死的 500", function () {
+        expect(lightShaftIterations("low", false)).to.equal(0);
+        expect(lightShaftIterations("low", true)).to.equal(200);
     });
 });

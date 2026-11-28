@@ -4,6 +4,7 @@ import { expect } from "chai";
 
 import { CloudLayers } from "../../src/clouds/CloudLayer";
 import { CloudUniforms } from "../../src/clouds/CloudUniforms";
+import { qualityPresets } from "../../src/clouds/QualityPresets";
 
 describe("CloudUniforms（默认层打包）", function () {
     let u: CloudUniforms;
@@ -213,5 +214,25 @@ describe("CloudUniforms（第 4 层，alpha 通道）", function () {
         // Slots the array does not mention are inert, not the default cirrus.
         expect(u.maxLayerHeights.value.z).to.equal(0);
         expect(u.densityScales.value.z).to.equal(0.2);
+    });
+});
+
+describe("CloudUniforms（地面反照开关）", function () {
+    it("groundBounceEnabled 默认关闭，任何预设都不会打开它", function () {
+        const u = new CloudUniforms();
+        expect(u.groundBounceEnabled.value).to.equal(0);
+        for (const preset of ["low", "medium", "high", "ultra"] as const) {
+            u.applyQualityPreset(preset);
+            expect(u.groundBounceEnabled.value, preset).to.equal(0);
+            // the preset still owns the march length the switch would use
+            expect(u.maxIterationCountToGround.value, preset).to.equal(
+                qualityPresets[preset].maxIterationCountToGround
+            );
+        }
+    });
+
+    it("每级联阴影纹素世界尺寸默认为 1（无阴影级联时无害）", function () {
+        const u = new CloudUniforms();
+        expect(u.shadowTexelWorldSizes.map(s => s.value)).to.deep.equal([1, 1, 1, 1]);
     });
 });
