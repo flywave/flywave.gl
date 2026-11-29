@@ -831,11 +831,7 @@ export class ViewRenderManager implements IViewRenderManager {
             // never dispatched, and the output freezes regardless of the
             // uniforms. three's own SSAO demo wires `aoPass.r` for exactly
             // this reason.
-            const aoFactor = this.ssaoNode
-                .r
-                .mul(aoFade)
-                .add(aoFade.oneMinus())
-                .toConst();
+            const aoFactor = this.ssaoNode.r.mul(aoFade).add(aoFade.oneMinus()).toConst();
             // "post": multiply the whole frame color (darkens sunlit faces
             // too — the physically-wrong-but-universal route). The IBL factor
             // target bakes neutral white (m_ssaoIblOn = 0): post already owns

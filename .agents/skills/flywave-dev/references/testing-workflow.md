@@ -61,6 +61,39 @@ applyQualityPreset/CascadedShadowMaps 矩阵互逆与 interval 覆盖/splitFrust
 `makePerspective(..., WebGPUCoordinateSystem, true)` 构造投影，勿用默认
 PerspectiveCamera 的 WebGL 矩阵）/constants/resourceResolver。
 atmosphere 零 @flywave 运行时依赖，webpack 无需跨包 alias。
+**离线生成 WGSL（2026-11-29，无需 GPU）**：TSL 图可以在 node 测试里直接编译成
+WGSL 并对文本做断言（数纹理读取、查门控/混合是否生成）。配方见
+`@flywave/flywave-atmosphere/test/clouds/CloudResolveNodes.test.ts`：
+`new WebGPURenderer({ canvas: <替身对象> })`（构造只要 `parameters.canvas`
+存在）、`renderer.hasFeature = () => false`、
+`renderer._bindings = { getSharedBindGroup: g => g }`、
+`renderer._renderTarget = <MRT RenderTarget>`（`MRTNode.setup` 靠它的附件名选
+输出位置），然后 `renderer.backend.createNodeBuilder(mesh, renderer)`、手工赋
+`scene/material/camera/object` 与 `context.*`、`build()`、读
+`builder.fragmentShader`。纹理 uniform 一律叫 `nodeUniformN`（节点上的
+`setName` 不会传进去），按纹理分组统计再比多重集。把图构造抽成导出的纯函数
+（如 `createCloudResolveNodes`）才好测；也可以直接编译某个通道节点自己的
+材质（给它接上替身纹理节点后 `node.setup(builder)`，见
+`test/epipolarCasterGate.test.ts` 的 `compileMarchShader`），这时再多四条：
+① 用到 `.compare()` 的图还要 `renderer.hasCompatibility = () => false`；② 独立
+的 `DepthTexture` 要先
+`renderer.backend.set(tex, { texture: { sampleCount: 1 } })`（builder 生成纹理
+维度时读后端数据，没有设备时是 null）；③ 需要大气上下文的图用
+`new AtmosphereContext()` 离线构造，再
+`builder.context.getAtmosphere = () => atmosphere`；④ 断言按 three 实际生成的
+形式写：`Loop({ start, end })` → `for ( var i : i32 = i32( … ); i < N; i ++ )`、
+`Loop(cond, fn)` → `while ( … )`、`If` → `if ( ( … ) ) {`（双层括号）。拿不准
+先把 `builder.fragmentShader` 落盘看一眼。⑤ 全屏通道里 TSL 的 `positionView` 是
+四边形自己的正交坐标，不是视线方向；要方向就用
+`inverseProjectionMatrix(camera) × positionGeometry`（`SkyNode` 的 CAMERA
+分支、`AerialPerspectiveNode` 都是这样，只有真正的背景网格才能用
+`positionView`）。**运行时核对真实画布**：WebGPU 画布 present 后即被清空，
+`drawImage`/`toDataURL` 直接读是空图，内置浏览器对用户正在看的标签页截图又
+可能一直报 `surface preparation timed out`；可靠做法是在页面自己的渲染回调
+之后再读——`requestAnimationFrame(() => requestAnimationFrame(() =>
+canvas.toDataURL(...)))`，只读、不动页面状态。自己复现时要让页面跑它自己的
+循环（`mv.update()` 驱动），手动 `renderSync()` 出帧会掩盖依赖每帧更新的问题
+（2026-11-29 天空半黑的回归就是这样漏掉的）。
 
 **✅ karma 主链（2026-09-26 复活）**：`karma.options.js` 已重建，
 `pnpm test` 可用。要点：

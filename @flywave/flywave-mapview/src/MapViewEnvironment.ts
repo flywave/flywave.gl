@@ -271,9 +271,11 @@ export class MapViewEnvironment {
                 // camera moves (model/asset preview use case). Otherwise the
                 // box is fitted to the frustum below every frame, which makes
                 // shadow density/boundaries jump while navigating.
-                const fixedOrtho = (directionalLight as unknown as {
-                    userData?: { shadowOrthoSize?: number };
-                }).userData?.shadowOrthoSize;
+                const fixedOrtho = (
+                    directionalLight as unknown as {
+                        userData?: { shadowOrthoSize?: number };
+                    }
+                ).userData?.shadowOrthoSize;
                 const camera = directionalLight.shadow.camera;
                 if (fixedOrtho !== undefined && fixedOrtho > 0) {
                     camera.left = -fixedOrtho;

@@ -96,6 +96,18 @@ raycast 并缓存。含义：相机移动后这些字段可能变 undefined（�
   场景每帧省约 1.6 ms（35°）/3.3 ms（75°，2560×1440）。排查"阴影不显示"
   时先看这个 uniform 是不是 0——对象必须真的在场景图里且可见、`castShadow`
   为真。
+- **同一个门控也管极线阴影长度链路**（航空透视的 god rays，
+  `ShadowLengthNode`，`csmShadowNode.hasCastersNode` 取节点）：没有投影物体时
+  级联全空、步进走再远也找不到阴影，所以关门控时**跳过** `MinMaxLevelsNode`
+  （9 次绘制 + 4 次拷贝，2048×8192 目标）和 `SliceUVDirectionNode` 两个通道，
+  并在 `EpipolarShadowLengthNode` 的着色器里用 `if (casters > 0)` 包住级联
+  步进循环；**必须保留** `SliceEndpoints`/`Coordinate`/`EpipolarShadowLength`
+  （不步进的那部分）/`UnwarpEpipolar` 四个通道。原因：无阴影时步进的输出不是
+  (0,0) 而是 (0, 视线全长)，`AerialPerspectiveNode` 把它和云影长度按分量相加，
+  换成常量 0 会让云影从相机处开始衰减内散射（实测画面平均暗 0.15/255 级，
+  不再是纯去浪费）。保留后输出纹理逐位相同（`hashAttachment` 哈希一致），
+  默认机位 35° 省 5.5 ms（校准 0.12～0.28 时）。排查"光柱/体积阴影不显示"
+  同样先看这个 uniform。
 - **3DTile 自适应阴影 LOD**：`TilesRenderer` 的 `shadowCastErrorThreshold > 0`
   时按 SSE（包围球直径 → 屏幕像素）动态开关 `castShadow`；`= 0` 一刀切。
 - **后处理链顺序**（`ViewRenderManager.buildNodeGraph`）：

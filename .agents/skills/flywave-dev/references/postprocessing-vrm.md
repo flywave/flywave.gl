@@ -64,6 +64,14 @@ theme→VRM 字段名映射：`strength→intensity`、
   （low/medium/high/ultra）、`resolutionScale`（默认 4 = 1/4 分辨率 raymarch）、
   `coverage`（默认 0.3）、`layers[]`（每层 channel/altitude/densityScale…）、
   风/动画速度、haze、云影 CSM。已知声明不生效字段：`shadowMapSize`。
+- 云的地面阴影有三个观感旋钮（2026-11-29）：`groundShadowFloor`（0..1，全阴影
+  保留的直射光比例，默认 0.35——不设地板时阴影近黑）、`groundShadowFade`
+  （[起,止] 米，默认 [40000, 150000]，接收点离相机超出后云影淡出到无——高空
+  俯视时级联 texel 不再能分辨单朵云，残留的硬边黑斑很难看，渐隐是设计行为不是
+  丢功能）。级联窗口深度不再写死 100 km：按视中心射线与椭球的交距 + 对角半
+  视场 + 云层剪切余量动态算（`clouds/cloudShadowWindow.ts`，钳在
+  [100 km, 500 km]），贴地机位估算恒低于默认值、行为与旧版逐位一致
+  （守卫 `test/clouds/CloudShadowWindow.test.ts`，5 变异全杀）。
 
 ## 运行时 API
 
@@ -231,6 +239,28 @@ mapView.removeFogLight(def); // 同一对象身份
    `isDataTexture && image.data = [255,255,255,255] && version > 0`
    （`test/PostEffectsRebuildFingerprintTest.ts` 有守卫）。占位图是不带过滤的
    贴图，three 对它生成 `textureLoad` 而不是 `textureSampleLevel`。
+8. **镜头光晕是太阳光晕的来源，默认开，不能当"纯浪费"关掉**（2026-11-29
+   教训）：太阳的星芒和光晕都由 `LensFlareNode` 画，默认强度下肉眼很明显——
+   我曾以"强度 1e-5 肉眼不可见却要 1.2 ms"为由把它改成默认关，用户看到太阳
+   变成一个普通小圆点，当场否决并要求恢复。现状（已恢复原样）：
+   `ViewRenderManager.config.lensFlare.enabled` 默认 `true`，
+   `AtmosphereSystem.applyAtmosphereEnabled` 在大气生效时强制它开（所以主题
+   `lensFlare.enabled: false` 会被改回 true，这是原有行为）。它确实要约
+   1.2 ms（16 趟 mip 模糊 + 阈值/眩光通道，默认机位太阳不在画面内时也照跑）；
+   要省这 1.2 ms 只能靠"太阳不在视锥内时跳过"这类不改变画面的办法，先征得
+   用户同意再做。
+   **连带的一个潜伏 bug（已修，保留）**：光晕开着时航空透视经
+   `convertToTexture` 落到离屏通道，`SkyNode` 总能借到它的视线方向；一旦光晕
+   关掉，节点构建顺序变了，`SkyNode` 的 CAMERA 分支会用自己的 `positionView`
+   ——在全屏四边形上那是正交相机的平面坐标、没有向前分量，地平线以上约 11°
+   起整片天空变黑。修法：`createSkyRayDirection`（`SkyNode.ts`）的 CAMERA
+   分支与航空透视一致，用 `inverseProjectionMatrix(camera) × positionGeometry`，
+   不依赖构建顺序；守卫 `test/skyRayDirection.test.ts` 离线编译 WGSL 断言。
+   **规则**：改任何会改变节点图构建顺序或通道归属的默认值后，必须在**有
+   天空的视角**（贴地抬头）用真实画布核对，不能只看帧时间和俯视视角。
+9. **极线阴影长度链路在无投影物体时只跳过步进，不能整条短路**（2026-11-29，
+   省 5.5 ms）：原因、做法与守卫见 `references/picking-collision.md` 的
+   "接收端门控"与 `references/atmosphere-clouds-upstream.md` 的链路成本。
 
 ## 选择性描边（outline，X-ray 完整轮廓）
 
