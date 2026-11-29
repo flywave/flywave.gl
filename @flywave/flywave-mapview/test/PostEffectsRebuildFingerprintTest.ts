@@ -402,3 +402,35 @@ describe("ViewRenderManager uniform write-back", function () {
         assert.isTrue(vrm.needsUpdate, "the flare node is added/removed by enabled");
     });
 });
+
+describe("ViewRenderManager cloud node becoming ready", function () {
+    it("requests the frame that shows the clouds: the rebuild runs outside the frame loop", function () {
+        const vrm = createVrm();
+        const node = { onReady: () => {}, setConfig: sinon.spy() };
+        (vrm as any).m_cloudNode = node;
+        let framesRequested = 0;
+        vrm.onNeedsRender = () => framesRequested++;
+        let configsPushed = 0;
+        vrm.onCloudNodeReady = () => configsPushed++;
+        vrm.needsUpdate = false;
+
+        (vrm as any).cloudNodeBecameReady({ quality: "low" });
+
+        assert.isTrue(vrm.needsUpdate, "the graph is rebuilt against the ready node");
+        assert.equal(framesRequested, 1, "a map at rest needs a frame request to show the clouds");
+        assert.equal(configsPushed, 1, "the persisted cloud config is pushed once ready");
+        assert.isTrue(node.setConfig.calledOnce);
+        assert.equal(node.onReady, null, "readiness is handled once");
+    });
+
+    it("ignores the readiness of a node that was dropped meanwhile", function () {
+        const vrm = createVrm();
+        let framesRequested = 0;
+        vrm.onNeedsRender = () => framesRequested++;
+        vrm.needsUpdate = false;
+
+        assert.doesNotThrow(() => (vrm as any).cloudNodeBecameReady(undefined));
+        assert.isFalse(vrm.needsUpdate);
+        assert.equal(framesRequested, 0);
+    });
+});

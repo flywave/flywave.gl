@@ -19,6 +19,21 @@ function clampUnit(value: number): number {
 }
 
 /**
+ * Smallest misalignment, as the sine of the angle, that the per-frame
+ * levelling ({@link CameraTransform.smartBalance}, {@link CameraTransform.applyTiltLimit})
+ * acts on.
+ *
+ * The reference direction is the ground normal at the pivot, which MapView
+ * re-derives from the rendered frame whenever the camera moves; it wobbles by
+ * some 1e-9 rad from that alone. Levelling that residue rotates the camera
+ * about the pivot, and from orbit the pivot is 2e7 m away: 1e-10 rad there
+ * moves the camera by millimetres, which the movement detector reads as
+ * motion, so the view kept rendering at full rate for good. 1e-6 rad is a
+ * thousandth of a pixel on any screen; nothing visible is left unlevelled.
+ */
+const LEVEL_DEAD_ZONE = 1e-6;
+
+/**
  * A camera controller that provides smooth transitions and advanced movement controls
  * using matrix transformations. Supports great circle paths, pivot-based rotations,
  * and tilt-limited movements.
@@ -370,12 +385,7 @@ export abstract class CameraTransform<ProjectionType extends Projection = Projec
     public applyTiltLimit(centerPoint: Vector3, sphereDirection: Vector3, tiltLimit: number): void {
         const cameraMatrix = this.cameraToWorld;
 
-        // 1. Translate the camera to the relative origin
-        cameraMatrix.elements[12] -= centerPoint.x;
-        cameraMatrix.elements[13] -= centerPoint.y;
-        cameraMatrix.elements[14] -= centerPoint.z;
-
-        // 2. Obtain the camera X axis direction and normalize it
+        // 1. Obtain the camera X axis direction and normalize it
         const cameraXAxis = new Vector3(
             cameraMatrix.elements[0],
             cameraMatrix.elements[1],
@@ -384,7 +394,7 @@ export abstract class CameraTransform<ProjectionType extends Projection = Projec
             .normalize()
             .negate();
 
-        // 3. Compute the key components
+        // 2. Compute the key components
         const zComponent =
             cameraMatrix.elements[8] * sphereDirection.x +
             cameraMatrix.elements[9] * sphereDirection.y +
@@ -395,32 +405,36 @@ export abstract class CameraTransform<ProjectionType extends Projection = Projec
             cameraMatrix.elements[5] * sphereDirection.y +
             cameraMatrix.elements[6] * sphereDirection.z;
 
-        // 4. Apply the tilt limit
+        // 3. Work out the tilt limit
+        let adjustAngle = 0;
         if (yComponent < 0) {
             if (zComponent > -Math.sin(tiltLimit)) {
                 const adjustDirection = yComponent > 0 ? -1 : 1;
-                const adjustAngle =
+                adjustAngle =
                     adjustDirection * (Math.asin(clampUnit(zComponent)) + tiltLimit) * 0.5;
-                this.rotateAxisAngleT(
-                    cameraMatrix,
-                    cameraXAxis.x,
-                    cameraXAxis.y,
-                    cameraXAxis.z,
-                    adjustAngle
-                );
             }
         } else {
-            const adjustAngle = -Math.asin(clampUnit(yComponent)) * 0.5;
-            this.rotateAxisAngleT(
-                cameraMatrix,
-                cameraXAxis.x,
-                cameraXAxis.y,
-                cameraXAxis.z,
-                adjustAngle
-            );
+            adjustAngle = -Math.asin(clampUnit(yComponent)) * 0.5;
         }
 
-        // 5. Translate the camera back to its original position
+        // Within noise of the limit: levelling it would only jitter the
+        // camera (see LEVEL_DEAD_ZONE), and the pivot round trip below must
+        // not touch an idle camera either.
+        if (Math.abs(adjustAngle) < LEVEL_DEAD_ZONE) {
+            return;
+        }
+
+        // 4. Translate the camera to the pivot, rotate, and translate it back
+        cameraMatrix.elements[12] -= centerPoint.x;
+        cameraMatrix.elements[13] -= centerPoint.y;
+        cameraMatrix.elements[14] -= centerPoint.z;
+        this.rotateAxisAngleT(
+            cameraMatrix,
+            cameraXAxis.x,
+            cameraXAxis.y,
+            cameraXAxis.z,
+            adjustAngle
+        );
         cameraMatrix.elements[12] += centerPoint.x;
         cameraMatrix.elements[13] += centerPoint.y;
         cameraMatrix.elements[14] += centerPoint.z;
@@ -458,6 +472,13 @@ export abstract class CameraTransform<ProjectionType extends Projection = Projec
 
         // Clamp the projection value to [-1, 1]
         const clampedProjection = Math.max(-1, Math.min(1, xProjection));
+
+        // Already level within noise: the rotation would only jitter the
+        // camera (see LEVEL_DEAD_ZONE).
+        if (Math.abs(clampedProjection) < LEVEL_DEAD_ZONE) {
+            return;
+        }
+
         const rotationAngle = Math.asin(clampedProjection) * balanceFactor;
 
         // Choose the rotation axis based on the dominant tilt direction

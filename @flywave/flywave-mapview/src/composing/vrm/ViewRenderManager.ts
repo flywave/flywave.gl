@@ -892,17 +892,8 @@ export class ViewRenderManager implements IViewRenderManager {
         if (this.config.clouds?.enabled) {
             if (!this.m_cloudNode) {
                 this.m_cloudNode = cloudRender(outputNode, depthNode, this.renderer);
-                const pending = this.pendingCloudConfig;
                 this.m_cloudNode.onReady = () => {
-                    this.m_cloudNode!.onReady = null;
-                    if (pending) {
-                        this.m_cloudNode!.setConfig(pending as any);
-                    }
-                    // Let AtmosphereSystem push its persisted config now that the
-                    // node is ready (covers the case where updateOptions ran
-                    // before the VRM/cloudNode existed).
-                    this.onCloudNodeReady?.();
-                    this.needsUpdate = true;
+                    this.cloudNodeBecameReady(this.pendingCloudConfig);
                 };
             } else {
                 this.m_cloudNode._colorNode = outputNode;
@@ -1136,6 +1127,29 @@ export class ViewRenderManager implements IViewRenderManager {
                 (t: THREE.Texture) => t.name === "pickDepth"
             );
         }
+    }
+
+    /**
+     * The cloud node finished loading its textures: whatever was deferred
+     * until then is applied and the graph is rebuilt. All of this happens
+     * outside the frame loop, so the rebuild also asks for the frame that
+     * shows it — on a map at rest nothing else would ever bring the clouds up.
+     */
+    private cloudNodeBecameReady(pending: Record<string, unknown> | undefined): void {
+        const node = this.m_cloudNode;
+        if (node == null) {
+            return;
+        }
+        node.onReady = null;
+        if (pending) {
+            node.setConfig(pending as any);
+        }
+        // Let AtmosphereSystem push its persisted config now that the node is
+        // ready (covers the case where updateOptions ran before the
+        // VRM/cloudNode existed).
+        this.onCloudNodeReady?.();
+        this.needsUpdate = true;
+        this.onNeedsRender?.();
     }
 
     private applyToneMapping(color: any, mode?: string, exposure: any = this.exposure): any {
