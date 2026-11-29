@@ -220,6 +220,17 @@ mapView.removeFogLight(def); // 同一对象身份
    星芒分量静默缺失；TAA 的历史 depth 拷贝被跳过（WebGL 下
    `copyTextureToTexture` 抛错，精度受影响）；LUT 纹理格式按
    `OES_texture_float_linear` 探测分支。bloom/outline/调色/SMAA/agx 均可跑。
+7. **SSAO 的 IBL 因子必须真的是中性白**（2026-11-27～29 回归）：所有受光材质的
+   环境光都经 `SkyEnvironmentNode.aoFactorTextureNode` 乘 `vrm.ssaoFactorTextureNode.r`
+   （`AtmosphereSystem` 接线）。SSAO 未开时它应是 1×1 白占位，两个静默陷阱：
+   ① 类字段按声明顺序初始化，`texture(undefined, …)` 不抛错，直接返回 three
+   全 0 的 `EmptyTexture`；② `DataTexture` 不标 `needsUpdate = true` 则 version
+   为 0，three 永不上传（绑定全 0 默认贴图）。任一命中 = 环境光整体被乘 0
+   （暗部发黑、光泽材质丢天空间接反射），而且地形着色器里的环境光链路照常
+   采样、纯耗时间。自检：`vrm.ssaoFactorTextureNode.value` 须
+   `isDataTexture && image.data = [255,255,255,255] && version > 0`
+   （`test/PostEffectsRebuildFingerprintTest.ts` 有守卫）。占位图是不带过滤的
+   贴图，three 对它生成 `textureLoad` 而不是 `textureSampleLevel`。
 
 ## 选择性描边（outline，X-ray 完整轮廓）
 

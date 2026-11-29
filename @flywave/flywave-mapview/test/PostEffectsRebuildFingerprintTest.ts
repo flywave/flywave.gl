@@ -2,6 +2,7 @@
 
 import { assert } from "chai";
 import * as sinon from "sinon";
+import type { DataTexture } from "three/webgpu";
 
 import {
     type IMapRenderingManager,
@@ -432,5 +433,38 @@ describe("ViewRenderManager cloud node becoming ready", function () {
         assert.doesNotThrow(() => (vrm as any).cloudNodeBecameReady(undefined));
         assert.isFalse(vrm.needsUpdate);
         assert.equal(framesRequested, 0);
+    });
+});
+
+describe("ViewRenderManager SSAO factor node", function () {
+    // Regression (2026-11-29): the placeholder field was declared AFTER the node
+    // that reads it, so `texture(undefined, …)` handed back three's all-zero
+    // EmptyTexture; and even in place the placeholder was never flagged for
+    // upload, and three binds a zero-filled default for any texture whose
+    // version is 0. Either way every lit material's IBL was multiplied by 0
+    // while SSAO was off — the sky's indirect light vanished from the default
+    // build.
+    it("holds the white placeholder while SSAO has never been enabled", function () {
+        const vrm = createVrm();
+        const tex = vrm.ssaoFactorTextureNode.value as DataTexture;
+
+        assert.isTrue(tex.isDataTexture, "the placeholder, not three's empty texture");
+        assert.deepEqual(Array.from(tex.image.data as Uint8Array), [255, 255, 255, 255]);
+        assert.equal(tex.image.width, 1);
+        assert.equal(tex.image.height, 1);
+    });
+
+    it("flags the placeholder for upload: three never uploads a texture at version 0", function () {
+        const vrm = createVrm();
+        const tex = vrm.ssaoFactorTextureNode.value as DataTexture;
+
+        assert.isAbove(tex.version, 0, "without needsUpdate the GPU keeps a zero texture");
+    });
+
+    it("is still the placeholder on a fresh manager built with SSAO disabled", function () {
+        const { vrm } = createWiredManager();
+
+        assert.isFalse(vrm.config.ssao.enabled);
+        assert.isTrue((vrm.ssaoFactorTextureNode.value as DataTexture).isDataTexture);
     });
 });

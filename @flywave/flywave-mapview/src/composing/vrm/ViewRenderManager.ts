@@ -130,6 +130,19 @@ function createDepthSlot(): DepthSlot {
     };
 }
 
+/**
+ * 1×1 opaque white texture, the neutral value of the SSAO IBL factor.
+ *
+ * `needsUpdate` is not optional: three only uploads a texture whose version is
+ * above zero, any other texture keeps the zero-filled default GPU texture —
+ * the factor would read 0 and switch every material's IBL off.
+ */
+function createWhitePlaceholder(): THREE.DataTexture {
+    const texture = new THREE.DataTexture(new Uint8Array([255, 255, 255, 255]), 1, 1);
+    texture.needsUpdate = true;
+    return texture;
+}
+
 export class ViewRenderManager implements IViewRenderManager {
     readonly config: IViewRenderConfig = {
         aerialPerspective: { enabled: false },
@@ -418,11 +431,22 @@ export class ViewRenderManager implements IViewRenderManager {
      */
     readonly screenSpaceShadowUniforms = createScreenSpaceShadowUniforms();
     /**
+     * 1×1 white placeholder the factor node falls back to while SSAO has never
+     * been enabled: every material's IBL multiply is then a no-op.
+     *
+     * MUST be declared before {@link ssaoFactorTextureNode}: class fields
+     * initialise in declaration order, and `texture(undefined, …)` does not
+     * throw — three hands back its all-zero `EmptyTexture`. Together with the
+     * missing upload flag this silently zeroed every lit material's
+     * image-based lighting while SSAO was off (terrain, buildings and glTF
+     * lost their sky indirect light from 2026-11-27 until 2026-11-29).
+     */
+    private readonly m_ssaoPlaceholderTexture = createWhitePlaceholder();
+    /**
      * STABLE TextureNode consumed by AO-aware materials
-     * (AoStandardMaterial.aoFactorNode): 1×1 white placeholder until the SSAO
-     * node exists, then `.value` tracks the SSAO render target across graph
-     * rebuilds (texture-node value swap rebinds without a rebuild — same
-     * mechanism as the LUT swap).
+     * (AoStandardMaterial.aoFactorNode): the white placeholder until the SSAO
+     * node exists, then `.value` is the persistent IBL factor target across
+     * graph rebuilds (see {@link m_ssaoIblTarget}).
      */
     // EXPLICIT screenUV: without it the node is created uv-less (updateMatrix
     // = true) and, once multiplied into the IBL inside the radiance context,
@@ -431,12 +455,6 @@ export class ViewRenderManager implements IViewRenderManager {
     // vec3(), failing every lighting graph build (6 errors per boot).
     // screenUV is also the CORRECT uv for a screen-space AO factor.
     readonly ssaoFactorTextureNode = texture(this.m_ssaoPlaceholderTexture, screenUV);
-    /** 1×1 white placeholder the factor node falls back to when SSAO is off. */
-    private readonly m_ssaoPlaceholderTexture = new THREE.DataTexture(
-        new Uint8Array([255, 255, 255, 255]),
-        1,
-        1
-    );
     private _smaaNode?: ReturnType<typeof smaa>;
     private readonly scene?: THREE.Scene;
     private camera?: THREE.Camera;
