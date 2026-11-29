@@ -99,7 +99,6 @@ export class UnwarpEpipolarNode extends Node {
         if (renderer == null) {
             return;
         }
-
         const { width, height } = this.screenSize.value;
         this.renderTarget.setSize(width, height);
 
@@ -287,3 +286,4 @@ export class UnwarpEpipolarNode extends Node {
         super.dispose();
     }
 }
+

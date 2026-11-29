@@ -89,7 +89,6 @@ export class CoordinateNode extends Node {
         if (renderer == null) {
             return;
         }
-
         this.renderTarget.setSize(this.maxSliceSampleCount.value, this.epipolarSliceCount.value);
 
         this._rendererState = resetRendererState(renderer, this._rendererState);
@@ -165,3 +164,4 @@ export class CoordinateNode extends Node {
         super.dispose();
     }
 }
+

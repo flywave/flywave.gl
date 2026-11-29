@@ -75,6 +75,12 @@ export class MinMaxLevelsNode extends Node {
     maxSliceSampleCount!: UniformNode<number>; // float
     firstCascade!: UniformNode<number>; // uint
 
+    /**
+     * Caster gate of the CSM node: 0 while the scene holds nothing that can cast.
+     * Every cascade is empty then, so this pass has nothing to compute and is skipped.
+     */
+    hasCasters?: UniformNode<number>; // float
+
     private readonly _textureNode: TextureNode;
     private readonly renderTargetA: RenderTarget;
     private readonly renderTargetB: RenderTarget;
@@ -159,6 +165,9 @@ export class MinMaxLevelsNode extends Node {
 
     override update({ renderer }: NodeFrame): void {
         if (renderer == null) {
+            return;
+        }
+        if (this.hasCasters?.value === 0) {
             return;
         }
 
@@ -269,3 +278,4 @@ export class MinMaxLevelsNode extends Node {
         super.dispose();
     }
 }
+

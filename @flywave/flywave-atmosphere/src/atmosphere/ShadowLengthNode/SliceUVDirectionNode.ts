@@ -71,6 +71,12 @@ export class SliceUVDirectionNode extends Node {
     shadowCascadeArray!: UniformArrayNode; // vec2[]
     shadowMatrixArray!: UniformArrayNode; // mat4[]
 
+    /**
+     * Caster gate of the CSM node: 0 while the scene holds nothing that can cast.
+     * Every cascade is empty then, so this pass has nothing to compute and is skipped.
+     */
+    hasCasters?: UniformNode<number>; // float
+
     private readonly _textureNode: TextureNode;
     private readonly renderTarget: RenderTarget;
     private readonly material = new NodeMaterial();
@@ -100,6 +106,9 @@ export class SliceUVDirectionNode extends Node {
 
     override update({ renderer }: NodeFrame): void {
         if (renderer == null) {
+            return;
+        }
+        if (this.hasCasters?.value === 0) {
             return;
         }
 
@@ -234,3 +243,4 @@ export class SliceUVDirectionNode extends Node {
         super.dispose();
     }
 }
+

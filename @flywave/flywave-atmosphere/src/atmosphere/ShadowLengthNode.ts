@@ -28,6 +28,7 @@ import {
     type NodeFrame,
     type SampleNode,
     type TextureNode,
+    type UniformNode,
     DirectionalLight,
     MathUtils,
     Matrix4,
@@ -56,6 +57,11 @@ const vector4Scratch = /*#__PURE__*/ new Vector4();
 const matrixScratch = /*#__PURE__*/ new Matrix4();
 const translationScratch = /*#__PURE__*/ new Matrix4();
 const sizeScratch = /*#__PURE__*/ new Vector2();
+
+/** A CSM node that publishes its caster gate ({@link CascadedShadowMapsNode}). */
+interface CasterGateSource {
+    hasCastersNode?: UniformNode<number>;
+}
 
 export class ShadowLengthNode extends TempNode {
     static override get type(): string {
@@ -270,6 +276,11 @@ export class ShadowLengthNode extends TempNode {
             return texture(light.shadow.map.depthTexture);
         });
 
+        // Without a caster every cascade is empty: the march finds nothing however
+        // far it walks. The gate skips the march and the passes only it needs (the
+        // min/max pyramid and the slice directions); the chain's output stays the same.
+        const hasCasters = (csmShadowNode as CSMShadowNode & CasterGateSource).hasCastersNode;
+
         sliceEndpointsNode.epipolarSliceCount = epipolarSliceCount;
         sliceEndpointsNode.maxSliceSampleCount = maxSliceSampleCount;
         sliceEndpointsNode.screenSize = screenSize;
@@ -285,6 +296,7 @@ export class ShadowLengthNode extends TempNode {
         coordinateNode.screenSize = screenSize;
         const coordinate = coordinateNode.getTextureNode();
 
+        sliceUVDirectionNode.hasCasters = hasCasters;
         sliceUVDirectionNode.csmShadowNode = csmShadowNode;
         sliceUVDirectionNode.sliceEndpointsNode = sliceEndpoints;
         sliceUVDirectionNode.camera = camera;
@@ -297,6 +309,7 @@ export class ShadowLengthNode extends TempNode {
         sliceUVDirectionNode.shadowMatrixArray = shadowMatrixArray;
         const sliceUVDirection = sliceUVDirectionNode.getTextureNode();
 
+        minMaxLevelsNode.hasCasters = hasCasters;
         minMaxLevelsNode.csmShadowNode = csmShadowNode;
         minMaxLevelsNode.sliceUVDirectionNode = sliceUVDirection;
         minMaxLevelsNode.epipolarSliceCount = epipolarSliceCount;
@@ -305,6 +318,7 @@ export class ShadowLengthNode extends TempNode {
         minMaxLevelsNode.shadowDepthNodes = shadowDepthNodes;
         const minMaxLevels = minMaxLevelsNode.getTextureNode();
 
+        epipolarShadowLengthNode.hasCasters = hasCasters;
         epipolarShadowLengthNode.csmShadowNode = csmShadowNode;
         epipolarShadowLengthNode.coordinateNode = coordinate;
         epipolarShadowLengthNode.sliceUVDirectionNode = sliceUVDirection;

@@ -87,7 +87,6 @@ export class SliceEndpointsNode extends Node {
         if (renderer == null) {
             return;
         }
-
         this.renderTarget.setSize(this.epipolarSliceCount.value, 1);
 
         this._rendererState = resetRendererState(renderer, this._rendererState);
@@ -226,3 +225,4 @@ export class SliceEndpointsNode extends Node {
         super.dispose();
     }
 }
+

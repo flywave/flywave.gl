@@ -109,6 +109,13 @@ export class EpipolarShadowLengthNode extends Node {
     shadowCascadeArray!: UniformArrayNode; // vec2[]
     shadowMatrixArray!: UniformArrayNode; // mat4[]
 
+    /**
+     * Caster gate of the CSM node: 0 while the scene holds nothing that can cast.
+     * Every cascade is empty then, so the march is skipped; the pass still runs and
+     * reports "nothing in shadow" exactly as an empty march would.
+     */
+    hasCasters?: UniformNode<number>; // float
+
     private readonly _textureNode: TextureNode;
     private readonly renderTarget: RenderTarget;
     private readonly material = new NodeMaterial();
@@ -141,7 +148,6 @@ export class EpipolarShadowLengthNode extends Node {
         if (renderer == null) {
             return;
         }
-
         this.renderTarget.setSize(this.maxSliceSampleCount.value, this.epipolarSliceCount.value);
 
         this._rendererState = resetRendererState(renderer, this._rendererState);
@@ -164,7 +170,8 @@ export class EpipolarShadowLengthNode extends Node {
             firstCascade,
             maxShadowStep,
             shadowCascadeArray,
-            shadowMatrixArray
+            shadowMatrixArray,
+            hasCasters
         } = this;
 
         const { cascades: cascadeCount } = csmShadowNode;
@@ -445,34 +452,44 @@ export class EpipolarShadowLengthNode extends Node {
 
                         rayEndCameraZ.mulAssign(rayLength.div(fullRayLength));
 
-                        Loop(
-                            {
-                                start: firstCascade,
-                                end: cascadeCount,
-                                condition: "<"
-                            },
-                            ({ i: cascadeIndex }) => {
-                                const shadowCascade = shadowCascadeArray.element(cascadeIndex);
-                                const cascadeStartCameraZ = shadowCascade.x;
-                                const cascadeEndCameraZ = shadowCascade.y;
+                        // Without a caster every cascade is empty and the march finds
+                        // nothing: the gate skips it and the tail below reports
+                        // "nothing in shadow", the same as an empty march.
+                        const march = (): void => {
+                            Loop(
+                                {
+                                    start: firstCascade,
+                                    end: cascadeCount,
+                                    condition: "<"
+                                },
+                                ({ i: cascadeIndex }) => {
+                                    const shadowCascade = shadowCascadeArray.element(cascadeIndex);
+                                    const cascadeStartCameraZ = shadowCascade.x;
+                                    const cascadeEndCameraZ = shadowCascade.y;
 
-                                If(rayEndCameraZ.lessThan(cascadeStartCameraZ), () => {
-                                    Break();
-                                });
+                                    If(rayEndCameraZ.lessThan(cascadeStartCameraZ), () => {
+                                        Break();
+                                    });
 
-                                totalShadowLength.addAssign(
-                                    processCascade(
-                                        cascadeIndex,
-                                        rayEndCameraZ,
-                                        cascadeStartCameraZ,
-                                        cascadeEndCameraZ,
-                                        rayLength,
-                                        viewDirection,
-                                        rayTopIntersection
-                                    )
-                                );
-                            }
-                        );
+                                    totalShadowLength.addAssign(
+                                        processCascade(
+                                            cascadeIndex,
+                                            rayEndCameraZ,
+                                            cascadeStartCameraZ,
+                                            cascadeEndCameraZ,
+                                            rayLength,
+                                            viewDirection,
+                                            rayTopIntersection
+                                        )
+                                    );
+                                }
+                            );
+                        };
+                        if (hasCasters != null) {
+                            If(hasCasters.greaterThan(0), march);
+                        } else {
+                            march();
+                        }
                     });
                 }
             );
@@ -512,3 +529,4 @@ export class EpipolarShadowLengthNode extends Node {
         super.dispose();
     }
 }
+

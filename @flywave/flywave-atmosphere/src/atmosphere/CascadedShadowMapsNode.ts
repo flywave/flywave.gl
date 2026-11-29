@@ -7,6 +7,7 @@ import type {
     type DirectionalLight,
     type Node,
     type PerspectiveCamera,
+    type UniformNode,
     type Vector2,
     NodeFrame
 } from "three/webgpu";
@@ -209,6 +210,15 @@ export class CascadedShadowMapsNode extends CSMShadowNode {
      * frame at a 35° view, 3.3 ms of 34 ms at 75°, 2560×1440).
      */
     private readonly m_hasCasters = uniform(0);
+
+    /**
+     * The caster gate as a node, for consumers outside lit materials. The epipolar
+     * shadow-length chain ({@link ShadowLengthNode}) reads it to skip its whole pass
+     * chain: with no caster the march over the empty cascades cannot find a shadow.
+     */
+    get hasCastersNode(): UniformNode<number> {
+        return this.m_hasCasters;
+    }
 
     private readonly m_sliceDepths: Array<[number, number]> = [];
     private readonly m_viewMatrixInverse = new Matrix4();
