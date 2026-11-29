@@ -53,6 +53,7 @@ import {
     linkCloudShadow,
     unlinkCloudShadow
 } from "../clouds/cloudShadowBinding";
+import { cloudShadowWindowFar } from "../clouds/cloudShadowWindow";
 import { CloudTextures } from "../clouds/CloudTextures";
 import { createCloudRenderer } from "../clouds/cloudTsl";
 import { CloudUniforms } from "../clouds/CloudUniforms";
@@ -79,6 +80,11 @@ import { getAtmosphereContext } from "./AtmosphereContext";
 
 const SHADOW_CASCADE_COUNT = 3;
 const SHADOW_MAX_FAR = 100000;
+// Upper bound of the dynamic shadow window. Beyond it the far ground keeps no
+// cloud shadow instead of one smeared by kilometre-scale texels.
+const SHADOW_WINDOW_MAX_FAR = 500000;
+// Cloud shell thickness the window shear margin must also cover.
+const SHADOW_CLOUD_THICKNESS = 2000;
 
 const _varianceGamma = uniform(2.0);
 const _shadowVarianceGamma = uniform(1.0);
@@ -147,6 +153,101 @@ const _varianceClippingResolve = Fn(([inputNode, coord, current, history, gamma]
     return _clipAABBResolve(mean.clamp(minColor, maxColor), history, minColor, maxColor);
 });
 
+/**
+ * Fragment graph of the temporal resolve pass: its two MRT attachments, `color`
+ * and `shadowLength`.
+ *
+ * Both attachments reproject the low-res buffers with the same closest-fragment
+ * velocity, so ONE closure resolves both and the 9-read neighbourhood search
+ * runs once. (Two separate closures used to run it twice, and the colour one
+ * also carried a shadow-length resolve it never returned: 48 texture reads per
+ * pixel where 29 suffice — 0.4 ms of a 19.6 ms frame at 2560×1440.)
+ *
+ * `block` is the low-res block size (BLOCK in _buildFragmentNodes). Above 1 only
+ * the block's current pixel takes the new sample and the others keep their
+ * history; with 1 every pixel is current and the history is blended in.
+ */
+export const createCloudResolveNodes = (
+    nodes: {
+        lowResNode: any;
+        velocityLowResNode: any;
+        shadowLengthLowResNode: any;
+        historyNode: any;
+        historyShadowLengthNode: any;
+    },
+    isCurrentPixel: () => any,
+    block: number
+): { color: any; shadowLength: any } => {
+    const resolveResult = struct({ color: "vec4", shadowLength: "float" }, "CloudResolveResult");
+    const resolved = Fn(() => {
+        const lowCoord = ivec2(
+            screenCoordinate.x.floor().div(block).floor(),
+            screenCoordinate.y.floor().div(block).floor()
+        );
+
+        const currentColor = nodes.lowResNode.load(lowCoord);
+        const currentShadowLen = nodes.shadowLengthLowResNode.load(lowCoord).r.toVar();
+
+        const result = currentColor.toVar();
+        const resultShadowLen = currentShadowLen.toVar();
+
+        const resolveFromHistory = () => {
+            // 9-tap neighbourhood, nearest fragment: its velocity drives the
+            // history lookup of BOTH attachments.
+            const velocityData = _getClosestFragment(nodes.velocityLowResNode, lowCoord);
+            const velocity = velocityData.yz;
+            const prevUv = screenUV.sub(velocity);
+
+            const inBounds = prevUv.x
+                .greaterThanEqual(0)
+                .and(prevUv.x.lessThanEqual(1))
+                .and(prevUv.y.greaterThanEqual(0))
+                .and(prevUv.y.lessThanEqual(1));
+
+            If(inBounds, () => {
+                const historyColor = texture(nodes.historyNode, prevUv);
+                const historyShadowLen = texture(nodes.historyShadowLengthNode, prevUv).r;
+
+                const clipped = _varianceClippingResolve(
+                    nodes.lowResNode,
+                    lowCoord,
+                    currentColor,
+                    historyColor
+                );
+                const shadowClipped = _varianceClippingResolve(
+                    nodes.shadowLengthLowResNode,
+                    lowCoord,
+                    vec4(currentShadowLen, float(0), float(0), float(1)),
+                    vec4(historyShadowLen, float(0), float(0), float(1))
+                );
+
+                if (block > 1) {
+                    result.assign(clipped);
+                    resultShadowLen.assign(shadowClipped.r);
+                } else {
+                    // Full-resolution render: light temporal accumulation.
+                    const temporalAlpha = float(0.1);
+                    result.assign(mix(clipped, currentColor, temporalAlpha));
+                    resultShadowLen.assign(mix(shadowClipped.r, currentShadowLen, temporalAlpha));
+                }
+            });
+        };
+
+        if (block > 1) {
+            If(isCurrentPixel().not(), resolveFromHistory);
+        } else {
+            resolveFromHistory();
+        }
+
+        return resolveResult(result, resultShadowLen);
+    })();
+
+    return {
+        color: resolved.get("color"),
+        shadowLength: vec4(resolved.get("shadowLength"), float(0), float(0), float(0))
+    };
+};
+
 const { resetRendererState, restoreRendererState } = RendererUtils;
 const sizeScratch = /*#__PURE__*/ new Vector2();
 
@@ -200,6 +301,16 @@ export class CloudRenderNode extends TempNode {
     // tiles; owned by the quality preset (see setShadowMapSize).
     private m_shadowMapSize = DEFAULT_SHADOW_MAP_SIZE;
     private m_groundBounce = false;
+    // Direct sun light a full ground cloud shadow retains (0..1). The lit
+    // material's ambient term is far weaker than the skylight that really
+    // fills a cloud shadow; without a floor the shadow reads black, most
+    // visibly from the air where every shadow sits on sunlit ground.
+    private m_groundShadowFloor = 0.35;
+    // Receiver distance range (metres) over which ground cloud shadows fade
+    // back to unshadowed ground: past it the cascade texels stop resolving
+    // individual clouds and the harsh remnants read as blotches.
+    private m_groundShadowFadeStart = 40000;
+    private m_groundShadowFadeEnd = 150000;
     private cloudInitialized = false;
     private cloudRenderReady = false;
     // Config passed to setConfig() before textures finished loading
@@ -209,9 +320,9 @@ export class CloudRenderNode extends TempNode {
     private readonly m_shapeDetailOverride = new ShapeDetailOverride();
     private renderCloudsFn: ((a: any, b: any, c: any) => any) | null = null;
     private shadowMarchFn: ((cascadeIndex?: number) => any) | null = null;
-    // Virtual camera for the cloud-shadow cascade — only used when the RTE
-    // camera's near is pathologically large (orbital views). See the guard in
-    // updateBefore's shadow section.
+    // Virtual camera for the cloud-shadow cascade — used when the RTE camera's
+    // near is pathologically large (orbital views) or when the dynamic window
+    // far exceeds the default. See the guard in updateBefore's shadow section.
     private m_shadowVirtualCamera: any = null;
 
     private readonly cascadedShadowMaps = new CascadedShadowMaps({
@@ -243,6 +354,7 @@ export class CloudRenderNode extends TempNode {
     private readonly _tmpE2wRot = new Matrix4();
     private readonly _tmpSurfaceNormal = new Vector3();
     private readonly _tmpSunWorld = new Vector3();
+    private readonly _tmpForwardECEF = new Vector3();
     private readonly _tmpPos = new Vector3();
 
     private prevCamX = 0;
@@ -491,6 +603,8 @@ export class CloudRenderNode extends TempNode {
             shadowSplitMode: "uniform" | "logarithmic" | "practical";
             shadowSplitLambda: number;
             opticalDepthTailScale: number;
+            groundShadowFloor?: number;
+            groundShadowFade?: [number, number];
         }>
     ): void {
         if (!this.cloudRenderReady) {
@@ -622,6 +736,16 @@ export class CloudRenderNode extends TempNode {
         if (config.turbulence != null) u.turbulenceEnabled.value = config.turbulence ? 1 : 0;
         if (config.opticalDepthTailScale != null)
             u.opticalDepthTailScale.value = config.opticalDepthTailScale;
+        if (config.groundShadowFloor != null) {
+            this.m_groundShadowFloor = Math.min(Math.max(config.groundShadowFloor, 0), 1);
+        }
+        if (config.groundShadowFade != null) {
+            this.m_groundShadowFadeStart = Math.max(0, config.groundShadowFade[0]);
+            this.m_groundShadowFadeEnd = Math.max(
+                this.m_groundShadowFadeStart,
+                config.groundShadowFade[1]
+            );
+        }
 
         // Layers first, then the shapeDetail switch on top of them: the switch
         // is documented to override every layer when it is `false`.
@@ -849,6 +973,47 @@ export class CloudRenderNode extends TempNode {
     }
 
     /**
+     * Distance at which the view-centre ray hits the WGS84 ellipsoid, metres
+     * from the camera; `Infinity` when it misses (looking at space). The
+     * cascade window must reach the ground the camera looks at, whatever the
+     * altitude.
+     */
+    private computeCentreGroundHit(
+        cam: { matrixWorld: Matrix4 },
+        worldToECEF: Matrix4,
+        cameraPositionECEF: Vector3
+    ): number {
+        // Camera forward (view -Z) in ECEF.
+        const te = cam.matrixWorld.elements;
+        const forward = this._tmpForwardECEF
+            .set(-te[8], -te[9], -te[10])
+            .transformDirection(worldToECEF);
+        // Ray vs ellipsoid, scaled to the unit sphere along each axis.
+        const equatorial = 6378137;
+        const polar = 6356752.3142;
+        const ox = cameraPositionECEF.x / equatorial;
+        const oy = cameraPositionECEF.y / equatorial;
+        const oz = cameraPositionECEF.z / polar;
+        const dx = forward.x / equatorial;
+        const dy = forward.y / equatorial;
+        const dz = forward.z / polar;
+        const qa = dx * dx + dy * dy + dz * dz;
+        const qb = 2 * (ox * dx + oy * dy + oz * dz);
+        const qc = ox * ox + oy * oy + oz * oz - 1;
+        const disc = qb * qb - 4 * qa * qc;
+        if (disc < 0) {
+            return Infinity;
+        }
+        const root = Math.sqrt(disc);
+        const near = (-qb - root) / (2 * qa);
+        if (near > 0) {
+            return near;
+        }
+        const far = (-qb + root) / (2 * qa);
+        return far > 0 ? far : Infinity;
+    }
+
+    /**
      * Take the ground-shadow atlas the atmosphere context shares between its
      * cloud nodes (see acquireCloudShadowAtlas) and lay it out for the current
      * map size. Called again from setup(): the context may not be reachable
@@ -1011,6 +1176,36 @@ export class CloudRenderNode extends TempNode {
                 const zenithAngle = this.cloudUniforms.sunDirection.value.dot(surfaceNormal);
                 const shadowDistance = 1e6 * (1 - zenithAngle) + 1e3 * zenithAngle;
 
+                // Dynamic window far: reach the ground the view centre hits,
+                // widened by the view diagonal and the cloud-shell shear along
+                // the sun. The fixed default only covers ground near the
+                // camera; from the air the visible ground lies entirely beyond
+                // it and the sheared cascade boxes then touch it patchily
+                // (shadows appear as scattered patches detached from the
+                // clouds). Street-level views estimate far below the default
+                // and keep it unchanged.
+                const groundHit = this.computeCentreGroundHit(cam, w2e, camPosECEF);
+                const fovRadians = (cam.fov * Math.PI) / 180;
+                const aspect = cam.aspect || 1;
+                const halfDiagonalFov = Math.atan(
+                    Math.tan(fovRadians / 2) * Math.sqrt(1 + aspect * aspect)
+                );
+                const sinZenith = Math.sqrt(Math.max(0, 1 - zenithAngle * zenithAngle));
+                const sunTanElevation = Math.max(
+                    zenithAngle > 0 ? zenithAngle / Math.max(sinZenith, 1e-3) : 0.15,
+                    0.15
+                );
+                const windowFar = cloudShadowWindowFar({
+                    centreRayHitMetres: groundHit,
+                    halfDiagonalFovRadians: halfDiagonalFov,
+                    cloudTopMetres: this.cloudUniforms.shadowTopHeight.value,
+                    cloudThicknessMetres: SHADOW_CLOUD_THICKNESS,
+                    sunTanElevation,
+                    defaultFarMetres: SHADOW_MAX_FAR,
+                    maxFarMetres: SHADOW_WINDOW_MAX_FAR
+                });
+                this.cascadedShadowMaps.maxFar = windowFar;
+
                 // Near pathology guard: above low-altitude views the RTE
                 // camera's dynamic near is pulled toward viewing distance
                 // (depth precision), relocating the cascade window
@@ -1018,26 +1213,24 @@ export class CloudRenderNode extends TempNode {
                 // texel then performs a real shell-crossing march (the
                 // mid/high-altitude lag, ~16ms at orbital). Above the
                 // threshold, feed the cascade a near=1 clone so the window is
-                // measured FROM the camera like the reference rig — at those
-                // altitudes the 100km window still covers all ground where
-                // cloud shadows are visible (reference behavior). Street-level
-                // views (near < 5km) keep the real camera EXACTLY as before —
-                // the shadow behavior there is verified-correct.
+                // measured FROM the camera like the reference rig. The window
+                // far is the dynamic estimate above, which stays bounded so
+                // the cascade boxes never cover hemisphere-scale ground. At
+                // street level the estimate stays at the default, so the
+                // verified-correct behavior there is untouched; only the far
+                // plane grows when the visible ground reaches past it.
                 const nearPathological = cam.near > 5000;
                 let cascadeCam = cam;
-                if (nearPathological) {
+                if (nearPathological || windowFar > SHADOW_MAX_FAR) {
                     if (this.m_shadowVirtualCamera == null) {
                         this.m_shadowVirtualCamera = cam.clone();
                     }
                     const vcam = this.m_shadowVirtualCamera;
                     vcam.copy(cam);
-                    vcam.near = 1;
-                    // Cap the window far like the reference (maxFar measured
-                    // from the camera): an uncapped cam.far at high/wide views
-                    // spans the whole visible range and the cascade boxes
-                    // cover hemisphere-scale ground — the lag this guard is
-                    // meant to prevent.
-                    vcam.far = Math.max(Math.min(cam.far, 100000), 2);
+                    if (nearPathological) {
+                        vcam.near = 1;
+                    }
+                    vcam.far = windowFar;
                     vcam.updateProjectionMatrix();
                     cascadeCam = vcam;
                 }
@@ -1130,6 +1323,9 @@ export class CloudRenderNode extends TempNode {
                 atmoCtx.cloudShadowMapSize = mapSize;
                 atmoCtx.cloudShadowSunAngularRadius = this.cloudUniforms.sunAngularRadius.value;
                 atmoCtx.cloudShadowMaxFilterRadius = this.cloudUniforms.maxShadowFilterRadius.value;
+                atmoCtx.cloudShadowGroundFloor = this.m_groundShadowFloor;
+                atmoCtx.cloudShadowGroundFadeStart = this.m_groundShadowFadeStart;
+                atmoCtx.cloudShadowGroundFadeEnd = this.m_groundShadowFadeEnd;
                 for (let i = 0; i < cascadeCount; i++) {
                     atmoCtx.cloudShadowMatrices[i].copy(this.cloudUniforms.shadowMatrices[i].value);
                     atmoCtx.cloudShadowIntervals[i].copy(
@@ -1408,206 +1604,22 @@ export class CloudRenderNode extends TempNode {
             this.lowResMaterial.needsUpdate = true;
         }
 
-        {
-            const resolveNode = Fn(() => {
-                const lowResSize = vec2(
-                    float(1).div(this.lowResTexelSize.x),
-                    float(1).div(this.lowResTexelSize.y)
-                );
-                const fullResSize = vec2(
-                    float(1).div(this.resolveTexelSize.x),
-                    float(1).div(this.resolveTexelSize.y)
-                );
-
-                const fx = screenCoordinate.x.floor();
-                const fy = screenCoordinate.y.floor();
-
-                const lowCoordX = fx.div(BLOCK).floor();
-                const lowCoordY = fy.div(BLOCK).floor();
-                const lowUv = vec2(
-                    lowCoordX.add(0.5).div(lowResSize.x),
-                    lowCoordY.add(0.5).div(lowResSize.y)
-                );
-                // Use texel() (unfiltered, like GLSL texelFetch) instead of
-                // texture() (bilinear filtered). The reference uses
-                // texelFetch(colorBuffer, lowResCoord, 0) which preserves
-                // sharp 4×4 pixel blocks at cloud edges — bilinear smears
-                // them into smooth ramps that SMAA cannot detect.
-                const lowCoord = ivec2(lowCoordX, lowCoordY);
-                const currentColor = this.lowResNode.load(lowCoord);
-
-                const result = currentColor.toVar();
-                const currentShadowLen = texture(this.shadowLengthLowResNode, lowUv).r.toVar();
-                const resultShadowLen = currentShadowLen.toVar();
-
-                if (BLOCK > 1) {
-                    const isCurrent = isCurrentPixel();
-
-                    If(isCurrent.not(), () => {
-                        const lowCoord2 = ivec2(lowCoordX, lowCoordY);
-                        const velocityData = _getClosestFragment(
-                            this.velocityLowResNode,
-                            lowCoord2
-                        );
-                        const velocity = velocityData.yz;
-                        const prevUv = screenUV.sub(velocity);
-
-                        const inBounds = prevUv.x
-                            .greaterThanEqual(0)
-                            .and(prevUv.x.lessThanEqual(1))
-                            .and(prevUv.y.greaterThanEqual(0))
-                            .and(prevUv.y.lessThanEqual(1));
-
-                        If(inBounds, () => {
-                            const historyColor = texture(this.historyNode, prevUv);
-                            const clipped = _varianceClippingResolve(
-                                this.lowResNode,
-                                ivec2(lowCoordX, lowCoordY),
-                                currentColor,
-                                historyColor
-                            );
-                            result.assign(clipped);
-
-                            const historyShadowLen = texture(
-                                this.historyShadowLengthNode,
-                                prevUv
-                            ).r;
-                            const shadowClipped = _varianceClippingResolve(
-                                this.shadowLengthLowResNode,
-                                ivec2(lowCoordX, lowCoordY),
-                                vec4(currentShadowLen, float(0), float(0), float(1)),
-                                vec4(historyShadowLen, float(0), float(0), float(1))
-                            );
-                            resultShadowLen.assign(shadowClipped.r);
-                        });
-                    });
-                } else {
-                    // Temporal anti-aliasing path (temporalUpscale=false):
-                    // Full-resolution render with light temporal accumulation
-                    // to smooth out per-frame aliasing at cloud edges.
-                    const coord = ivec2(screenCoordinate.x.floor(), screenCoordinate.y.floor());
-                    const velocityData = _getClosestFragment(this.velocityLowResNode, coord);
-                    const velocity = velocityData.yz;
-                    const prevUv = screenUV.sub(velocity);
-
-                    const inBounds = prevUv.x
-                        .greaterThanEqual(0)
-                        .and(prevUv.x.lessThanEqual(1))
-                        .and(prevUv.y.greaterThanEqual(0))
-                        .and(prevUv.y.lessThanEqual(1));
-
-                    const temporalAlpha = float(0.1);
-
-                    If(inBounds, () => {
-                        const historyColor = texture(this.historyNode, prevUv);
-                        const clipped = _varianceClippingResolve(
-                            this.lowResNode,
-                            coord,
-                            currentColor,
-                            historyColor
-                        );
-                        result.assign(mix(clipped, currentColor, temporalAlpha));
-
-                        const historyShadowLen = texture(this.historyShadowLengthNode, prevUv).r;
-                        const shadowClipped = _varianceClippingResolve(
-                            this.shadowLengthLowResNode,
-                            coord,
-                            vec4(currentShadowLen, float(0), float(0), float(1)),
-                            vec4(historyShadowLen, float(0), float(0), float(1))
-                        );
-                        resultShadowLen.assign(
-                            mix(shadowClipped.r, currentShadowLen, temporalAlpha)
-                        );
-                    });
-                }
-
-                return result;
-            })();
-
-            // shadowLength resolve: shares temporal logic with color resolve above
-            const resolveShadowLength = Fn(() => {
-                const lowResSize = vec2(
-                    float(1).div(this.lowResTexelSize.x),
-                    float(1).div(this.lowResTexelSize.y)
-                );
-                const fx2 = screenCoordinate.x.floor();
-                const fy2 = screenCoordinate.y.floor();
-                const lowCoordX2 = fx2.div(BLOCK).floor();
-                const lowCoordY2 = fy2.div(BLOCK).floor();
-                const lowUv2 = vec2(
-                    lowCoordX2.add(0.5).div(lowResSize.x),
-                    lowCoordY2.add(0.5).div(lowResSize.y)
-                );
-                const currentLen = this.shadowLengthLowResNode
-                    .load(ivec2(lowCoordX2, lowCoordY2))
-                    .r.toVar();
-
-                const resultLen = currentLen.toVar();
-
-                if (BLOCK > 1) {
-                    const isCurrent2 = isCurrentPixel();
-
-                    If(isCurrent2.not(), () => {
-                        const lowCoord3 = ivec2(lowCoordX2, lowCoordY2);
-                        const velocityData = _getClosestFragment(
-                            this.velocityLowResNode,
-                            lowCoord3
-                        );
-                        const velocity = velocityData.yz;
-                        const prevUv = screenUV.sub(velocity);
-
-                        const inBounds = prevUv.x
-                            .greaterThanEqual(0)
-                            .and(prevUv.x.lessThanEqual(1))
-                            .and(prevUv.y.greaterThanEqual(0))
-                            .and(prevUv.y.lessThanEqual(1));
-
-                        If(inBounds, () => {
-                            const historyLen = texture(this.historyShadowLengthNode, prevUv).r;
-                            const shadowClipped = _varianceClippingResolve(
-                                this.shadowLengthLowResNode,
-                                ivec2(lowCoordX2, lowCoordY2),
-                                vec4(currentLen, float(0), float(0), float(1)),
-                                vec4(historyLen, float(0), float(0), float(1))
-                            );
-                            resultLen.assign(shadowClipped.r);
-                        });
-                    });
-                } else {
-                    const coord2 = ivec2(screenCoordinate.x.floor(), screenCoordinate.y.floor());
-                    const velocityData = _getClosestFragment(this.velocityLowResNode, coord2);
-                    const velocity = velocityData.yz;
-                    const prevUv = screenUV.sub(velocity);
-
-                    const inBounds = prevUv.x
-                        .greaterThanEqual(0)
-                        .and(prevUv.x.lessThanEqual(1))
-                        .and(prevUv.y.greaterThanEqual(0))
-                        .and(prevUv.y.lessThanEqual(1));
-
-                    const temporalAlpha2 = float(0.1);
-
-                    If(inBounds, () => {
-                        const historyLen = texture(this.historyShadowLengthNode, prevUv).r;
-                        const shadowClipped = _varianceClippingResolve(
-                            this.shadowLengthLowResNode,
-                            coord2,
-                            vec4(currentLen, float(0), float(0), float(1)),
-                            vec4(historyLen, float(0), float(0), float(1))
-                        );
-                        resultLen.assign(mix(shadowClipped.r, currentLen, temporalAlpha2));
-                    });
-                }
-
-                return vec4(resultLen, float(0), float(0), float(0));
-            })();
-
-            this.resolveMaterial.fragmentNode = mrt({
-                color: resolveNode,
-                shadowLength: resolveShadowLength
-            });
-            this.resolveMaterial.needsUpdate = true;
-        }
+        // One closure resolves both attachments (shared velocity search):
+        // see createCloudResolveNodes.
+        this.resolveMaterial.fragmentNode = mrt(
+            createCloudResolveNodes(
+                {
+                    lowResNode: this.lowResNode,
+                    velocityLowResNode: this.velocityLowResNode,
+                    shadowLengthLowResNode: this.shadowLengthLowResNode,
+                    historyNode: this.historyNode,
+                    historyShadowLengthNode: this.historyShadowLengthNode
+                },
+                isCurrentPixel,
+                BLOCK
+            )
+        );
+        this.resolveMaterial.needsUpdate = true;
 
         // Combined shadow MRT: all cascades in 1 pass
         if (this.shadowMarchFn != null) {

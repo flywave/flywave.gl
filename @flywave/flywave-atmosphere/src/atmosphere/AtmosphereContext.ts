@@ -291,6 +291,15 @@ export class AtmosphereContext extends AtmosphereContextBase {
     cloudShadowSunAngularRadius = SUN_ANGULAR_RADIUS_EARTH;
     cloudShadowTexelWorldSizes: number[] = [1, 1, 1, 1];
     cloudShadowMaxFilterRadius = 6;
+    // Direct sun light a full ground cloud shadow retains (0..1). The lit
+    // material's ambient term is far weaker than the skylight that really
+    // fills a cloud shadow; without a floor the shadow reads black.
+    cloudShadowGroundFloor = 0.35;
+    // Receiver distance range (metres) over which ground cloud shadows fade
+    // back to unshadowed ground: past it the cascade texels stop resolving
+    // individual clouds and the harsh remnants read as blotches.
+    cloudShadowGroundFadeStart = 40000;
+    cloudShadowGroundFadeEnd = 150000;
 
     constructor(
         parameters = new AtmosphereParameters(),

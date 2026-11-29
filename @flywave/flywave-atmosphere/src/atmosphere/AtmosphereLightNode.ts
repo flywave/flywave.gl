@@ -20,6 +20,7 @@ import {
     renderGroup,
     screenCoordinate,
     sin,
+    smoothstep,
     sqrt,
     step,
     texture,
@@ -88,6 +89,12 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
         renderGroup
     );
     private readonly cloudShadowMaxFilterRadius = uniform(6).setGroup(renderGroup);
+    // Ground shadow look: the direct light a full shadow retains and the
+    // receiver distance range over which shadows fade back to unshadowed
+    // ground (the cascade texels stop resolving individual clouds there).
+    private readonly cloudShadowGroundFloor = uniform(0.35).setGroup(renderGroup);
+    private readonly cloudShadowGroundFadeStart = uniform(40000).setGroup(renderGroup);
+    private readonly cloudShadowGroundFadeEnd = uniform(150000).setGroup(renderGroup);
 
     private readonly cloudShadowTextureNodes: any[] = [null, null, null, null];
     private readonly cloudShadowRawTextureNodes: any[] = [null, null, null, null];
@@ -154,6 +161,9 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                 ctx.cloudShadowTexelWorldSizes ?? [1, 1, 1, 1]
             );
             this.cloudShadowMaxFilterRadius.value = ctx.cloudShadowMaxFilterRadius ?? 6;
+            this.cloudShadowGroundFloor.value = ctx.cloudShadowGroundFloor ?? 0.35;
+            this.cloudShadowGroundFadeStart.value = ctx.cloudShadowGroundFadeStart ?? 40000;
+            this.cloudShadowGroundFadeEnd.value = ctx.cloudShadowGroundFadeEnd ?? 150000;
             for (let i = 0; i < MAX_CASCADES; i++) {
                 if (i < ctx.cloudShadowCascadeCount) {
                     this.cloudShadowMatrices[i].value.copy(ctx.cloudShadowMatrices[i]);
@@ -283,6 +293,24 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                             float(1)
                         ) as Node
                 );
+                // A full shadow keeps a floor of direct sun light: the lit
+                // material's ambient term is far weaker than the skylight
+                // that really fills a cloud shadow, and without the floor the
+                // shadow reads black.
+                const floored = cloudTransmittance
+                    .mul(this.cloudShadowGroundFloor.oneMinus())
+                    .add(this.cloudShadowGroundFloor);
+                // Receivers far from the camera fade back to unshadowed
+                // ground: the cascade texels stop resolving individual clouds
+                // long before the view ends and the harsh remnants read as
+                // blotches on the ground.
+                const receiverDistance = positionView.length();
+                const fade = smoothstep(
+                    this.cloudShadowGroundFadeStart,
+                    this.cloudShadowGroundFadeEnd,
+                    receiverDistance
+                );
+                cloudTransmittance.assign(mix(floored, float(1), fade));
             });
             directLuminance = directLuminance.mul(cloudTransmittance);
         }
