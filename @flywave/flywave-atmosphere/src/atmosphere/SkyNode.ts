@@ -84,6 +84,10 @@ export class SkyNode extends TempNode {
         const getRayDirectionECEF = Fn((): Node<"vec3"> => {
             switch (this.scope) {
                 case CAMERA: {
+                    // The view position of the sphere around the camera is the view
+                    // ray. That only holds for that mesh: the aerial perspective draws
+                    // its sky on a full-screen quad and lends this node its own,
+                    // unprojected direction (AerialPerspectiveNode.setup).
                     return matrixViewToECEF
                         .mul(vec4(positionView, 0))
                         .xyz.toVarying("rayDirectionECEF")

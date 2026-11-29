@@ -221,6 +221,20 @@ export class AerialPerspectiveNode extends TempNode {
             }
         };
 
+        // The sky of this node is evaluated on a full-screen quad, where the sky node's
+        // own view direction (the view position of the backdrop sphere) is meaningless.
+        // Lend it this node's directions now, before anything is built. The lending used
+        // to sit inside `surfaceLuminance`, so whenever the sky branch was built first the
+        // sky node fell back to its own direction and the lower sky turned black (seen as
+        // soon as the lens flare stopped forcing the chain through an off-screen pass).
+        this._cameraPositionUnit ??= getCameraPositionUnit().toConst();
+        this._rayDirectionECEF ??= getRayDirectionECEF().toConst();
+        if (skyNode != null) {
+            // Share the varyings with the sky node:
+            skyNode._cameraPositionUnit = this._cameraPositionUnit;
+            skyNode._rayDirectionECEF = this._rayDirectionECEF;
+        }
+
         const getSurfacePositionUnit = (): Node<"vec3"> => {
             const viewZ = depthToViewZ(depth, camera);
             const positionView = screenToPositionView(
