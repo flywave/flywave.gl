@@ -47,7 +47,12 @@ import {
 
 import { CascadedShadowMaps } from "../clouds/CascadedShadowMaps";
 import { type CloudLayerLike, CloudLayers } from "../clouds/CloudLayer";
-import { type CloudShadowSource, unlinkCloudShadow } from "../clouds/cloudShadowBinding";
+import {
+    acquireCloudShadowAtlas,
+    type CloudShadowSource,
+    linkCloudShadow,
+    unlinkCloudShadow
+} from "../clouds/cloudShadowBinding";
 import { CloudTextures } from "../clouds/CloudTextures";
 import { createCloudRenderer } from "../clouds/cloudTsl";
 import { CloudUniforms } from "../clouds/CloudUniforms";
@@ -254,9 +259,11 @@ export class CloudRenderNode extends TempNode {
     private shadowResolvedMRT!: RenderTarget;
     private shadowHistoryMRT!: RenderTarget;
 
-    // Combined array texture: all cascade shadows in a single binding (for AtmosphereLightNode).
-    private readonly shadowArrayTexture!: RenderTarget;
-    private readonly shadowArrayNode!: TextureNode;
+    // Ground-shadow atlas: all cascade shadows stacked in a single binding
+    // (for AtmosphereLightNode). Shared with the atmosphere context, see
+    // claimGroundShadowAtlas().
+    private shadowArrayTexture!: RenderTarget;
+    private shadowArrayNode!: TextureNode;
 
     private readonly lowResMaterial = new NodeMaterial();
     private readonly resolveMaterial = new NodeMaterial();
@@ -394,15 +401,7 @@ export class CloudRenderNode extends TempNode {
         }
 
         // Combined shadow atlas: cascades stacked vertically (for AtmosphereLightNode).
-        this.shadowArrayTexture = new RenderTarget(
-            this.m_shadowMapSize,
-            this.m_shadowMapSize * SHADOW_CASCADE_COUNT,
-            { depthBuffer: false, type: HalfFloatType }
-        );
-        this.shadowArrayTexture.texture.minFilter = LinearFilter;
-        this.shadowArrayTexture.texture.magFilter = LinearFilter;
-        this.shadowArrayTexture.texture.name = "Clouds [Shadow Atlas]";
-        this.shadowArrayNode = texture(this.shadowArrayTexture.texture);
+        this.claimGroundShadowAtlas();
 
         this.shadowMaterial.name = "Clouds [Shadow]";
 
@@ -850,6 +849,36 @@ export class CloudRenderNode extends TempNode {
     }
 
     /**
+     * Take the ground-shadow atlas the atmosphere context shares between its
+     * cloud nodes (see acquireCloudShadowAtlas) and lay it out for the current
+     * map size. Called again from setup(): the context may not be reachable
+     * while the node is constructed.
+     */
+    private claimGroundShadowAtlas(renderer: Renderer | null = this._renderer): void {
+        let context: CloudShadowSource | null = null;
+        if (renderer != null) {
+            try {
+                context = getAtmosphereContext(renderer);
+            } catch {
+                // Not registered yet; setup() claims again.
+            }
+        }
+        if (context == null && this.shadowArrayTexture != null) {
+            // Already holding an atlas and there is no context to share it with.
+            return;
+        }
+        const { atlas, node } = acquireCloudShadowAtlas(context, SHADOW_CASCADE_COUNT);
+        if (this.shadowArrayTexture != null && this.shadowArrayTexture !== atlas) {
+            // A private atlas from before the context was reachable; no cloud
+            // frame has been rendered into it.
+            this.shadowArrayTexture.dispose();
+        }
+        this.shadowArrayTexture = atlas;
+        this.shadowArrayNode = node;
+        atlas.setSize(this.m_shadowMapSize, this.m_shadowMapSize * SHADOW_CASCADE_COUNT);
+    }
+
+    /**
      * Allocate the shadow maps, and the ground-shadow atlas that stacks them,
      * at a power-of-two size. The shadow history is laid out for the previous
      * size, so the temporal resolve restarts from its bootstrap copies.
@@ -1094,8 +1123,7 @@ export class CloudRenderNode extends TempNode {
                 }
 
                 // Push shadow data to AtmosphereContext for ground shadow projection.
-                atmoCtx.cloudShadowEnabled = true;
-                atmoCtx.cloudShadowArrayNode = this.shadowArrayNode;
+                linkCloudShadow(atmoCtx, this);
                 atmoCtx.cloudShadowCascadeCount = cascadeCount;
                 atmoCtx.cloudShadowFar = this.cascadedShadowMaps.far;
                 atmoCtx.cloudShadowTopHeight = this.cloudUniforms.shadowTopHeight.value;
@@ -1228,6 +1256,11 @@ export class CloudRenderNode extends TempNode {
     }
 
     override setup(builder: NodeBuilder): unknown {
+        // The atmosphere context may not have been reachable in the constructor.
+        if (this._renderer == null && builder.renderer != null) {
+            this._renderer = builder.renderer;
+        }
+        this.claimGroundShadowAtlas();
         if (!this.cloudRenderReady) {
             if (!this.cloudInitialized && builder.renderer != null) {
                 this.ensureCloudInit(builder.renderer);
@@ -1703,7 +1736,6 @@ export class CloudRenderNode extends TempNode {
         this.shadowMRT.dispose();
         this.shadowResolvedMRT.dispose();
         this.shadowHistoryMRT.dispose();
-        this.shadowArrayTexture.dispose();
         this.lowResMaterial.dispose();
         this.resolveMaterial.dispose();
         this.shadowMaterial.dispose();
@@ -1713,20 +1745,24 @@ export class CloudRenderNode extends TempNode {
     }
 
     /**
-     * Unlink this node's shadow atlas from the atmosphere context. The
-     * atmosphere light samples it through that context, and nothing else ever
-     * cleared it: with the clouds switched off the ground kept reading the
-     * atlas of this (now disposed) node.
+     * Stop lighting the ground from this node's shadow frames. The atlas itself
+     * is the atmosphere context's and outlives the node: lit materials keep
+     * their binding to it, gated off, and the next cloud node fills the same
+     * one. Only an atlas nobody shares is released here.
      */
     private releaseGroundShadow(): void {
-        if (this._renderer == null) return;
+        if (this._renderer == null) {
+            this.shadowArrayTexture.dispose();
+            return;
+        }
         let context: CloudShadowSource;
         try {
             context = getAtmosphereContext(this._renderer);
         } catch {
-            return; // The atmosphere context is already gone (teardown).
+            this.shadowArrayTexture.dispose(); // The context is already gone (teardown).
+            return;
         }
-        unlinkCloudShadow(context, this.shadowArrayNode);
+        unlinkCloudShadow(context, this);
     }
 }
 

@@ -28,8 +28,10 @@ import {
     vec4
 } from "three/tsl";
 import {
+    type Node,
     type NodeBuilder,
     type NodeFrame,
+    type Renderer,
     AnalyticLightNode,
     Matrix3,
     Matrix4,
@@ -40,7 +42,6 @@ import {
 
 import { DEFAULT_SHADOW_MAP_SIZE } from "../clouds/QualityPresets";
 import { SUN_ANGULAR_RADIUS_EARTH, sunPenumbraRadius } from "../clouds/sunPenumbra";
-import { hashValues } from "../tsl/utils";
 import { type AtmosphereContext, getAtmosphereContext } from "./AtmosphereContext";
 import type { AtmosphereLight } from "./AtmosphereLight";
 import { getTransmittanceToSun } from "./common";
@@ -90,23 +91,18 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
 
     private readonly cloudShadowTextureNodes: any[] = [null, null, null, null];
     private readonly cloudShadowRawTextureNodes: any[] = [null, null, null, null];
+    // The shared ground-shadow atlas (see clouds/cloudShadowBinding.ts), bound
+    // for as long as the light lives once the context holds one.
     private cloudShadowArrayNode: any = null;
-    private _cloudShadowTexReady = false;
-    // Bumped whenever the bound cloud shadow atlas changes; folded into the
-    // program cache key so lit materials rebuild against the new binding.
-    private m_cloudShadowBinding = 0;
+    // What the lit programs built so far sample: none until the first build,
+    // then whether the atlas was bound at build time.
+    private m_cloudShadowProgram: "unbuilt" | "without" | "with" = "unbuilt";
 
     private readonly _setupDone = false;
 
     constructor(light?: AtmosphereLight | null) {
         super(light);
         this.updateBeforeType = NodeUpdateType.FRAME;
-    }
-
-    override customCacheKey(): number {
-        const baseKey = super.customCacheKey?.() ?? 0;
-        if (!this._cloudShadowTexReady) return baseKey * 2;
-        return hashValues(baseKey * 2 + 1, this.m_cloudShadowBinding);
     }
 
     override updateBefore(frame: NodeFrame): void {
@@ -127,8 +123,25 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
 
         // Sync cloud shadow uniforms from AtmosphereContext
         const ctx = this.atmosphereContext;
-        if (ctx?.cloudShadowEnabled) {
-            this.cloudShadowEnabled.value = 1;
+        if (ctx == null) {
+            return;
+        }
+        // Bind the context's atlas by identity: every cloud node of the context
+        // shares it and it is never withdrawn, so this happens once.
+        const atlasNode = ctx.cloudShadowArrayNode;
+        if (atlasNode != null && atlasNode !== this.cloudShadowArrayNode) {
+            this.cloudShadowArrayNode = atlasNode;
+            // Programs built before the atlas existed sample nothing; have
+            // them rebuilt against it.
+            if (this.m_cloudShadowProgram === "without") {
+                this.invalidateLitPrograms(frame.renderer);
+            }
+        }
+        // Whether the atlas holds the current cloud frame is a per-frame fact
+        // (it does not before the first cloud render, nor with the clouds
+        // switched off); the programs decide with this uniform.
+        this.cloudShadowEnabled.value = ctx.cloudShadowEnabled ? 1 : 0;
+        if (ctx.cloudShadowEnabled) {
             this.cloudShadowCascadeCount.value = ctx.cloudShadowCascadeCount;
             this.cloudShadowFar.value = ctx.cloudShadowFar;
             this.cloudShadowTopHeight.value = ctx.cloudShadowTopHeight;
@@ -147,24 +160,34 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                     this.cloudShadowIntervals[i].value.copy(ctx.cloudShadowIntervals[i]);
                 }
             }
-            // Bind by identity. The cloud node is recreated, atlas included,
-            // whenever clouds are switched back on: a latch that could only go
-            // true kept sampling the atlas of the disposed node forever.
-            if (
-                ctx.cloudShadowArrayNode != null &&
-                ctx.cloudShadowArrayNode !== this.cloudShadowArrayNode
-            ) {
-                this.cloudShadowArrayNode = ctx.cloudShadowArrayNode;
-                this._cloudShadowTexReady = true;
-                this.m_cloudShadowBinding++;
-            }
-        } else {
-            this.cloudShadowEnabled.value = 0;
-            // Drop the binding so the next cloud node binds its own atlas; the
-            // cache-key flip rebuilds the lit materials against it.
-            this._cloudShadowTexReady = false;
-            this.cloudShadowArrayNode = null;
         }
+    }
+
+    /**
+     * Have the programs that sample this light rebuilt: they decide once, at
+     * build time, whether the cloud shadow atlas is sampled.
+     *
+     * three folds a light node's version into the cache key of the materials it
+     * lights, but only while the light casts shadows (LightsNode.customCacheKey).
+     * Otherwise the renderer's context version is the one input every render
+     * object's key shares.
+     */
+    private invalidateLitPrograms(renderer: Renderer | undefined): void {
+        if (this.light?.castShadow === true) {
+            this.needsUpdate = true;
+        } else if (renderer != null) {
+            renderer.contextNode.version++;
+        }
+    }
+
+    /**
+     * Whether a program built now samples the cloud shadow atlas; records what
+     * the programs built so far sample.
+     */
+    private usesCloudShadow(): boolean {
+        const uses = this.cloudShadowArrayNode != null;
+        this.m_cloudShadowProgram = uses ? "with" : "without";
+        return uses;
     }
 
     override update(frame: NodeFrame): void {
@@ -242,14 +265,25 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             .mul(intensity)
             .mul(direct.select(1, 0).uniformFlow());
 
-        // Cloud shadow: sample BSM to attenuate direct sun light.
-        // Only apply when sun is above local horizon (cosLight > 0).
-        // When sun is below horizon, directLuminance ≈ 0 anyway, but distanceToTop
-        // would compute an enormous value (ray through Earth), causing artifacts.
-        if (this._cloudShadowTexReady) {
-            const cloudTransmittance = cosLight
-                .greaterThan(0)
-                .select(this._sampleCloudShadow(positionECEF, directionECEF), float(1));
+        // Cloud shadow: sample BSM to attenuate direct sun light. A program
+        // built while the context holds the shared atlas samples it for good;
+        // the enabled uniform skips the sampling in the frames the atlas holds
+        // no cloud frame.
+        if (this.usesCloudShadow()) {
+            // Only apply when sun is above local horizon (cosLight > 0).
+            // When sun is below horizon, directLuminance ≈ 0 anyway, but distanceToTop
+            // would compute an enormous value (ray through Earth), causing artifacts.
+            const cloudTransmittance = float(1).toVar();
+            If(this.cloudShadowEnabled.greaterThan(0) as Node, () => {
+                cloudTransmittance.assign(
+                    cosLight
+                        .greaterThan(0)
+                        .select(
+                            this._sampleCloudShadow(positionECEF, directionECEF),
+                            float(1)
+                        ) as Node
+                );
+            });
             directLuminance = directLuminance.mul(cloudTransmittance);
         }
 

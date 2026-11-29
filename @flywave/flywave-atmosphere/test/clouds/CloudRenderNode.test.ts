@@ -2,14 +2,21 @@
 
 import { expect } from "chai";
 import { float } from "three/tsl";
+import { type Renderer, type RenderTarget } from "three/webgpu";
 
+import { AtmosphereContext } from "../../src/atmosphere/AtmosphereContext";
 import { CloudRenderNode } from "../../src/atmosphere/CloudRenderNode";
+import { linkCloudShadow } from "../../src/clouds/cloudShadowBinding";
 import { DEFAULT_SHADOW_MAP_SIZE } from "../../src/clouds/QualityPresets";
 
 /**
  * The shadow maps, the ground-shadow atlas that stacks them and the cascade
  * texel snapping all follow the quality preset's map size. The preset used to
  * declare 256/512/1024 while every map was allocated at a fixed 512.
+ *
+ * The atlas itself is the atmosphere context's, shared by every cloud node of
+ * that context: lit materials bind it when their program is built, so it must
+ * not come and go with the cloud nodes.
  *
  * The node is driven headless: with the cloud renderer marked ready,
  * setQuality applies a preset without a renderer, and RenderTarget.setSize
@@ -27,9 +34,13 @@ interface NodeInternals {
     shadowResolvedMRT: ShadowTarget;
     shadowHistoryMRT: ShadowTarget;
     shadowArrayTexture: ShadowTarget;
+    shadowArrayNode: unknown;
     cascadedShadowMaps: { mapSize: { x: number; y: number }; cascadeCount: number };
     cloudUniforms: { shadowTexelSize: { value: { x: number; y: number } } };
     _shadowResolveFrameCount: number;
+    cloudInitialized: boolean;
+    setup(builder: unknown): unknown;
+    dispose(): void;
 }
 
 const SHADOW_CASCADE_COUNT = 3;
@@ -38,6 +49,24 @@ function makeReadyNode(): NodeInternals {
     const node = new CloudRenderNode(float(0)) as unknown as NodeInternals;
     node.cloudRenderReady = true;
     return node;
+}
+
+/** A renderer whose context answers getAtmosphere(), as the engine's does. */
+function makeSharedNode(context: AtmosphereContext): NodeInternals {
+    const renderer = { contextNode: { value: { getAtmosphere: () => context } } };
+    const node = new CloudRenderNode(
+        float(0),
+        null,
+        renderer as unknown as Renderer
+    ) as unknown as NodeInternals;
+    node.cloudRenderReady = true;
+    return node;
+}
+
+function countDisposals(target: ShadowTarget & RenderTarget): () => number {
+    let count = 0;
+    target.addEventListener("dispose", () => ++count);
+    return () => count;
 }
 
 /** Everything that must agree on the map size, as plain arrays. */
@@ -102,5 +131,100 @@ describe("CloudRenderNode（阴影图尺寸跟随质量预设）", function () {
             node.setQuality(preset);
         }
         expect(layout(node)).to.deep.equal(expectedLayout(512));
+    });
+});
+
+describe("CloudRenderNode（共享的地面云影图集）", function () {
+    it("同一上下文的云节点写同一张图集：关云再开云建的新节点沿用", function () {
+        const context = new AtmosphereContext();
+        const first = makeSharedNode(context);
+        expect(context.cloudShadowAtlas).to.equal(first.shadowArrayTexture);
+        expect(context.cloudShadowArrayNode).to.equal(first.shadowArrayNode);
+
+        const second = makeSharedNode(context);
+        expect(second.shadowArrayTexture).to.equal(first.shadowArrayTexture);
+        expect(second.shadowArrayNode).to.equal(first.shadowArrayNode);
+    });
+
+    it("登记图集不等于出帧：节点建好时地面仍不按云影遮光", function () {
+        const context = new AtmosphereContext();
+        makeSharedNode(context);
+        expect(context.cloudShadowEnabled).to.equal(false);
+    });
+
+    it("新节点按自己的阴影图尺寸重排共享图集", function () {
+        const context = new AtmosphereContext();
+        const first = makeSharedNode(context);
+        first.setQuality("low");
+
+        // 512 maps over the atlas the first node laid out at 256.
+        const second = makeSharedNode(context);
+        expect([second.shadowArrayTexture.width, second.shadowArrayTexture.height]).to.deep.equal([
+            512,
+            512 * SHADOW_CASCADE_COUNT
+        ]);
+        expect(layout(second)).to.deep.equal(expectedLayout(512));
+    });
+
+    it("节点销毁：让出出帧的槽位，共享图集不释放", function () {
+        const context = new AtmosphereContext();
+        const node = makeSharedNode(context);
+        linkCloudShadow(context, node);
+        const atlas = node.shadowArrayTexture;
+        const disposals = countDisposals(atlas);
+
+        node.dispose();
+        expect(context.cloudShadowEnabled).to.equal(false);
+        expect(context.cloudShadowAtlas).to.equal(atlas);
+        expect(disposals()).to.equal(0);
+    });
+
+    it("别的节点销毁不影响正在出帧的节点", function () {
+        const context = new AtmosphereContext();
+        const active = makeSharedNode(context);
+        linkCloudShadow(context, active);
+
+        // The render graph is rebuilt while its predecessor is disposed.
+        makeSharedNode(context).dispose();
+        expect(context.cloudShadowEnabled).to.equal(true);
+        expect(context.cloudShadowOwner).to.equal(active);
+    });
+
+    it("没有渲染器的节点独占图集，销毁时释放", function () {
+        const node = makeReadyNode();
+        const atlas = node.shadowArrayTexture;
+        const disposals = countDisposals(atlas);
+        node.dispose();
+        expect(disposals()).to.equal(1);
+    });
+
+    it("没有上下文可共享时，重复 setup 不重建私有图集", function () {
+        const node = makeReadyNode();
+        const atlas = node.shadowArrayTexture;
+        const disposals = countDisposals(atlas);
+        node.setup({ renderer: undefined });
+        node.setup({ renderer: undefined });
+        expect(node.shadowArrayTexture).to.equal(atlas);
+        expect(disposals()).to.equal(0);
+    });
+
+    it("上下文在构造时还取不到：setup 时补上登记，换成共享图集", function () {
+        const context = new AtmosphereContext();
+        // The renderer's context carries no atmosphere yet.
+        const late: { contextNode: { value?: unknown } } = { contextNode: {} };
+        const node = new CloudRenderNode(
+            float(0),
+            null,
+            late as unknown as Renderer
+        ) as unknown as NodeInternals;
+        expect(context.cloudShadowAtlas).to.equal(null);
+        expect(node.shadowArrayTexture).to.not.equal(null);
+
+        late.contextNode.value = { getAtmosphere: () => context };
+        // Keeps setup() from loading the cloud textures.
+        node.cloudInitialized = true;
+        node.setup({ renderer: late });
+        expect(node.shadowArrayTexture).to.equal(context.cloudShadowAtlas);
+        expect(node.shadowArrayNode).to.equal(context.cloudShadowArrayNode);
     });
 });

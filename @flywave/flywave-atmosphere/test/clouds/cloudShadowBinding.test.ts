@@ -1,23 +1,33 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 import { expect } from "chai";
-import { Matrix4, Vector2 } from "three/webgpu";
+import { type RenderTarget, HalfFloatType, LinearFilter, Matrix4, Vector2 } from "three/webgpu";
 
 import { AtmosphereLight } from "../../src/atmosphere/AtmosphereLight";
 import { AtmosphereLightNode } from "../../src/atmosphere/AtmosphereLightNode";
-import { unlinkCloudShadow } from "../../src/clouds/cloudShadowBinding";
+import {
+    type CloudShadowSource,
+    acquireCloudShadowAtlas,
+    linkCloudShadow,
+    unlinkCloudShadow
+} from "../../src/clouds/cloudShadowBinding";
+import { DEFAULT_SHADOW_MAP_SIZE } from "../../src/clouds/QualityPresets";
 
 /**
  * Ground cloud shadows are wired through the atmosphere context: the cloud
- * node publishes its shadow atlas there, the atmosphere light node binds it.
- * The cloud node is recreated — atlas included — whenever clouds are switched
- * back on, so both ends must track the atlas by identity.
+ * node copies its resolved shadow cascades into an atlas the context keeps for
+ * all of its cloud nodes, and the atmosphere light binds that atlas. Lit
+ * materials decide at build time whether they sample it, so the atlas must be
+ * the same one whatever cloud node fills it — and a program built before any
+ * atlas existed has to be rebuilt once.
  */
 
-interface FakeContext {
+interface FakeContext extends CloudShadowSource {
     matrixWorldToECEF: { value: Matrix4 };
     cloudShadowEnabled: boolean;
+    cloudShadowAtlas: RenderTarget | null;
     cloudShadowArrayNode: unknown;
+    cloudShadowOwner: unknown;
     cloudShadowCascadeCount: number;
     cloudShadowFar: number;
     cloudShadowTopHeight: number;
@@ -27,11 +37,15 @@ interface FakeContext {
     cloudShadowIntervals: Vector2[];
 }
 
+const SLICES = 3;
+
 function makeContext(): FakeContext {
     return {
         matrixWorldToECEF: { value: new Matrix4() },
         cloudShadowEnabled: false,
+        cloudShadowAtlas: null,
         cloudShadowArrayNode: null,
+        cloudShadowOwner: null,
         cloudShadowCascadeCount: 3,
         cloudShadowFar: 1e5,
         cloudShadowTopHeight: 2300,
@@ -40,114 +54,182 @@ function makeContext(): FakeContext {
     };
 }
 
+/** A cloud node publishing its frames: the atlas is registered and enabled. */
+function publishCloudFrames(context: FakeContext, owner: unknown = {}): void {
+    acquireCloudShadowAtlas(context, SLICES);
+    linkCloudShadow(context, owner);
+}
+
 // The fields under test are private on the node; the binding is only observable there.
-type NodeInternals = {
+interface NodeInternals {
     atmosphereContext?: FakeContext;
-    _cloudShadowTexReady: boolean;
-    m_cloudShadowBinding: number;
     cloudShadowArrayNode: unknown;
+    m_cloudShadowProgram: "unbuilt" | "without" | "with";
+    version: number;
     cloudShadowEnabled: { value: number };
     updateBefore(frame: unknown): void;
-    customCacheKey(): number;
-};
+    usesCloudShadow(): boolean;
+}
 
-function makeNode(context: FakeContext): NodeInternals {
-    const node = new AtmosphereLightNode(
-        new AtmosphereLight(1e5, "sun")
-    ) as unknown as NodeInternals;
+function makeNode(context: FakeContext, options: { castShadow?: boolean } = {}): NodeInternals {
+    const light = new AtmosphereLight(1e5, "sun");
+    light.castShadow = options.castShadow === true;
+    const node = new AtmosphereLightNode(light) as unknown as NodeInternals;
     node.atmosphereContext = context;
     return node;
 }
 
-describe("unlinkCloudShadow（云节点释放地面云影接线）", function () {
-    it("上下文仍指向本节点的图集时解除接线", function () {
-        const atlas = { id: "atlas" };
-        const context = { cloudShadowEnabled: true, cloudShadowArrayNode: atlas };
-        expect(unlinkCloudShadow(context, atlas)).to.equal(true);
-        expect(context.cloudShadowEnabled).to.equal(false);
-        expect(context.cloudShadowArrayNode).to.equal(null);
+describe("acquireCloudShadowAtlas（云节点取用地面云影图集）", function () {
+    it("没有上下文时各建一张：阴影图尺寸见方、三个级联高、半精度线性过滤", function () {
+        const first = acquireCloudShadowAtlas(null, SLICES);
+        const second = acquireCloudShadowAtlas(null, SLICES);
+        expect(second.atlas).to.not.equal(first.atlas);
+        expect(first.atlas.width).to.equal(DEFAULT_SHADOW_MAP_SIZE);
+        expect(first.atlas.height).to.equal(DEFAULT_SHADOW_MAP_SIZE * SLICES);
+        expect(first.atlas.texture.type).to.equal(HalfFloatType);
+        expect(first.atlas.texture.minFilter).to.equal(LinearFilter);
+        expect(first.atlas.texture.magFilter).to.equal(LinearFilter);
+        expect(first.atlas.depthBuffer).to.equal(false);
     });
 
-    it("槽位已被新节点占用时不动", function () {
-        const context = { cloudShadowEnabled: true, cloudShadowArrayNode: { id: "newer" } };
-        expect(unlinkCloudShadow(context, { id: "disposed" })).to.equal(false);
+    it("登记到上下文：之后的云节点取到同一张图集和同一个纹理节点", function () {
+        const context = makeContext();
+        const first = acquireCloudShadowAtlas(context, SLICES);
+        expect(context.cloudShadowAtlas).to.equal(first.atlas);
+        expect(context.cloudShadowArrayNode).to.equal(first.node);
+
+        // Clouds switched off and on: the next cloud node claims the parked pair.
+        const second = acquireCloudShadowAtlas(context, SLICES);
+        expect(second.atlas).to.equal(first.atlas);
+        expect(second.node).to.equal(first.node);
+    });
+
+    it("按给定的尺寸与片数建图", function () {
+        const atlas = acquireCloudShadowAtlas(null, 2, 256).atlas;
+        expect([atlas.width, atlas.height]).to.deep.equal([256, 512]);
+    });
+});
+
+describe("linkCloudShadow / unlinkCloudShadow（谁在给图集出帧）", function () {
+    it("节点解除后地面不再按云影遮光", function () {
+        const context = makeContext();
+        linkCloudShadow(context, "cloud");
         expect(context.cloudShadowEnabled).to.equal(true);
-        expect(context.cloudShadowArrayNode).to.deep.equal({ id: "newer" });
+        expect(context.cloudShadowOwner).to.equal("cloud");
+
+        expect(unlinkCloudShadow(context, "cloud")).to.equal(true);
+        expect(context.cloudShadowEnabled).to.equal(false);
+        expect(context.cloudShadowOwner).to.equal(null);
+    });
+
+    it("槽位已被新节点占用时，旧节点的解除不生效", function () {
+        const context = makeContext();
+        linkCloudShadow(context, "old");
+        linkCloudShadow(context, "new");
+        expect(unlinkCloudShadow(context, "old")).to.equal(false);
+        expect(context.cloudShadowEnabled).to.equal(true);
+        expect(context.cloudShadowOwner).to.equal("new");
+        expect(unlinkCloudShadow(context, "new")).to.equal(true);
+        expect(context.cloudShadowEnabled).to.equal(false);
     });
 
     it("重复解除是空操作", function () {
-        const context = { cloudShadowEnabled: true, cloudShadowArrayNode: null };
-        expect(unlinkCloudShadow(context, null)).to.equal(true);
-        expect(unlinkCloudShadow(context, null)).to.equal(true);
+        const context = makeContext();
+        linkCloudShadow(context, "cloud");
+        expect(unlinkCloudShadow(context, "cloud")).to.equal(true);
+        expect(unlinkCloudShadow(context, "cloud")).to.equal(false);
         expect(context.cloudShadowEnabled).to.equal(false);
     });
 });
 
 describe("AtmosphereLightNode（地面云影图集绑定）", function () {
-    it("关云 → 开云：丢弃旧图集，绑定新节点的图集，缓存键随之变化", function () {
+    it("上下文登记图集后绑定一次；关云只关 uniform，绑定不变", function () {
         const context = makeContext();
-        const node = makeNode(context);
-
-        const atlasA = { id: "A" };
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = atlasA;
-        node.updateBefore({});
-        expect(node._cloudShadowTexReady).to.equal(true);
-        expect(node.cloudShadowArrayNode).to.equal(atlasA);
-        const keyA = node.customCacheKey();
-
-        // Clouds switched off: the cloud node is disposed and unlinks itself.
-        unlinkCloudShadow(context, atlasA);
-        node.updateBefore({});
-        expect(node._cloudShadowTexReady).to.equal(false);
+        const node = makeNode(context, { castShadow: true });
         expect(node.cloudShadowArrayNode).to.equal(null);
-        expect(node.cloudShadowEnabled.value).to.equal(0);
-        const keyOff = node.customCacheKey();
-        expect(keyOff).to.not.equal(keyA);
 
-        // Clouds switched back on: a NEW node with a NEW atlas.
-        const atlasB = { id: "B" };
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = atlasB;
+        publishCloudFrames(context);
         node.updateBefore({});
-        expect(node._cloudShadowTexReady).to.equal(true);
-        expect(node.cloudShadowArrayNode).to.equal(atlasB);
+        expect(node.cloudShadowArrayNode).to.equal(context.cloudShadowArrayNode);
         expect(node.cloudShadowEnabled.value).to.equal(1);
-        const keyB = node.customCacheKey();
-        expect(keyB).to.not.equal(keyA);
-        expect(keyB).to.not.equal(keyOff);
-    });
 
-    it("图集在未观察到关闭的情况下被替换：仍然重新绑定并推进缓存键", function () {
-        const context = makeContext();
-        const node = makeNode(context);
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = { id: "A" };
+        // Clouds switched off: the atlas keeps its last frame, the light must
+        // not sample it.
+        unlinkCloudShadow(context, context.cloudShadowOwner);
         node.updateBefore({});
-        const keyA = node.customCacheKey();
-        context.cloudShadowArrayNode = { id: "B" };
-        node.updateBefore({});
-        expect(node.cloudShadowArrayNode).to.deep.equal({ id: "B" });
-        expect(node.customCacheKey()).to.not.equal(keyA);
-    });
+        expect(node.cloudShadowEnabled.value).to.equal(0);
+        expect(node.cloudShadowArrayNode).to.equal(context.cloudShadowArrayNode);
 
-    it("同一图集逐帧同步不改变缓存键（不触发材质重建）", function () {
-        const context = makeContext();
-        const node = makeNode(context);
-        const atlas = { id: "A" };
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = atlas;
-        node.updateBefore({});
-        const key = node.customCacheKey();
+        // Clouds switched back on: no new binding to track.
+        linkCloudShadow(context, {});
+        const version = node.version;
         for (let i = 0; i < 5; ++i) node.updateBefore({});
-        expect(node.customCacheKey()).to.equal(key);
+        expect(node.cloudShadowEnabled.value).to.equal(1);
+        expect(node.cloudShadowArrayNode).to.equal(context.cloudShadowArrayNode);
+        expect(node.version).to.equal(version);
+    });
+
+    it("图集出现之前编译的受光材质要重编：投影光的版本号进材质缓存键", function () {
+        const context = makeContext();
+        const node = makeNode(context, { castShadow: true });
+        // A lit material was built while no atlas existed.
+        expect(node.usesCloudShadow()).to.equal(false);
+        const version = node.version;
+
+        publishCloudFrames(context);
+        node.updateBefore({});
+        expect(node.version).to.equal(version + 1);
+        // The rebuild samples the atlas; later frames leave the programs alone.
+        expect(node.usesCloudShadow()).to.equal(true);
+        node.updateBefore({});
+        expect(node.version).to.equal(version + 1);
+    });
+
+    it("不投影的光：版本号不进缓存键，改推进渲染器的上下文版本", function () {
+        const context = makeContext();
+        const node = makeNode(context);
+        expect(node.usesCloudShadow()).to.equal(false);
+        const version = node.version;
+        const renderer = { contextNode: { version: 4 } };
+
+        publishCloudFrames(context);
+        node.updateBefore({ renderer });
+        expect(renderer.contextNode.version).to.equal(5);
+        expect(node.version).to.equal(version);
+        expect(node.cloudShadowArrayNode).to.equal(context.cloudShadowArrayNode);
+    });
+
+    it("没有渲染器可失效时只完成绑定", function () {
+        const context = makeContext();
+        const node = makeNode(context);
+        expect(node.usesCloudShadow()).to.equal(false);
+        publishCloudFrames(context);
+        node.updateBefore({});
+        expect(node.cloudShadowArrayNode).to.equal(context.cloudShadowArrayNode);
+    });
+
+    it("还没有受光材质编译过，或程序已含采样：不触发重编", function () {
+        // Startup: the atlas is registered before the first lit material.
+        const context = makeContext();
+        const fresh = makeNode(context, { castShadow: true });
+        const renderer = { contextNode: { version: 0 } };
+        const version = fresh.version;
+        publishCloudFrames(context);
+        fresh.updateBefore({ renderer });
+        expect(fresh.version).to.equal(version);
+        expect(renderer.contextNode.version).to.equal(0);
+        expect(fresh.usesCloudShadow()).to.equal(true);
+
+        // Already sampling the atlas.
+        fresh.updateBefore({ renderer });
+        expect(fresh.version).to.equal(version);
+        expect(renderer.contextNode.version).to.equal(0);
     });
 
     it("级联数等 uniform 跟随上下文", function () {
         const context = makeContext();
         const node = makeNode(context);
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = { id: "A" };
+        publishCloudFrames(context);
         context.cloudShadowCascadeCount = 2;
         node.updateBefore({});
         const internals = node as unknown as {
@@ -160,22 +242,21 @@ describe("AtmosphereLightNode（地面云影图集绑定）", function () {
 });
 
 describe("AtmosphereLightNode（太阳角大小的半影输入）", function () {
-    type PenumbraUniforms = {
+    interface PenumbraUniforms {
         cloudShadowSunAngularRadius: { value: number };
         cloudShadowTexelWorldSizes: { value: { x: number; y: number; z: number; w: number } };
         cloudShadowMaxFilterRadius: { value: number };
-    };
+    }
 
     it("太阳角半径、每级联纹素世界尺寸、滤波上限跟随上下文", function () {
         const context = makeContext() as FakeContext & Record<string, unknown>;
         Object.assign(context, {
-            cloudShadowEnabled: true,
-            cloudShadowArrayNode: { id: "A" },
             cloudShadowSunAngularRadius: 0.05,
             cloudShadowTexelWorldSizes: [36, 75, 268, 1],
             cloudShadowMaxFilterRadius: 6
         });
         const node = makeNode(context) as unknown as PenumbraUniforms & NodeInternals;
+        publishCloudFrames(context);
         node.updateBefore({});
         expect(node.cloudShadowSunAngularRadius.value).to.equal(0.05);
         expect(node.cloudShadowTexelWorldSizes.value.toArray()).to.deep.equal([36, 75, 268, 1]);
@@ -184,9 +265,8 @@ describe("AtmosphereLightNode（太阳角大小的半影输入）", function () 
 
     it("上下文缺这些字段时回退到真实太阳角半径与安全默认值", function () {
         const context = makeContext();
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = { id: "A" };
         const node = makeNode(context) as unknown as PenumbraUniforms & NodeInternals;
+        publishCloudFrames(context);
         node.updateBefore({});
         expect(node.cloudShadowSunAngularRadius.value).to.equal(0.00465);
         expect(node.cloudShadowTexelWorldSizes.value.toArray()).to.deep.equal([1, 1, 1, 1]);
@@ -204,9 +284,8 @@ describe("AtmosphereLightNode（地面云影的阴影图尺寸）", function () 
 
     it("阴影图尺寸与图集纹素大小跟随上下文，换预设后跟着变", function () {
         const context = makeContext();
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = { id: "A" };
         const node = makeNode(context) as unknown as SizeUniforms & NodeInternals;
+        publishCloudFrames(context);
 
         context.cloudShadowMapSize = 256;
         node.updateBefore({});
@@ -221,9 +300,8 @@ describe("AtmosphereLightNode（地面云影的阴影图尺寸）", function () 
 
     it("上下文没有尺寸信息时回退到默认的 512", function () {
         const context = makeContext();
-        context.cloudShadowEnabled = true;
-        context.cloudShadowArrayNode = { id: "A" };
         const node = makeNode(context) as unknown as SizeUniforms & NodeInternals;
+        publishCloudFrames(context);
         node.updateBefore({});
         expect(node.cloudShadowMapSize.value).to.equal(512);
         expect(node.cloudShadowTexelSize.value.toArray()).to.deep.equal([1 / 512, 1 / 512]);

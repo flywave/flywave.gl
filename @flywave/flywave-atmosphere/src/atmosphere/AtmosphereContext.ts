@@ -5,6 +5,7 @@ import { renderGroup, uniform } from "three/tsl";
 import {
     type Camera,
     type Renderer,
+    type RenderTarget,
     type Texture,
     Matrix4,
     NodeBuilder,
@@ -258,7 +259,14 @@ export class AtmosphereContext extends AtmosphereContextBase {
     // Cloud shadow state. Populated by CloudRenderNode.updateBefore() each frame.
     // Consumed by AtmosphereLightNode.setupDirect() to attenuate direct sun light.
     cloudShadowEnabled = false;
+    // The atlas the cloud node stacks its resolved shadow cascades into, and
+    // the texture node the light samples it through, are shared by every cloud
+    // node of this context (see clouds/cloudShadowBinding.ts): lit materials
+    // bind them once, so they outlive the node that created them.
+    cloudShadowAtlas: RenderTarget | null = null;
     cloudShadowArrayNode: any = null;
+    // The cloud node whose frames currently fill the atlas.
+    cloudShadowOwner: unknown = null;
     cloudShadowTextureNodes: any[] = [null, null, null, null];
     // Raw (non-temporally-resolved) shadow textures for ground shadow projection.
     // Using raw textures avoids temporal mismatch with current-frame cascade matrices.
@@ -294,6 +302,7 @@ export class AtmosphereContext extends AtmosphereContextBase {
 
     override dispose(): void {
         this.lutNode.dispose();
+        this.cloudShadowAtlas?.dispose();
         super.dispose();
     }
 }
