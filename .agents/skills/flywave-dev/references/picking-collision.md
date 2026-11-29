@@ -88,6 +88,14 @@ raycast 并缓存。含义：相机移动后这些字段可能变 undefined（�
 - **CSM**：`@flywave/flywave-atmosphere` 的 `CascadedShadowMapsNode`；由
   mapview 的 `AtmosphereSystem` 创建（4 cascade、maxFar 1e5）挂到
   `vrm.csmShadowNode`。
+- **无投影物体时的接收端门控**：`CascadedShadowMapsNode.updateBefore` 每帧用
+  `sceneHasCasters(frame.scene)` 判定场景里是否有可画进阴影图的投影物体
+  （mesh/line/points/sprite 且 `castShadow`，沿可见链；灯光和级联占位
+  `LwLight` 是 `Object3D` 不算），写进 `m_hasCasters` uniform；`setup` 用
+  `select` 把整段级联查找包在门控里（r187 的 select 生成 if/else）。纯地形
+  场景每帧省约 1.6 ms（35°）/3.3 ms（75°，2560×1440）。排查"阴影不显示"
+  时先看这个 uniform 是不是 0——对象必须真的在场景图里且可见、`castShadow`
+  为真。
 - **3DTile 自适应阴影 LOD**：`TilesRenderer` 的 `shadowCastErrorThreshold > 0`
   时按 SSE（包围球直径 → 屏幕像素）动态开关 `castShadow`；`= 0` 一刀切。
 - **后处理链顺序**（`ViewRenderManager.buildNodeGraph`）：

@@ -2,8 +2,10 @@
 
 // @ts-nocheck
 import { CSMShadowNode } from "three/examples/jsm/csm/CSMShadowNode.js";
+import { uniform, vec4 } from "three/tsl";
 import type {
     type DirectionalLight,
+    type Node,
     type PerspectiveCamera,
     type Vector2,
     NodeFrame
@@ -31,6 +33,51 @@ interface ICasterCandidate {
         computeBoundingSphere?: () => void;
     };
     matrixWorld: Matrix4;
+}
+
+/** Scene-graph node as seen by {@link sceneHasCasters}. */
+interface ICasterNode {
+    visible: boolean;
+    castShadow?: boolean;
+    isMesh?: boolean;
+    isLine?: boolean;
+    isPoints?: boolean;
+    isSprite?: boolean;
+    children?: ICasterNode[];
+}
+
+/**
+ * Whether anything under `object` can be drawn into a shadow map: a visible chain
+ * down to a renderable object that casts. Stops at the first hit.
+ *
+ * "Renderable" is exactly what three projects into a render list (mesh, line, points,
+ * sprite). The cascade placeholders this node adds to the scene are plain Object3Ds
+ * with `castShadow` set, and a real light's flag only switches its shadow node on —
+ * neither ever reaches a shadow map, so neither may keep the receiver gate open.
+ */
+export function sceneHasCasters(object: ICasterNode): boolean {
+    if (object.visible !== true) {
+        return false;
+    }
+    if (
+        object.castShadow === true &&
+        (object.isMesh === true ||
+            object.isLine === true ||
+            object.isPoints === true ||
+            object.isSprite === true)
+    ) {
+        return true;
+    }
+    const { children } = object;
+    if (children == null) {
+        return false;
+    }
+    for (let i = 0; i < children.length; ++i) {
+        if (sceneHasCasters(children[i])) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -154,6 +201,15 @@ export class CascadedShadowMapsNode extends CSMShadowNode {
     /** Hard cap for the sweep length (m); avoids absurd sweeps for huge objects. */
     casterReachMax = 2000;
 
+    /**
+     * 1 while the scene holds a shadow caster, else 0; refreshed every frame by
+     * {@link updateBefore}. Without a caster no cascade can hold anything, so lit
+     * materials skip the whole cascade lookup instead of paying its depth compares for a
+     * shadow that cannot exist (measured on terrain with clouds only: 1.7 ms of a 21.6 ms
+     * frame at a 35° view, 3.3 ms of 34 ms at 75°, 2560×1440).
+     */
+    private readonly m_hasCasters = uniform(0);
+
     private readonly m_sliceDepths: Array<[number, number]> = [];
     private readonly m_viewMatrixInverse = new Matrix4();
     private readonly m_lightDirection = new Vector3();
@@ -195,8 +251,21 @@ export class CascadedShadowMapsNode extends CSMShadowNode {
         this.patchRenderer(builder.renderer);
     }
 
+    override setup(builder: any): unknown {
+        if (this.camera === null) {
+            this._init(builder);
+        }
+        const shadow = this.fade === true ? this._setupFade() : this._setupStandard();
+        // r187 lowers select() to an if/else, so a closed gate skips the cascade loop.
+        return this.m_hasCasters.greaterThan(0).select(shadow as Node, vec4(1));
+    }
+
     override updateBefore(frame: NodeFrame): void {
         super.updateBefore(frame);
+
+        // Set first: receivers read the gate in the main pass of this same frame.
+        this.m_hasCasters.value =
+            frame.scene != null && sceneHasCasters(frame.scene as unknown as ICasterNode) ? 1 : 0;
 
         const { lights } = this;
         if (lights.length < 2) {
