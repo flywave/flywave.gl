@@ -279,6 +279,11 @@ export class AtmosphereContext extends AtmosphereContextBase {
         new Vector2(0, 1)
     ];
 
+    // Strength of the sun's direct light (`atmosphere.sunIntensity`, 1 =
+    // physical). The scene takes it through the sun light's `directIntensity`;
+    // the clouds read it here for their sunlight, so both change together.
+    sunIntensity = 1;
+
     cloudShadowCascadeCount = 0;
     cloudShadowFar = 50000;
     cloudShadowTopHeight = 8000;

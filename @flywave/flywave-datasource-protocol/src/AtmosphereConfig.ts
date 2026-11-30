@@ -774,3 +774,28 @@ export interface AerialPerspectiveConfig {
      */
     moonScattering?: boolean;
 }
+
+/**
+ * Star catalogue rendering configuration. The physical sky draws the accurate
+ * star catalogue as 1-pixel points; they are not day/night gated but simply
+ * add to the sky, so they show wherever the sky is dark enough.
+ */
+export interface StarsConfig {
+    /**
+     * Multiplier on the catalogue's physical star luminance.
+     *
+     * The sky pipeline has a fixed daylight exposure, which leaves the unscaled
+     * catalogue below the tone-mapping floor. Orientation, measured on the real
+     * frame at HD size with the default tone mapping and exposure 1: below
+     * `1e5` the sky is empty, `5e5` is a subdued night sky that is gone by
+     * day, from `1e6` the stars also read against the daytime sky and above
+     * `1e7` they are white dots in full daylight. Each star is one device
+     * pixel, so it is brighter on a high-DPI display than at the same CSS size
+     * on a standard one.
+     *
+     * Range: `[0, +∞)`. `0` hides the stars.
+     *
+     * @default 5e5
+     */
+    intensity?: number;
+}

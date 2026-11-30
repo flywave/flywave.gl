@@ -859,6 +859,7 @@ export class CloudRenderNode extends TempNode {
         if (!cam) return;
 
         this.cloudUniforms.sunDirection.value.copy(ctx.sunDirectionECEF.value);
+        this.cloudUniforms.sunIntensity.value = ctx.sunIntensity;
         this.cloudUniforms.bottomRadius.value = ctx.parameters.bottomRadius;
 
         if (!this.hasPrevCamTransform) {

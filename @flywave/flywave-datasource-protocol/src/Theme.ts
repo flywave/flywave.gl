@@ -2,7 +2,11 @@
 
 import { type Vector3Like } from "@flywave/flywave-geoutils/math/Vector3Like";
 
-import { type AerialPerspectiveConfig, type CloudConfig } from "./AtmosphereConfig";
+import {
+    type AerialPerspectiveConfig,
+    type CloudConfig,
+    type StarsConfig
+} from "./AtmosphereConfig";
 import { type JsonExpr, type JsonValue } from "./Expr";
 import { type InterpolatedPropertyDefinition } from "./InterpolatedPropertyDefs";
 import { type PostEffects, ITranslucentLayerConfig } from "./PostEffects";
@@ -333,6 +337,22 @@ export interface AtmosphereThemeConfig {
     sunTimeTransitionDuration?: number;
 
     /**
+     * Multiplier on the sun's direct light on the scene (terrain, models).
+     *
+     * The sky, the sun disk and the skylight that fills the shadows keep their
+     * physical level, so raising it brightens sunlit surfaces without lifting
+     * shadows — unlike `toneMappingExposure`, which scales the whole picture.
+     * At `1` the light is the physical sunlight; above that sunlit ground is
+     * brighter than the sky would imply, which reads as a stronger sun.
+     *
+     * Range: `[0, +∞)`. `0` removes the direct sunlight (the scene is lit by
+     * the sky only). About `2`–`3` gives a marked sunny look at noon.
+     *
+     * @default 1
+     */
+    sunIntensity?: number;
+
+    /**
      * Whether the atmosphere sun light casts shadows on the scene
      * (tiles, 3D models, terrain). Disabling improves performance but removes
      * all sun-direction shadows; cloud self-shadowing is controlled separately
@@ -414,6 +434,12 @@ export interface AtmosphereThemeConfig {
      * `quality` preset accordingly.
      */
     clouds?: boolean | CloudConfig;
+
+    /**
+     * Star catalogue rendering. Omitted — the stars are drawn with the engine
+     * default brightness; see {@link StarsConfig} to tune or hide them.
+     */
+    stars?: StarsConfig;
 
     /**
      * Aerial perspective (atmospheric scattering over the scene) configuration.

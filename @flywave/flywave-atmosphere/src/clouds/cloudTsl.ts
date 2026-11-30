@@ -1106,7 +1106,9 @@ export const createApproximateHaze = (u: CloudUniforms) => {
                 rayOrigin.mul(u.worldToUnit),
                 u.sunDirection
             ).toConst();
-            const sunIrr = splitIrr.get("direct");
+            // The sun's strength scales its light on the clouds too; the sky
+            // light on them is unchanged.
+            const sunIrr = splitIrr.get("direct").mul(u.sunIntensity);
             const skyIrr = splitIrr.get("indirect");
 
             // Sun inscatter with phase function and shadow awareness
@@ -1193,8 +1195,8 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                 surfaceNormal.mul(maxUnit),
                 u.sunDirection
             ).toConst();
-            const minSunIrradiance = minIrr.get("direct");
-            const maxSunIrradiance = maxIrr.get("direct");
+            const minSunIrradiance = minIrr.get("direct").mul(u.sunIntensity);
+            const maxSunIrradiance = maxIrr.get("direct").mul(u.sunIntensity);
             const minSkyIrradiance = minIrr.get("indirect");
             const maxSkyIrradiance = maxIrr.get("indirect");
 
@@ -1209,7 +1211,7 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                     u.cameraPosition.mul(u.worldToUnit),
                     u.sunDirection
                 ).toConst();
-                groundSunIrradiance.assign(groundIrr.get("direct"));
+                groundSunIrradiance.assign(groundIrr.get("direct").mul(u.sunIntensity));
                 groundSkyIrradiance.assign(groundIrr.get("indirect"));
             });
 
@@ -1283,7 +1285,7 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                     position.mul(u.worldToUnit),
                                     u.sunDirection
                                 ).toConst();
-                                sunIrradiance.assign(accurateIrr.get("direct"));
+                                sunIrradiance.assign(accurateIrr.get("direct").mul(u.sunIntensity));
                                 skyIrradiance.assign(accurateIrr.get("indirect"));
                             }).Else(() => {
                                 const heightAlpha = remapClamped(height, u.minHeight, u.maxHeight);
@@ -1349,7 +1351,9 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                             n,
                                             u.sunDirection
                                         ).toConst();
-                                        bouncedSunIrradiance.assign(groundIrr.get("direct"));
+                                        bouncedSunIrradiance.assign(
+                                            groundIrr.get("direct").mul(u.sunIntensity)
+                                        );
                                         bouncedSkyIrradiance.assign(groundIrr.get("indirect"));
                                     }).Else(() => {
                                         bouncedSunIrradiance.assign(groundSunIrradiance);

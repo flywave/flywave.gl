@@ -58,8 +58,31 @@ theme→VRM 字段名映射：`strength→intensity`、
   （对象形式才细调，其内部布尔全默认 false）、`sunCastShadow`（**已废弃**，
   用 `Theme.enableShadows`）。
 - `atmosphereParams`（rayleigh/mie 等）改动触发 LUT 重建（一次性卡顿）。
-- moon/stars 无 theme 字段：`AtmosphereSystem.init2()` 硬编码开启，月面贴图
-  从 `resources/moon/*.jpg` 加载。
+- `stars: { intensity }`（`StarsConfig`，2026-11-30）：星表亮度倍率，纯 uniform
+  （`AtmosphereSystem.updateOptions` → `m_skyNode.starsNode.intensity`，不重建）。
+  星点是 **1 个设备像素**（`PointsNodeMaterial.size`）；`StarsNodeMaterial.pointSize`
+  只是立体角公式里假定的面积，必须等于 `size`——调大它只会把点调暗，不会画大。
+  每颗星在 buffer 越大时每像素越亮。实测（HD、默认色调映射、曝光 1）：<1e5
+  夜空为空、`5e5`（默认）夜间克制且白天看不见、≥1e6 白天也读得出、≥1e7 是
+  白天里的白点。星空不按昼夜门控，只加在天空亮度上。
+- `sunIntensity`（默认 1 = 物理太阳）：**只放大太阳的直射光**——场景受光面
+  （`AtmosphereLight.directIntensity`）和云的向阳部分（`AtmosphereContext.sunIntensity`
+  → `CloudRenderNode` 每帧拷进 `CloudUniforms.sunIntensity` → `cloudTsl.ts` 里六处
+  `get("direct")` 各乘一次），天空、天光、阴影亮度不变（曝光是整体提亮，两者不同）。
+  纯 uniform/数值热更新，不重建管线。**云不是被太阳灯照亮的**：云着自己从大气
+  照度取样，改太阳灯碰不到云——只接场景不接云时，"太阳调到 5.3 地面过曝、云还是
+  黑团"。守卫：`mapview/test/AtmosphereThemeOptionsTest.ts`（主题 → 灯与 context）、
+  `atmosphere/test/atmosphereLightIntensity.test.ts`（直射项乘一次、间接项不乘）、
+  `atmosphere/test/clouds/sunIntensity.test.ts`（context → 云 uniform）。
+  **云影地板不随太阳强度放大**（2026-11-30）：地面云影为防死黑保留 35% 直射光
+  （`groundShadowFloor`），旧实现把地板乘在已放大后的光上 → 太阳 ×5.3 时影子里
+  留着 1.86× 物理光，云影被洗掉（实测同一块地面：暗 13 级 → 11.7 级）。修法
+  `sunThroughCloudShadow(可见度, 地板, 强度)` = `floor·(1−v) + k·v`——地板代表
+  天光（不随太阳变），可见部分吃满强度；太阳越强影子越深（修后暗 19 → 23.6 →
+  27 级 @1/2/5.3）。守卫是 helper 的纯数值测试（注意 r187 里 `Fn(...)()` 不同步
+  执行回调，含 `If` 的 TSL 图离线探测行不通）。
+- moon 无 theme 字段：`AtmosphereSystem.init2()` 硬编码开启，月面贴图从
+  `resources/moon/*.jpg` 加载。
 - `CloudConfig`（`AtmosphereConfig.ts`）大而全：`quality`
   （low/medium/high/ultra）、`resolutionScale`（默认 4 = 1/4 分辨率 raymarch）、
   `coverage`（默认 0.3）、`layers[]`（每层 channel/altitude/densityScale…）、
@@ -261,6 +284,27 @@ mapView.removeFogLight(def); // 同一对象身份
 9. **极线阴影长度链路在无投影物体时只跳过步进，不能整条短路**（2026-11-29，
    省 5.5 ms）：原因、做法与守卫见 `references/picking-collision.md` 的
    "接收端门控"与 `references/atmosphere-clouds-upstream.md` 的链路成本。
+10. **`@ts-nocheck` 文件里可选链不能出现在赋值左侧**（2026-11-30）：
+    `a?.b.c = v` 被 `@ts-nocheck` 压掉了 TS2779，产物原样输出——非法 JS。
+    `tsc --build` 照样成功，只有 karma-webpack（acorn）解析时报
+    "Optional chaining cannot appear in left-hand side"。改完 `AtmosphereSystem.ts`
+    这类文件，要跑一次该包的 karma scope 或 `node --check` 一下 lib 产物。
+11. **曝光 / 色调映射默认值**（查"太阳不够亮"先看这里）：引擎默认
+    `exposure = 3`（`ViewRenderManager.exposure`、`AtmosphereSystem.m_toneMappingExposure`；
+    平面投影为 1）+ `toneMappingMode: "agx-punchy"`；fx-atmosphere-sky 示例把
+    曝光覆盖成 1.0。太阳直射光是物理量
+    （`AtmosphereLightNode.setupDirect`：`solarIrradiance × transmittance ×
+    sunRadianceToLuminance × luminanceScale`），与曝光无关。AgX 系高光压缩重：
+    同一帧 p99 到约 213，agx-punchy 要 ×9（暗部 p5 同时抬到 164，发灰），
+    neutral / aces ×3 就到（p5 约 92 / 113）。
+12. **`AtmosphereLight.intensity` 对直射光是线性的，别再乘一次**（2026-11-30
+    修复）：three 的 `AnalyticLightNode.update` 已把 `light.intensity` 折进
+    `colorNode`（`setupShadow` 再把阴影图乘进去），`AtmosphereLightNode.setupDirect`
+    的 `lightColor = 物理亮度 × colorNode` 因此已经含强度。移植版曾在物理亮度里
+    又乘了自己的 `intensity` uniform → 强度是平方的（设 2 = 直射 ×4；默认 1 所以
+    没暴露）。现在该 uniform 只管间接项；月亮的相对亮度 `MOON_RELATIVE_INTENSITY`
+    在直接项、间接项各出现一次。守卫 `atmosphere/test/atmosphereLightIntensity.test.ts`
+    （遍历 TSL 图断言直射光颜色里有 `colorNode`、没有自身 intensity uniform）。
 
 ## 选择性描边（outline，X-ray 完整轮廓）
 

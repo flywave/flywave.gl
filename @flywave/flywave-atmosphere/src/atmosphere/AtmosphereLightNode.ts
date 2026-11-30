@@ -52,6 +52,28 @@ const rotationScratch = /*#__PURE__*/ new Matrix3();
 
 const MAX_CASCADES = 4;
 
+// The moon's luminance relative to the sun's, applied once to its direct light
+// and once to its indirect term.
+const MOON_RELATIVE_INTENSITY = 2.5e-6; // TODO: Consider moon phase
+
+/**
+ * Fraction of the sun's light that reaches a receiver seeing `sunVisible` of
+ * the sun (1: unshadowed, 0: under a full cloud shadow).
+ *
+ * A shadow keeps a floor of the sun's *physical* light: it stands in for the
+ * skylight that really fills a cloud shadow (the lit material's ambient term
+ * is far weaker), and skylight does not change with the sun's strength. The
+ * floor is therefore not scaled by `sunIntensity`, while the part of the sun
+ * the receiver does see takes the strength in full. A stronger sun deepens its
+ * shadows; with the floor scaled along, a ×5.3 sun kept 1.86× the physical
+ * light in its shadows and they washed out.
+ */
+export const sunThroughCloudShadow = (
+    sunVisible: Node<"float">,
+    floor: Node<"float">,
+    sunIntensity: Node<"float">
+): Node<"float"> => floor.mul(sunVisible.oneMinus()).add(sunIntensity.mul(sunVisible));
+
 export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
     static override get type(): string {
         return "AtmosphereLightNode";
@@ -213,7 +235,7 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                 this.directionECEF.value.copy(atmosphereContext.sunDirectionECEF.value);
                 break;
             case "moon":
-                this.intensity.value = light.intensity * 2.5e-6; // TODO: Consider moon phase
+                this.intensity.value = light.intensity * MOON_RELATIVE_INTENSITY;
                 this.directionECEF.value.copy(atmosphereContext.moonDirectionECEF.value);
                 break;
         }
@@ -269,23 +291,34 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
             cosLight
         );
 
-        let directLuminance = solarIrradiance
+        // `light.intensity` reaches the direct light through three's colour node
+        // (AnalyticLightNode.update folds it into the colour, setupShadow adds
+        // the shadow map), which the light colour is multiplied by below. It
+        // must not be multiplied in here as well: that made the intensity
+        // quadratic. Only the body's relative luminance belongs in this term;
+        // the `intensity` uniform carries the light's intensity for the
+        // indirect term, which bypasses the colour node.
+        const luminance = solarIrradiance
             .mul(transmittance)
-            .mul(sunRadianceToLuminance.mul(luminanceScale))
-            .mul(intensity)
-            .mul(direct.select(1, 0).uniformFlow());
+            .mul(sunRadianceToLuminance.mul(luminanceScale));
+        const bodyLuminance =
+            light.body === "moon" ? luminance.mul(MOON_RELATIVE_INTENSITY) : luminance;
+        const directGate = direct.select(1, 0).uniformFlow();
+        let directLuminance = bodyLuminance.mul(light.directIntensity).mul(directGate);
 
         // Cloud shadow: sample BSM to attenuate direct sun light. A program
         // built while the context holds the shared atlas samples it for good;
         // the enabled uniform skips the sampling in the frames the atlas holds
         // no cloud frame.
         if (this.usesCloudShadow()) {
-            // Only apply when sun is above local horizon (cosLight > 0).
-            // When sun is below horizon, directLuminance ≈ 0 anyway, but distanceToTop
-            // would compute an enormous value (ray through Earth), causing artifacts.
-            const cloudTransmittance = float(1).toVar();
+            // Fraction of the sun the receiver sees: 1 unshadowed, 0 under a
+            // full cloud shadow.
+            const sunVisible = float(1).toVar();
             If(this.cloudShadowEnabled.greaterThan(0) as Node, () => {
-                cloudTransmittance.assign(
+                // Only apply when sun is above local horizon (cosLight > 0).
+                // When sun is below horizon, directLuminance ≈ 0 anyway, but distanceToTop
+                // would compute an enormous value (ray through Earth), causing artifacts.
+                sunVisible.assign(
                     cosLight
                         .greaterThan(0)
                         .select(
@@ -293,13 +326,6 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                             float(1)
                         ) as Node
                 );
-                // A full shadow keeps a floor of direct sun light: the lit
-                // material's ambient term is far weaker than the skylight
-                // that really fills a cloud shadow, and without the floor the
-                // shadow reads black.
-                const floored = cloudTransmittance
-                    .mul(this.cloudShadowGroundFloor.oneMinus())
-                    .add(this.cloudShadowGroundFloor);
                 // Receivers far from the camera fade back to unshadowed
                 // ground: the cascade texels stop resolving individual clouds
                 // long before the view ends and the harsh remnants read as
@@ -310,9 +336,17 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                     this.cloudShadowGroundFadeEnd,
                     receiverDistance
                 );
-                cloudTransmittance.assign(mix(floored, float(1), fade));
+                sunVisible.assign(mix(sunVisible, float(1), fade));
             });
-            directLuminance = directLuminance.mul(cloudTransmittance);
+            directLuminance = bodyLuminance
+                .mul(
+                    sunThroughCloudShadow(
+                        sunVisible,
+                        this.cloudShadowGroundFloor,
+                        light.directIntensity
+                    )
+                )
+                .mul(directGate);
         }
 
         return {

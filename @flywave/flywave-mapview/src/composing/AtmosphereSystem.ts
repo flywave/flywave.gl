@@ -127,6 +127,8 @@ export class AtmosphereSystem {
     private readonly m_rebuildScheduled: boolean = false;
     private m_toneMappingExposure: number = 3;
     private m_toneMappingMode?: ToneMappingMode;
+    // `atmosphere.sunIntensity`: kept here so a rebuilt context starts with it.
+    private m_sunIntensity: number = 1;
     private m_lastCsmMaxFar: number = 0;
     private m_lastCsmClosest: number = 0;
     private readonly m_scratchMoonPos = new THREE.Vector3();
@@ -180,6 +182,7 @@ export class AtmosphereSystem {
         context.accurateShadowScattering = this.m_accurateShadowScattering;
         context.correctAltitude = this.m_correctAltitude;
         context.constrainCamera = this.m_constrainCamera;
+        context.sunIntensity = this.m_sunIntensity;
         return context;
     }
 
@@ -453,6 +456,31 @@ export class AtmosphereSystem {
             if (typeof options.clouds === "object") {
                 this.m_cloudConfig = { ...this.m_cloudConfig, ...options.clouds };
                 this.applyCloudConfig();
+            }
+        }
+        const starIntensity = options?.stars?.intensity;
+        if (
+            starIntensity !== undefined &&
+            Number.isFinite(starIntensity) &&
+            this.m_skyNode != null
+        ) {
+            // A live uniform: nothing in the node graph changes, the next frame
+            // shows it.
+            this.m_skyNode.starsNode.intensity.value = Math.max(starIntensity, 0);
+        }
+        const sunIntensity = options?.sunIntensity;
+        if (
+            sunIntensity !== undefined &&
+            Number.isFinite(sunIntensity) &&
+            this.m_atmosphereLight != null
+        ) {
+            // The sun's direct light only, as a live uniform: on the scene
+            // through the light, inside the clouds through the context. The sky
+            // and the skylight in the shadows keep their level.
+            this.m_sunIntensity = Math.max(sunIntensity, 0);
+            this.m_atmosphereLight.directIntensity.value = this.m_sunIntensity;
+            if (this.m_atmosphereContext != null) {
+                this.m_atmosphereContext.sunIntensity = this.m_sunIntensity;
             }
         }
         if (

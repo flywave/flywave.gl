@@ -13,6 +13,10 @@ export class AtmosphereLight extends DirectionalLight {
 
     direct = uniform(true).setGroup(renderGroup);
     indirect = uniform(true).setGroup(renderGroup);
+    // Multiplier on the direct light only: the sky and the indirect term this
+    // light adds keep their level, so sunlit surfaces brighten while shadows
+    // do not. Theme: `atmosphere.sunIntensity`.
+    directIntensity = uniform(1).setGroup(renderGroup);
 
     constructor(distance = 1, body: AtmosphereLightBody = "sun") {
         super();

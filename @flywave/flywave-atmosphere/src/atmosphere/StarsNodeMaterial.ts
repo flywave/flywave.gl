@@ -42,12 +42,17 @@ const magnitudeToLuminance = /*#__PURE__*/ FnVar(
 );
 
 export class StarsNodeMaterial extends PointsNodeMaterial {
-    pointSize = uniform(6);
+    // Pixels the point is assumed to cover when its flux is spread into a
+    // per-pixel luminance. It has to match the rasterized size (the material's
+    // `size`, 1 px): a larger value here only spreads the same flux thinner,
+    // it does not draw a bigger point.
+    pointSize = uniform(1);
     // The physical luminance above is scaled into display range at the end of
-    // the sky pipeline; 1000 left the whole catalogue below the tone-mapping
-    // floor. This is the value that makes the accurate catalogue visible
-    // without touching the brightness model.
-    intensity = uniform(1e9);
+    // the sky pipeline, whose fixed daylight exposure leaves the unscaled
+    // catalogue below the tone-mapping floor. This multiplier brings the stars
+    // back without touching the brightness model; the theme overrides it with
+    // `atmosphere.stars.intensity`.
+    intensity = uniform(5e5);
 
     magnitudeRange = [-2, 8];
 
