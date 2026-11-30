@@ -39,7 +39,13 @@ const DEFAULTS = {
     hour: 10.5,
     shadows: true,
     clouds: "low" as "off" | "low" | "high",
-    exposure: 1.0
+    exposure: 1.0,
+    // Mirror the VRM lens-flare defaults (ViewRenderManager.config.lensFlare):
+    // the sliders start where the engine starts, so moving one is a pure delta.
+    bloomIntensity: 0.2,
+    ghostIntensity: 0.003,
+    haloIntensity: 0.04,
+    glareIntensity: 0.000025
 };
 
 /** Inline theme: tilezen globe surface + physical atmosphere + filmic look. */
@@ -117,6 +123,33 @@ function setupGui(mapView: MapView): void {
             mapView.patchTheme({ toneMappingExposure: exposure });
             mapView.update();
         });
+
+    // Lens flare intensities, edited as the real values. Each range brackets
+    // the useful band of its effect, so the slider's whole travel is spent
+    // where the effect visibly changes. The ranges were tuned on the live sun:
+    // glare only changes within 0..0.00005 (anything above reads as oversized
+    // white spikes), bloom wants room in both directions. The step sets the
+    // snapping and the displayed decimals (dat.GUI derives its precision from
+    // it); for finer values than dragging gives, type the number into the box
+    // and press Enter. The values only override this page (patchTheme); the
+    // engine defaults live in the VRM.
+    const flare = gui.addFolder("Lens flare");
+    const flareSliders: { key: keyof typeof DEFAULTS; min: number; max: number; step: number }[] =
+        [
+            { key: "bloomIntensity", min: 0, max: 1, step: 0.0001 },
+            { key: "ghostIntensity", min: 0, max: 0.02, step: 0.0001 },
+            { key: "haloIntensity", min: 0, max: 0.15, step: 0.0001 },
+            { key: "glareIntensity", min: 0, max: 0.00005, step: 0.000001 }
+        ];
+    for (const { key, min, max, step } of flareSliders) {
+        flare.add(state, key, min, max, step)
+            .name(key.replace("Intensity", ""))
+            .onChange((value: number) => {
+                mapView.patchTheme({ lensFlare: { [key]: value } });
+                mapView.update();
+            });
+    }
+    flare.open();
     sun.open();
 
     const views = gui.addFolder("Views");

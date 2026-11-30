@@ -202,10 +202,17 @@ export class ViewRenderManager implements IViewRenderManager {
         antialiasing: "taa",
         lensFlare: {
             enabled: true,
-            bloomIntensity: 0.005,
-            ghostIntensity: 1e-5,
-            haloIntensity: 1e-5,
-            glareIntensity: 1e-5
+            // The glare (diffraction spikes), halo and ghosts are what makes a
+            // sun read as a sun rather than a bright dot. The previous 1e-5
+            // intensities paid for all four passes every frame and then
+            // multiplied three of them by effectively zero. Tuned against a
+            // direct view of the noon sun: glare only changes within 0..5e-5
+            // (0.05 reads as oversized white spikes), the others within the
+            // ranges below (3x these read as opaque ghost blobs).
+            bloomIntensity: 0.2,
+            ghostIntensity: 0.003,
+            haloIntensity: 0.04,
+            glareIntensity: 0.000025
         },
         toneMappingMode: "agx-punchy"
     };
