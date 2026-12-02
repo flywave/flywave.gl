@@ -1,3 +1,4 @@
 native/bin/
 lib/
 tsconfig.tsbuildinfo
+native/metis/**/*.o
