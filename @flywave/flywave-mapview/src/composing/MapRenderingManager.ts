@@ -286,8 +286,12 @@ export class MapRenderingManager implements IMapRenderingManager {
     /**
      * Active anti-aliasing strategy. Drives `vrm.config.antialiasing`.
      * `taaEnabled` is kept as a deprecated alias (maps to "taa").
+     *
+     * Default "smaa"：原生 MSAA 已默认关闭（alpha 裁剪植被成本 ×8，且多采样
+     * 深度不可被 compute 采样、HZB 遮挡剔除失效），未显式指定 AA 的应用
+     * 走后处理 SMAA 而不是完全无抗锯齿。
      */
-    antialiasing: AntialiasingMode = "none";
+    antialiasing: AntialiasingMode = "smaa";
 
     /**
      * Screen-space ambient occlusion (three's SSAONode: Vogel-disk sampling +

@@ -309,12 +309,18 @@ export interface MapViewOptions extends TextElementsRendererOptions, Partial<Loo
      * Whether the native renderer antialiasing (MSAA) should be enabled.
      *
      * With MSAA enabled the renderer samples default to 4 and every VRM scene
-     * pass render target inherits that sample count (PassNode.setup), so the
-     * whole frame renders in a single pipeline-cache bucket. The default used
-     * to be `false` because MSAA used to fragment the pipeline cache; that
-     * mismatch is fixed by the inheritance, so it is back to `true`.
+     * pass render target inherits that sample count (PassNode.setup).
      *
-     * @default `true`
+     * Default is `false` — MSAA costs 8x on alpha-tested foliage (discard
+     * disables early-z, and the multisample depth/coverage machinery amplifies
+     * layered leaf-card overdraw; measured 109ms vs 7ms on the same view), and
+     * it forces multisampled scene depth, which WebGPU cannot sample in
+     * compute (HZB occlusion culling silently dies). Anti-aliasing therefore
+     * defaults to the post-process SMAA path (MapRenderingManager resolves an
+     * unspecified mode to "smaa"). Opt in with `true` for geometry-heavy
+     * scenes without masked foliage.
+     *
+     * @default `false`
      */
     enableNativeWebglAntialias?: boolean;
 
@@ -2419,7 +2425,7 @@ export class MapView extends EventDispatcher {
      */
     get nativeWebglAntialiasEnabled(): boolean {
         return this.m_options.enableNativeWebglAntialias === undefined
-            ? true
+            ? false
             : this.m_options.enableNativeWebglAntialias;
     }
 

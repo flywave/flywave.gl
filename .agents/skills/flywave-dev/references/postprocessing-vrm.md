@@ -396,3 +396,23 @@ pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有
 | `examples/src/cloud-render/` | 脱离 MapView 的独立云渲染预览（验证云节点本身） |
 | `examples/src/3dtiles-terrain-overlay/` | 数据源级 translucentDepth（地下半透明） |
 | `examples/src/3dtiles-animation/` | antialiasing + toneMappingExposure/Mode 组合 |
+
+## AA 决策（2026-12-02 定案）
+
+- **引擎默认**：`enableNativeWebglAntialias` = **false**（was true）；
+  `MapRenderingManager.antialiasing` = **"smaa"**（was "none"）——未显式指定
+  AA 的应用走后处理 SMAA，而不是完全无抗锯齿。
+- **依据（实测）**：MSAA×alphaTest 在 alpha 裁剪植被下成本 ×8（同视角
+  109.6ms vs 13.8ms/单采样 7.1ms；discard 禁 early-z + 多采样深度/覆盖机制
+  放大叠层叶卡着色）；且多采样场景深度不可被 compute 采样——nanite HZB
+  遮挡剔除静默失效（见 nanite 运行时 setOcclusionSource 的 warn）。
+- **植被台架固定组合**：`enableNativeWebglAntialias: false` +
+  `postEffects.antialiasing: "smaa"`（createExampleMap 已透出前者）。
+  TAA 因叶卡高对比闪烁的时域拖影被否决；纯几何场景可显式 opt-in MSAA。
+- **Early-Z 预通过（UE r.EarlyZPass 同款）留作备选**：当前单采样下重载
+  视角 GPU 3.7~7.1ms，预通过净收益≈0；场景规模再上量级时再上。实现要点
+  （若要做）：masked 深度 prepass 写深度 + 主 pass depthWrite=false（保
+  early-z），prepass 与主 pass 的 alpha 阈值/覆盖率衰减必须完全一致。
+- **测量方法论**：rAF 间隔≠呈现帧率（Chrome Frame Rate 表为真值）；GPU
+  执行时间用 rAF 内 `await device.queue.onSubmittedWorkDone()`；可按需
+  `beginAnimation()` 维持连续渲染。

@@ -44,10 +44,12 @@ import {
     shiftRight,
     smoothstep,
     storage,
+    texture,
     uint,
     vec2,
     vec3,
     vec4,
+    varying,
     vertexIndex
 } from "three/tsl";
 
@@ -551,12 +553,28 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 )
             );
             mat.positionNode = model.mul(vec4(localPos, 1.0)).xyz;
-            mat.normalNode = normalize(model.mul(vec4(localNormal, 0.0)).xyz);
+            // normal/uv 由 fragment 阶段消费，必须显式 varying 化：storage 拉取引用
+            // u32 vertexIndex，three 以 flat varying（@interpolate(flat)）把它传进
+            // fragment——每三角形只取引发顶点一个顶点的数据。UV 退化成每三角形一个
+            // texel 的马赛克（叶卡近看整片纯色平板的根因），法线退化成块面受光。
+            // varying() 强制顶点阶段取值 + 跨三角形线性插值。
+            mat.normalNode = varying(normalize(model.mul(vec4(localNormal, 0.0)).xyz));
             if (uvs) {
-                mat.uvNode = vec2(
-                    uvs.element(v.mul(uint(2))),
-                    uvs.element(v.mul(uint(2)).add(uint(1)))
+                const uvFetched = varying(
+                    vec2(
+                        uvs.element(v.mul(uint(2))),
+                        uvs.element(v.mul(uint(2)).add(uint(1)))
+                    )
                 );
+                mat.uvNode = uvFetched;
+                // map 采样必须显式走拉取式 UV：MaterialNode.COLOR 的 map 节点用默认
+                // uv() 属性（r187 MaterialReferenceNode texture(null) 不消费 uvNode），
+                // 而 batched 索引是打包值（inst<<24|vtx），多实例时对 slot≥1 越界——
+                // WebGPU 钳到末顶点 → 整树采样同一 texel（近看纯色平板的根因）。
+                // colorNode 直接采样 map 即绕开该路径；alpha（alphaTest 用）随 vec4 保留。
+                if (mat.map) {
+                    mat.colorNode = texture(mat.map, uvFetched);
+                }
             }
             // FlywaveStandard 的 mip-fade alphaTestNode 硬编码 uv attribute（序号索引下
             // 读越界）——重写为基于拉取式 uvNode 的同款 mip 渐弱阈值

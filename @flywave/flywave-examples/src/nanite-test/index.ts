@@ -96,11 +96,14 @@ async function main(): Promise<void> {
                 enabled: new URLSearchParams(window.location.search).get("atmo") !== "0",
                 sunTime: new Date().setHours(11, 0, 0, 0)
             },
-            // TAA 使场景 pass 单采样：HZB 遮挡剔除要能 textureLoad 深度纹理——
-            // WebGPU 多采样深度附件既不能拷贝也不能采样（引擎 depth 类特性
-            // 统一走这条规则，nanite 的 HZB 同理）。MSAA 下 HZB 读到全 0。
-            postEffects: { antialiasing: "taa" }
+            // 后处理 SMAA（定案）：alpha 裁剪植被的标准配置——
+            // 原生 MSAA + alphaTest 禁用 early-z，满屏叶卡叠层时成本 ×8；
+            // 单采样场景 pass 同时让 HZB 可用。TAA 有拖影（叶卡高对比闪烁会被
+            // 历史拉出鬼影），SMAA 无历史、无拖影，静态观感好。
+            postEffects: { antialiasing: "smaa" }
         },
+        // 关闭原生 MSAA（配合上面的 SMAA）
+        enableNativeWebglAntialias: false,
         lookAt: {
             target: { ...ANCHOR, alt: ANCHOR.alt + 2 },
             // 林场半径 180m：18.0 一屏装下整片（旧的 18.6 是按 110m 林场取的）
@@ -143,6 +146,13 @@ async function main(): Promise<void> {
         });
     }
 
+    // `?count=N`（≤8）：最小确定性还原——N 棵排成固定间距的横排（无随机
+    // 旋转/缩放/抖动），用于 1 棵 vs N 棵同机位对比 LOD 行为。
+    const countRaw = new URLSearchParams(window.location.search).get("count");
+    const minimalCount = countRaw ? Number.parseInt(countRaw, 10) : NaN;
+    const minimal = Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8;
+    const spawnCount = minimal ? minimalCount : FOREST_COUNT;
+
     // One tangent frame at the anchor; instances live in its local Z-up space.
     const group = new Group() as unknown as MapAnchor;
     const upDir = ellipsoidProjection
@@ -152,10 +162,13 @@ async function main(): Promise<void> {
     group.anchor = new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt);
     mapView.mapAnchors.add(group);
 
-    for (let i = 0; i < FOREST_COUNT; i++) {
+    for (let i = 0; i < spawnCount; i++) {
         const centre = centres[i % centres.length];
         const instance = i === 0 ? tree : tree.instantiate();
-        if (i === 0) {
+        if (minimal) {
+            // 确定性横排：间距 9m，朝向 0，等比 1——只留下"树的数量"这一个变量
+            instance.position.set((i - (spawnCount - 1) / 2) * 9, -60, 0);
+        } else if (i === 0) {
             // 0 号实例钉到林缘对照位（?src=1 时与源树成一条东西向对照线）
             instance.position.set(SOURCE_PAIR_X, -44, 0);
         } else {

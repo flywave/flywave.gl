@@ -97,6 +97,11 @@ export interface ExampleMapOptions {
      */
     keepThemeLights?: boolean;
     /** Create {@link MapControls} bound to the view. @default true */
+    /** 原生 MSAA 开关（默认 true，与 MapView 一致）。alpha 裁剪植被场景建议
+     *  关闭原生 MSAA 并改用后处理 AA（SMAA）：MSAA+alphaTest 会禁用 early-z，
+     *  满屏叶卡叠层时填充成本可涨 8 倍。关闭后场景 pass 单采样——HZB 遮挡
+     *  剔除也因此可用（WebGPU 不能采样多采样深度）。 */
+    enableNativeWebglAntialias?: boolean;
     controls?: boolean;
     /**
      * Controls overlay variant: `"full"` (zoom input + screenshot button),
@@ -201,6 +206,9 @@ export async function createExampleMap(
         enableStatistics: true,
         theme: options.themeObject ?? options.theme
     };
+    if (options.enableNativeWebglAntialias !== undefined) {
+        mapViewOptions.enableNativeWebglAntialias = options.enableNativeWebglAntialias;
+    }
     if (options.maxZoomLevel !== undefined) {
         mapViewOptions.maxZoomLevel = options.maxZoomLevel;
     }
