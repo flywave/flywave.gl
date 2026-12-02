@@ -1,0 +1,57 @@
+{
+    "name": "@flywave/flywave-nanite-tools",
+    "version": "0.0.1",
+    "description": "Offline Nanite virtual-geometry asset pipeline for flywave.gl (UE FMeshSimplifier core): GLB -> cluster-LOD DAG assets consumed by flywave-mapview's nanite runtime",
+    "main": "lib/index.js",
+    "types": "lib/index.d.ts",
+    "exports": {
+        ".": {
+            "import": "./lib/index.js",
+            "types": "./lib/index.d.ts"
+        },
+        "./*": {
+            "import": "./lib/*.js",
+            "types": "./lib/*.d.ts"
+        }
+    },
+    "bin": {
+        "flywave-nanite-tools": "./bin/flywave-nanite-tools.mjs"
+    },
+    "scripts": {
+        "build:simplifier": "./build.sh"
+    },
+    "repository": {
+        "type": "git",
+        "url": "https://github.com/flywave/flywave.gl.git",
+        "directory": "@flywave/flywave-nanite-tools"
+    },
+    "author": {
+        "name": "flywave.gl contributors",
+        "url": "https://flywave.net"
+    },
+    "license": "Apache-2.0",
+    "keywords": [
+        "flywave.gl",
+        "nanite",
+        "virtual-geometry",
+        "cluster-lod",
+        "mesh-simplification"
+    ],
+    "files": [
+        "src",
+        "lib",
+        "bin",
+        "native"
+    ],
+    "dependencies": {
+        "jpeg-js": "^0.4.4",
+        "pngjs": "^7.0.0"
+    },
+    "devDependencies": {
+        "@types/node": "catalog:",
+        "@types/pngjs": "^7.0.0",
+        "cross-env": "catalog:",
+        "typescript": "catalog:"
+    },
+    "private": true
+}

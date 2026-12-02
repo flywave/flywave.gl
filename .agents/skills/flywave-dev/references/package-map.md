@@ -17,7 +17,7 @@
 | **flywave-fetch** | Node 侧 fetch 垫片（支持 `file:` / cwd 相对路径）——**仅供测试** | `FetchFunction`；双入口 index.ts（node）/index.web.ts |
 | **flywave-geoutils** | 坐标/投影/瓦片键/包围盒数学 | `GeoCoordinates`/`GeoBox`/`GeoPolygon`、`MercatorProjection`/`TransverseMercatorProjection`/`SphericalEarthProjection` 等 `Projection` 族、`TileKey`（莫顿码四叉树地址）/`TileKeyUtils`/`WebMercatorTilingScheme`/`PolarTilingScheme`/`QuadTree`、`OrientedBox3`（DecodedTile.boundingBox 的类型）、`FrustumTester` |
 | **flywave-geometry** | 三角化、裁剪、瓦片网格构建、细分、BVH | `TileGeometryBuilder` 族、`triangulate`/`triangulateWithEarcut`、`weilerAthertonClip`、`cdt`（约束 Delaunay）、`wrapPolygon`（跨反经线）、`TerrainAdaptedSubdivisionModifier`、BVH `HybridBuilder`（拾取加速） |
-| **flywave-materials** | TSL 节点材质：瓦片填充/线/图标/点/大气地表 | `MapMeshMaterials`（`MapMeshBasicMaterial`/`MapMeshDepthMaterial` + fading/extrusion/shadow mixin）、`SolidLineMaterial`（虚线帽/接头）、`VisualBatchMaterial`、`IconMaterial`、`EdgeMaterial`、`CirclePointsMaterial`（SDF 圆点）、`GroundAtmosphereMaterial`/`SkyAtmosphereMaterial`、`DisplacementMap`。⚠️ 多数文件 `@ts-nocheck` |
+| **flywave-materials** | TSL 节点材质：瓦片填充/线/图标/点/大气地表/引擎自有标准材质 | `FlywaveStandardMaterial`（引擎自有 `MeshStandardNodeMaterial`：SSAO 因子乘最终光照 + MASK 的 mip 覆盖率 alphaTest，glTF 管线默认材质；`AoStandardMaterial` 为兼容别名）、`MapMeshMaterials`（`MapMeshBasicMaterial`/`MapMeshDepthMaterial` + fading/extrusion/shadow mixin）、`SolidLineMaterial`（虚线帽/接头）、`VisualBatchMaterial`、`IconMaterial`、`EdgeMaterial`、`CirclePointsMaterial`（SDF 圆点）、`GroundAtmosphereMaterial`/`SkyAtmosphereMaterial`、`DisplacementMap`。⚠️ 多数文件 `@ts-nocheck` |
 | **flywave-lines** | 粗线三角化 + 高精度（RTE 免抖）线/点对象 | `createLineGeometry`/`LineGroup`、`triangulateLine`（宽度→圆帽点数）、`HighPrecisionLine`/`HighPrecisionUtils` |
 | **flywave-text-canvas** | SDF 文字：字形图集、排版（含 RTL/阿拉伯）、文字缓冲 | `TextCanvas`（`measure`/buffer 生成）、`FontCatalog`、`TextStyle`（`FontUnit/FontStyle/VerticalAlignment/...`）、`TextBufferObject`、`TypesettingUtils`/`UnicodeUtils`；`TextMaterials` 是 `@ts-nocheck` |
 | **flywave-datasource-protocol** | 主线程/Worker 共享协议：主题样式模型、Expr、DecodedTile、Worker 消息 | 见下节展开 |
@@ -69,7 +69,7 @@
 
 | 包 | 能力 | 详见 |
 |---|---|---|
-| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体 | `api-surface.md`（API 面）、`architecture.md`（因果链） |
+| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体；`composing/nanite/` 是 Nanite 运行时（`NaniteLoader` 资源加载 → `NaniteMesh` 场景对象；`NaniteSystem` 场景级总管理 + 页调度；`NaniteRenderer` GPU 割/间接绘制；`NaniteCapabilities` 原子能力探测） | `api-surface.md`（API 面）、`architecture.md`（因果链） |
 
 ## 中间层（数据源 / 控件 / 模型）
 

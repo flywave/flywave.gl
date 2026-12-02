@@ -1,0 +1,11 @@
+{
+    "extends": "../../tsconfig.json",
+    "compilerOptions": {
+        "rootDir": "./src",
+        "outDir": "./lib",
+        "composite": false,
+        "declaration": false
+    },
+    "exclude": ["node_modules", "native", "lib"],
+    "include": ["src/**/*.ts"]
+}

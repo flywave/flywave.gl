@@ -57,6 +57,9 @@ import {
     MapRenderingManager
 } from "./composing";
 import { installCoalescedUniformUploads } from "./composing/CoalescedUniformBackend";
+import type { NaniteMesh } from "./composing/nanite/NaniteMesh";
+import { NaniteRenderer } from "./composing/nanite/NaniteRenderer";
+import { NaniteSystem } from "./composing/nanite/NaniteSystem";
 import type { IFogLightDef } from "./composing/vrm/ViewRenderTypes";
 import { ConcurrentDecoderFacade } from "./ConcurrentDecoderFacade";
 import { ConcurrentTilerFacade } from "./ConcurrentTilerFacade";
@@ -995,6 +998,7 @@ export class MapView extends EventDispatcher {
     private readonly m_overlaySceneRoot = new THREE.Object3D();
 
     private readonly m_mapAnchors: MapAnchors = new MapAnchors();
+    private m_naniteSystem?: NaniteSystem;
 
     private readonly m_maxGeometryHeight: number = 0;
     private readonly m_minGeometryHeight: number = 0;
@@ -4558,6 +4562,44 @@ export class MapView extends EventDispatcher {
     /**
      * Renders the current frame.
      */
+    /**
+     * Runs the Nanite cut/streaming pass for this frame. Instances are collected
+     * from the scene graph (`isNaniteMesh`); the system/renderer pair is created
+     * lazily once the WebGPU renderer exists.
+     */
+    private updateNaniteInstances(): void {
+        if (!this.m_renderer) {
+            return;
+        }
+        if (!this.m_naniteSystem) {
+            this.m_naniteSystem = new NaniteSystem(this.m_renderer as WebGPURenderer);
+            this.m_naniteSystem.attachBackend(new NaniteRenderer());
+        }
+        const instances: NaniteMesh[] = [];
+        this.m_scene.traverse(object => {
+            if ((object as NaniteMesh).isNaniteMesh === true) {
+                instances.push(object as NaniteMesh);
+            }
+        });
+        const viewRenderManager = this.mapRenderingManager.viewRenderManager;
+        const depthTexture = viewRenderManager?.getDepthTexture?.() ?? null;
+        const renderCamera = viewRenderManager?.renderCamera;
+        this.m_naniteSystem.setOcclusionSource(
+            depthTexture && renderCamera
+                ? { depthTexture, projection: renderCamera.projectionMatrix }
+                : null
+        );
+        if (instances.length === 0) {
+            return;
+        }
+        this.m_naniteSystem.update(instances, {
+            renderer: this.m_renderer as WebGPURenderer,
+            scene: this.m_scene,
+            camera: this.m_rteCamera,
+            frustum: this.m_visibleTiles.frustum
+        });
+    }
+
     private render(frameStartTime: number): void {
         if (this.m_drawing) {
             return;
@@ -4746,6 +4788,8 @@ export class MapView extends EventDispatcher {
             (this.m_pointOfView ?? this.camera).position,
             camera.matrixWorldInverse
         );
+        this.updateNaniteInstances();
+
         this.mapRenderingManager.render(
             this.m_renderer,
             this.m_scene,

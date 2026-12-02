@@ -319,7 +319,12 @@ async function applyGlobeLightingRule(mapView: MapView, options: ExampleMapOptio
         return;
     }
     // getTheme() awaits the theme load; patchTheme throws before it.
-    await mapView.getTheme();
+    const theme = await mapView.getTheme();
+    // 无大气就没有太阳光：atmosphere 关闭的地球保留主题灯光，否则场景全黑
+    // （enabled 省略时默认开启，走清灯光分支）
+    if (theme.atmosphere?.enabled === false) {
+        return;
+    }
     mapView.patchTheme({ lights: [] });
     mapView.update();
 }

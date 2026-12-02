@@ -11,3 +11,4 @@ export {
     type IReflectiveParams
 } from "./MapRenderingManager";
 export { createSurfaceMaterial, REFLECTION_PRESETS, type ReflectionPresetName } from "./reflective";
+export * from "./nanite";

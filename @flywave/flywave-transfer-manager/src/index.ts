@@ -8,4 +8,5 @@
  * @packageDocumentation
  */
 
+export * from "./AssetManager";
 export * from "./TransferManager";

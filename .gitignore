@@ -22,3 +22,4 @@ test-dist
 # 超大测试模型（159MB 松树 / 29MB sponza）只留本地，不入库
 @flywave/flywave-examples/resources/pine_tree_01_web.glb
 @flywave/flywave-examples/resources/sponza/
+@flywave/flywave-examples/resources/nanite/

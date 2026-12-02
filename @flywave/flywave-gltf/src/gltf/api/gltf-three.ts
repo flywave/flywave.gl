@@ -4,7 +4,7 @@ import {
     createGaussianSplatPlaceholder,
     startGaussianSplatPlaceholders
 } from "./gaussian-splat-mesh";
-import { AoStandardMaterial } from "@flywave/flywave-materials";
+import { FlywaveStandardMaterial } from "@flywave/flywave-materials";
 import {
     type Camera,
     type InstancedBufferAttribute,
@@ -231,22 +231,35 @@ function createDefaultMaterial(
     gltfMaterial: GLTFMaterialPostprocessed,
     textureMap: Map<string, Texture>
 ): MeshStandardNodeMaterial {
-    // AoStandardMaterial extends MeshStandardNodeMaterial and multiplies an
-    // ambient-occlusion factor onto the INDIRECT (IBL) term only — the direct
-    // sun stays untouched (post-processing AO wrongly darkens sunlit faces).
-    // With `aoFactorNode` unset (the default) it behaves IDENTICALLY to
-    // MeshStandardNodeMaterial; hosts opt in per view by traversing the
-    // loaded scene and assigning the VRM's ssaoFactorTextureNode.
-    const material = new AoStandardMaterial({
+    // glTF 2.0 规范:MASK 未指定 alphaCutoff 时默认 0.5(兜底 0 = 永不
+    // 裁剪,半透明边缘像素全部漏出 → 植被叶片黑边)
+    const alphaTest = gltfMaterial.alphaCutoff ?? (gltfMaterial.alphaMode === "MASK" ? 0.5 : 0);
+    // Masked (alpha-tested) content keeps its coverage at distance when the
+    // material can fade the cutoff with the sampled mip level; give it the
+    // base color texture + UV channel it needs (see FlywaveStandardMaterial).
+    const baseColorInfo = gltfMaterial.pbrMetallicRoughness?.baseColorTexture;
+    const baseColorTexture = baseColorInfo
+        ? textureMap.get(baseColorInfo.texture.id)
+        : undefined;
+    // FlywaveStandardMaterial extends MeshStandardNodeMaterial and applies the
+    // engine's per-pixel SSAO factor to the final lit output (sky/background
+    // pixels never pass through a material, so they are exempt by construction).
+    const material = new FlywaveStandardMaterial({
         name: gltfMaterial.name || "",
         side: gltfMaterial.doubleSided ? DoubleSide : FrontSide,
         transparent: gltfMaterial.alphaMode === "BLEND",
-        // glTF 2.0 规范:MASK 未指定 alphaCutoff 时默认 0.5(兜底 0 = 永不
-        // 裁剪,半透明边缘像素全部漏出 → 植被叶片黑边)
-        alphaTest: gltfMaterial.alphaCutoff ?? (gltfMaterial.alphaMode === "MASK" ? 0.5 : 0),
+        alphaTest,
         depthWrite: gltfMaterial.alphaMode !== "BLEND",
         roughness: 1.0,
-        metalness: 1.0
+        metalness: 1.0,
+        ...(gltfMaterial.alphaMode === "MASK" && baseColorTexture
+            ? {
+                  alphaCoverage: {
+                      texture: baseColorTexture,
+                      uvChannel: baseColorInfo?.texCoord ?? 0
+                  }
+              }
+            : {})
     });
 
     applyPbrProperties(gltfMaterial, material, textureMap);
@@ -359,10 +372,16 @@ function applyOcclusionProperties(
     if (!gltfMaterial.occlusionTexture) return;
 
     const tex = textureMap.get(gltfMaterial.occlusionTexture.texture.id);
-    if (tex) {
-        material.aoMap = withTexCoordChannel(tex, gltfMaterial.occlusionTexture.texCoord);
-        material.aoMapIntensity = gltfMaterial.occlusionTexture.strength ?? 1.0;
-    }
+    if (!tex) return;
+
+    // A 1x1 occlusion image is an exporter placeholder (commonly a solid black
+    // texel). Used as `aoMap` it multiplies the whole indirect term by zero and
+    // the model renders as a black silhouette; treat it as "no occlusion".
+    const image = tex.image as { width?: number; height?: number } | null | undefined;
+    if ((image?.width ?? 0) <= 1 && (image?.height ?? 0) <= 1) return;
+
+    material.aoMap = withTexCoordChannel(tex, gltfMaterial.occlusionTexture.texCoord);
+    material.aoMapIntensity = gltfMaterial.occlusionTexture.strength ?? 1.0;
 }
 
 // Mesh processing

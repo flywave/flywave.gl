@@ -44,6 +44,7 @@ export {
 export {
     AoStandardMaterial,
     EdgeMaterial,
+    FlywaveStandardMaterial,
     MapMeshBasicMaterial,
     MapMeshStandardMaterial,
     SolidLineMaterial

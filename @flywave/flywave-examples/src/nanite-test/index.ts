@@ -1,0 +1,303 @@
+/* Copyright (C) 2025 flywave.gl contributors */
+
+/**
+ * Nanite runtime test: a real tree asset built as a Nanite resource is
+ * instanced as a clustered forest (500 trees in six random clumps) so
+ * shared-asset behavior, page streaming, GPU cluster cut, CPU instance culling
+ * and indirect drawing can be observed. Automation hook: `window.naniteTest`
+ * (mapView + loader + root instance).
+ */
+
+import {
+    type MapAnchor,
+    ArcGISTileProvider,
+    ellipsoidProjection,
+    GeoCoordinates,
+    NaniteLoader,
+    setNaniteDebugFlags
+} from "@flywave/flywave.gl";
+import { Group, Vector3 } from "three/webgpu";
+
+import { createExampleMap, demoTerrain, logExampleInfo } from "../common";
+
+/** Flat open-water site (same bench area as gltf-ao-tree). */
+const ANCHOR = { lat: 37.4, lng: 123.8, alt: 2 };
+
+/** Forest composition: total instances, random clumps and clump field radius (m).
+ * 林分参数按"真实感"约束：树冠 ~13m 直径，株距应 ~8-15m——500 棵在半径 180m
+ * 的场地里分 8 丛，丛内散布 28-55m，树冠相接但不再互相穿模（旧参数 6 丛/110m
+ * 半径/散布 16-36m = 每丛 83 棵完全重叠，林内视角被树冠汤糊死）。 */
+const FOREST_COUNT = 500;
+const FOREST_CLUSTERS = 8;
+const FOREST_RADIUS = 180;
+
+/** `?src=1` 对照线基点：0 号 nanite 实例在 (X, -44)，源树在 (X-22/-44, -44)，株距 22m。
+ * 放在新林场（半径 180）的西缘外，从林内看是独立的 1:1 对照树。 */
+const SOURCE_PAIR_X = -210;
+
+/** Resource URL override: `?url=/nanite/truck.nanite.json` for a smoke test. */
+/** 误差目标（像素）：`?err=2` 起始，运行中 [ / ] 键 ±0.5 实时调——直接换算成割集三角形预算 */
+const ERROR_TARGET_FROM_URL = (() => {
+    const raw = new URLSearchParams(window.location.search).get("err");
+    const value = raw ? Number.parseFloat(raw) : 1;
+    return Number.isFinite(value) && value > 0 ? value : 1;
+})();
+
+const RESOURCE_URL =
+    new URLSearchParams(window.location.search).get("url") ?? "/nanite/hornbeam.nanite.json";
+
+function createStatusOverlay(): HTMLDivElement {
+    const status = document.createElement("div");
+    status.style.cssText = [
+        "position:absolute",
+        "top:8px",
+        "left:8px",
+        "z-index:10",
+        "color:#fff",
+        "font:12px/1.5 monospace",
+        "background:rgba(0,0,0,0.65)",
+        "padding:8px 10px",
+        "border-radius:4px",
+        "white-space:pre",
+        "pointer-events:none"
+    ].join(";");
+    document.body.appendChild(status);
+    return status;
+}
+
+async function main(): Promise<void> {
+    // 诊断开关（消元测试）：?nohzb=1 跳过 HZB 重建、?nocompact=1 跳过索引压实
+    {
+        const params = new URLSearchParams(window.location.search);
+        setNaniteDebugFlags({
+            skipHzb: params.get("nohzb") === "1",
+            skipCompact: params.get("nocompact") === "1"
+        });
+    }
+    const canvas = document.getElementById("mapCanvas") as HTMLCanvasElement;
+    const { mapView } = await createExampleMap(canvas, {
+        // Globe-projected base map + atmosphere (same baseline as the other
+        // 3D benches); the flat tilezen theme renders nothing on the globe.
+        themeObject: {
+            extends: "resources/tilezen_base_globe.json",
+            // 固定灯光：atmo=0 时大气太阳不存在，PBR 树模型会全黑
+            // （同 data-occlusion-test 的固定台架灯光）
+            lights: [
+                { type: "ambient", name: "ambientLight", color: "#ffffff", intensity: 0.6 },
+                {
+                    type: "directional",
+                    name: "sunLight",
+                    color: "#ffffff",
+                    intensity: 1.1,
+                    direction: { x: 0.5, y: 0.8, z: 1 }
+                }
+            ],
+            atmosphere: {
+                enabled: new URLSearchParams(window.location.search).get("atmo") !== "0",
+                sunTime: new Date().setHours(11, 0, 0, 0)
+            },
+            // TAA 使场景 pass 单采样：HZB 遮挡剔除要能 textureLoad 深度纹理——
+            // WebGPU 多采样深度附件既不能拷贝也不能采样（引擎 depth 类特性
+            // 统一走这条规则，nanite 的 HZB 同理）。MSAA 下 HZB 读到全 0。
+            postEffects: { antialiasing: "taa" }
+        },
+        lookAt: {
+            target: { ...ANCHOR, alt: ANCHOR.alt + 2 },
+            // 林场半径 180m：18.0 一屏装下整片（旧的 18.6 是按 110m 林场取的）
+            zoomLevel: 18.0,
+            tilt: 58,
+            heading: 200
+        }
+    });
+    logExampleInfo("nanite-test", mapView);
+
+    // Terrain + elevation tiles: `?ground=1` 显式开启；默认纯树测试（地面/影像全部
+    // 不建，drawcall 与三角形预算完全归 nanite）
+    if (new URLSearchParams(window.location.search).get("ground") === "1") {
+        const terrain = demoTerrain();
+        terrain.enableCameraCollision = false;
+        mapView.setElevationSource(terrain);
+        terrain.addWebTileDataSource(new ArcGISTileProvider({ minDataLevel: 0, maxDataLevel: 18 }));
+    }
+
+    const loader = new NaniteLoader();
+    const tree = await loader.load(RESOURCE_URL);
+    const boundsMin = tree.asset.meta.boundsMin;
+    const boundsMax = tree.asset.meta.boundsMax;
+    const size = new Vector3(
+        boundsMax[0] - boundsMin[0],
+        boundsMax[1] - boundsMin[1],
+        boundsMax[2] - boundsMin[2]
+    );
+
+    // Random clumps: cluster centres inside FOREST_RADIUS, triangular jitter
+    // within each clump so the forest reads as patches with clearings.
+    const centres: Array<{ x: number; y: number; spread: number }> = [];
+    for (let i = 0; i < FOREST_CLUSTERS; i++) {
+        const angle = Math.random() * Math.PI * 2;
+        const radius = Math.sqrt(Math.random()) * FOREST_RADIUS;
+        centres.push({
+            x: Math.cos(angle) * radius,
+            y: Math.sin(angle) * radius,
+            spread: 28 + Math.random() * 27
+        });
+    }
+
+    // One tangent frame at the anchor; instances live in its local Z-up space.
+    const group = new Group() as unknown as MapAnchor;
+    const upDir = ellipsoidProjection
+        .projectPoint(new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt), new Vector3())
+        .normalize();
+    group.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), upDir);
+    group.anchor = new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt);
+    mapView.mapAnchors.add(group);
+
+    for (let i = 0; i < FOREST_COUNT; i++) {
+        const centre = centres[i % centres.length];
+        const instance = i === 0 ? tree : tree.instantiate();
+        if (i === 0) {
+            // 0 号实例钉到林缘对照位（?src=1 时与源树成一条东西向对照线）
+            instance.position.set(SOURCE_PAIR_X, -44, 0);
+        } else {
+            instance.position.set(
+                centre.x + (Math.random() + Math.random() - 1) * centre.spread,
+                centre.y + (Math.random() + Math.random() - 1) * centre.spread,
+                0
+            );
+            instance.rotation.z = Math.random() * Math.PI * 2;
+            instance.scale.setScalar(0.8 + Math.random() * 0.45);
+        }
+        group.add(instance);
+    }
+
+    // `?src=1`：原始 GLB 对照树（引擎 glTF 管线，Y-up 自动转正），原尺寸
+    // 无旋转，与 0 号 nanite 实例（x=-120,y=-44）排成东西向对照线——
+    // 同锚点同光照，直接 A/B 形体与细节差异。
+    if (new URLSearchParams(window.location.search).get("src") === "1") {
+        try {
+            const { loadGLTF, GLTFLoader, createThreeSceneFromGLTF, postProcessGLTF } =
+                await import("@flywave/flywave.gl");
+            const gltf = await loadGLTF("/nanite/hornbeam_field02.glb", GLTFLoader);
+            const { scene: sourceTree } = createThreeSceneFromGLTF(postProcessGLTF(gltf));
+            for (const dx of [-22, -44]) {
+                const clone = sourceTree.clone(true);
+                clone.position.set(SOURCE_PAIR_X + dx, -44, 0);
+                group.add(clone);
+            }
+        } catch (error) {
+            console.error("source tree load failed", error);
+        }
+    }
+
+    // The engine renders on demand: keep requesting frames so base tiles and
+    // Nanite page streaming keep progressing while the test is open.
+    const tick = (): void => {
+        // Schedule first: a throwing update must not kill the loop (that made
+        // the tree flash once and then the canvas went black).
+        requestAnimationFrame(tick);
+        try {
+            mapView.update();
+        } catch (error) {
+            console.error("nanite-test frame failed", error);
+        }
+    };
+    requestAnimationFrame(tick);
+
+    const status = createStatusOverlay();
+    const nanite = (mapView as unknown as {
+        m_naniteSystem?: {
+            errorTargetPx: number;
+            rasterizer: "hardware" | "software";
+            m_backend?: { stats: { instances: number; visible: number; submitted: number } };
+        }
+    });
+    let errorTargetPx = ERROR_TARGET_FROM_URL;
+    // 只在系统首次可用与按键变化时应用——不每帧强刷（否则外部/自动化设值会被覆盖）
+    let errorTargetApplied = false;
+    const applyErrorTarget = (): void => {
+        if (nanite.m_naniteSystem && !errorTargetApplied) {
+            errorTargetApplied = true;
+            nanite.m_naniteSystem.errorTargetPx = errorTargetPx;
+        }
+    };
+    window.addEventListener("keydown", (event) => {
+        if (event.key === "[" || event.key === "]") {
+            errorTargetPx = Math.min(8, Math.max(0.25, errorTargetPx + (event.key === "]" ? 0.5 : -0.5)));
+            errorTargetApplied = false;
+            applyErrorTarget();
+            event.preventDefault();
+        }
+    });
+    const updateStatus = (): void => {
+        applyErrorTarget();
+        const meta = tree.asset.meta;
+        const sys = nanite.m_naniteSystem;
+        const backend = sys?.m_backend;
+        status.textContent = [
+            `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
+            `pages ${tree.asset.loadedPages}/${tree.asset.totalPages}`,
+            `textures ${meta.textures.length} / instances ${group.children.length}`,
+            `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
+            `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`
+        ].join("\n");
+        requestAnimationFrame(updateStatus);
+    };
+    updateStatus();
+
+    // `?red=1`：批处理段换纯红基础节点材质（隔离 FlywaveStandard 材质层的二分开关）
+    if (new URLSearchParams(window.location.search).get("red") === "1") {
+        void (async () => {
+            const { MeshBasicNodeMaterial } = await import("three/webgpu");
+            const wait = () => new Promise(r => setTimeout(r, 300));
+            for (let i = 0; i < 40; i++) {
+                await wait();
+                const asset = tree.asset;
+                const sys = (mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: {
+                            m_batched?: WeakMap<object, Array<{ segments: { material: unknown }[] }>>;
+                        };
+                    };
+                }).m_naniteSystem;
+                const batched = sys?.m_backend?.m_batched.get(asset);
+                if (!batched) continue;
+                let hit = false;
+                {
+                    for (const chunk of batched) {
+                        for (const seg of chunk.segments) {
+                            const prev = seg.material as unknown as {
+                                positionNode?: unknown;
+                                normalNode?: unknown;
+                                uvNode?: unknown;
+                            };
+                            const red = new MeshBasicNodeMaterial() as unknown as {
+                                name: string;
+                                positionNode?: unknown;
+                                normalNode?: unknown;
+                                uvNode?: unknown;
+                            };
+                            red.name = "nanite-red-probe";
+                            red.positionNode = prev.positionNode;
+                            red.normalNode = prev.normalNode;
+                            red.uvNode = prev.uvNode;
+                            seg.material = red;
+                            hit = true;
+                        }
+                    }
+                }
+                if (hit) break;
+            }
+        })();
+    }
+
+    Object.assign(window, { naniteTest: { mapView, loader, tree, group } });
+}
+
+void main().catch((error: unknown) => {
+    console.error("nanite-test failed", error);
+    const status = document.createElement("div");
+    status.style.cssText =
+        "position:absolute;top:8px;left:8px;z-index:10;color:#f88;font:12px monospace;background:rgba(0,0,0,.8);padding:8px";
+    status.textContent = `nanite-test failed: ${String(error)}`;
+    document.body.appendChild(status);
+});
