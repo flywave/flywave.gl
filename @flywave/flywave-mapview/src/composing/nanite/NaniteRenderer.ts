@@ -872,9 +872,13 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 顶点共享主段的 attribute，材质与主 pass 相同（colorWrite=false 只进 CSM）。
      */
     private getShadowGeometry(asset: NaniteAsset): BufferGeometry {
+        // 阴影并入割集管线：镜像割产出选中簇集（asset.shadowClusters），阴影
+        // 画割选内容（粗细随割自适应）；镜像未运行（null）退化为最粗一级。
+        // revision 变化才重建索引（镜像割低频运行）。
         const existing = this.m_shadowGeometries.get(asset);
-        if (existing) {
-            return existing;
+        const revision = asset.shadowClustersRevision;
+        if (existing && existing.userData.shadowRevision === revision && existing.userData.shadowReady === true) {
+            return existing.geometry;
         }
         const resource = asset.resource;
         const attributes = this.getAttributes(asset);
@@ -883,10 +887,14 @@ export class NaniteRenderer implements NaniteRenderBackend {
             const mip = resource.clusterMisc(cluster)[0];
             if (mip > maxMip) maxMip = mip;
         }
+        const cutSet = asset.shadowClusters;
         const indices: number[] = [];
         for (let cluster = 0; cluster < resource.clusterCount; cluster++) {
-            if (resource.clusterMisc(cluster)[0] !== maxMip) {
-                continue; // 只要最粗一级
+            if (cutSet ? !cutSet.has(cluster) : resource.clusterMisc(cluster)[0] !== maxMip) {
+                continue;
+            }
+            if (!resource.isPageLoaded(resource.clusterPageOf(cluster))) {
+                continue;
             }
             const range = resource.clusterRange(cluster);
             const slots = resource.clusterIndices(cluster);
@@ -895,7 +903,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 indices.push(base + slots[i]);
             }
         }
-        const geometry = new BufferGeometry();
+        const geometry = existing ? existing.geometry : new BufferGeometry();
         geometry.setAttribute("position", attributes.position);
         geometry.setAttribute("normal", attributes.normal);
         if (attributes.uv) {
@@ -906,6 +914,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
             new Vector3(...asset.meta.boundsMin),
             new Vector3(...asset.meta.boundsMax)
         ).getBoundingSphere(new Sphere());
+        geometry.userData.shadowRevision = revision;
+        geometry.userData.shadowReady = indices.length > 0;
         this.m_shadowGeometries.set(asset, geometry);
         return geometry;
     }

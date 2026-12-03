@@ -10,7 +10,7 @@
  * adding/removing an anchor is the only lifecycle operation needed.
  */
 
-import { Matrix4, Vector3 } from "three/webgpu";
+import { Matrix4, Vector2, Vector3 } from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import type { OcclusionSource } from "./NaniteCutPipeline";
@@ -62,6 +62,7 @@ export class NaniteSystem {
     private static readonly PAGE_STALE_FRAMES = 90;
     private readonly m_scratchMat = new Matrix4();
     private readonly m_scratchCam = new Vector3();
+    private readonly m_scratchSize = new Vector2();
 
     constructor(renderer: WebGPURenderer) {
         this.capabilities = detectNaniteCapabilities(renderer);
@@ -124,11 +125,13 @@ export class NaniteSystem {
             return;
         }
         this.m_frameIndex++;
-        this.evictIfNeeded(instances);
+        // 镜像割必须先于淘汰：位姿变化时淘汰若用 stale 的 selected 集，会把
+        // 新位姿需要的页先杀掉（加载/淘汰抖动 → drawn 崩零，实机抓过）。
         if (instances.length > 0 && this.m_pageByteBudget > 0) {
             // 镜像割只在配置了预算时有意义（它的产出 = 页级 LRU 与流式优先序）
             this.mirrorCuts(instances, frame);
         }
+        this.evictIfNeeded(instances);
         if (instances.length > 0) {
             this.schedulePages(instances, frame);
             this.m_backend?.update(instances, frame);
@@ -358,9 +361,19 @@ export class NaniteSystem {
             }
         }
         const selected = new Set<number>();
+        const selectedClusters = new Set<number>();
         const wanted = new Set<number>();
         const visited = new Set<number>();
+        let pageLastUsed = this.m_pageLastUsed.get(asset);
+        if (!pageLastUsed) {
+            pageLastUsed = new Map();
+            this.m_pageLastUsed.set(asset, pageLastUsed);
+        }
         const stack: number[] = resource.rootClusters.slice();
+        // UE 流式需求发现：GPU 割在组部分加载（unresolved）时画父簇停止——
+        // 那是绘制状态；镜像割必须越过该前沿继续探测（否则没人申请未加载页，
+        // 系统永久停在粗态）。因此：已加载簇按误差决定是否下探，未加载簇记入
+        // wanted（需求）并刷新其 lastUsed（前沿即使用中，防页级 LRU 抖动）。
         while (stack.length > 0) {
             const c = stack.pop() as number;
             if (visited.has(c)) {
@@ -368,10 +381,6 @@ export class NaniteSystem {
             }
             visited.add(c);
             const page = pageOf(c);
-            if (!loaded(c)) {
-                wanted.add(page);
-                continue;
-            }
             const sphere = resource.clusterLodBounds(c);
             const dx = sphere[0] - camLocal.x;
             const dy = sphere[1] - camLocal.y;
@@ -379,11 +388,20 @@ export class NaniteSystem {
             const distance = Math.max(Math.hypot(dx, dy, dz) - sphere[3], 1);
             const errPx = (resource.clusterLodError(c) * k) / distance;
             const genGroup = resource.clusterGeneratingGroup(c);
-            const unresolved = genGroup >= 0 && resident[genGroup] < span[genGroup];
-            if (errPx <= errorTargetPx || genGroup < 0 || unresolved) {
-                selected.add(page);
+            if (!loaded(c)) {
+                wanted.add(page);
+                pageLastUsed.set(page, this.m_frameIndex);
                 continue;
             }
+            pageLastUsed.set(page, this.m_frameIndex);
+            if (errPx <= errorTargetPx || genGroup < 0) {
+                // 真正解析：本簇即绘制内容，不再下探
+                selected.add(page);
+                selectedClusters.add(c);
+                continue;
+            }
+            // 需要更细：下探。子簇未加载的记 wanted，GPU 侧由 unresolved 门控
+            // 画父簇渐进显示。
             const children = resource.groupChildren(genGroup);
             for (let i = 0; i < children.length; i++) {
                 const child = children[i] as number;
@@ -393,21 +411,17 @@ export class NaniteSystem {
             }
         }
         // LRU 回填 + 流式优先序
-        let pageLastUsed = this.m_pageLastUsed.get(asset);
-        if (!pageLastUsed) {
-            pageLastUsed = new Map();
-            this.m_pageLastUsed.set(asset, pageLastUsed);
-        }
         for (const page of selected) {
             pageLastUsed.set(page, this.m_frameIndex);
         }
         asset.streamingOrder = [...wanted].sort((a, b) => a - b);
         this.m_lastSelected.set(asset, selected);
+        // 阴影并入割集管线：镜像割的选中簇集 = 阴影代理的绘制内容（粗细随割）
+        asset.shadowClusters = selectedClusters;
+        asset.shadowClustersRevision++;
     }
 
     private readonly m_lastSelected = new WeakMap<NaniteAsset, Set<number>>();
-
-    private readonly m_scratchSize = { width: 0, height: 0 };
 
     private viewportHeight(frame: NaniteFrameState): number {
         frame.renderer.getSize(this.m_scratchSize);
