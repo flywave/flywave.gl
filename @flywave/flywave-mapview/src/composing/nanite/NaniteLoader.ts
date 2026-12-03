@@ -87,6 +87,11 @@ export class NaniteAsset {
     get isComplete(): boolean {
         return this.resource.isComplete;
     }
+    /**
+     * 流式优先序（页号升序）。由调度方的需求信号（CPU 镜像割的 wanted 页）写入；
+     * null = 无信号，按最低未加载页顺序。
+     */
+    streamingOrder: number[] | null = null;
 
     /**
      * Decodes the next vertex page (coarse to fine). Concurrent calls share the
@@ -101,11 +106,24 @@ export class NaniteAsset {
             return this.m_loading;
         }
         const totalPages = this.m_pageFiles.length;
+        // 流式优先序：镜像割产出的 wanted 页优先（demand-driven），退化取最低
+        // 未加载页（粗到细兜底）。
         let pageIndex = -1;
-        for (let p = 0; p < totalPages; p++) {
-            if (!this.resource.isPageLoaded(p)) {
-                pageIndex = p;
-                break;
+        const order = this.streamingOrder;
+        if (order) {
+            for (const p of order) {
+                if (p >= 0 && p < totalPages && !this.resource.isPageLoaded(p)) {
+                    pageIndex = p;
+                    break;
+                }
+            }
+        }
+        if (pageIndex === -1) {
+            for (let p = 0; p < totalPages; p++) {
+                if (!this.resource.isPageLoaded(p)) {
+                    pageIndex = p;
+                    break;
+                }
             }
         }
         if (pageIndex === -1 || pageIndex >= totalPages) {

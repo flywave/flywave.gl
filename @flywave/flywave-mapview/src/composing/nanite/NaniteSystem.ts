@@ -10,7 +10,7 @@
  * adding/removing an anchor is the only lifecycle operation needed.
  */
 
-import { Vector3 } from "three/webgpu";
+import { Matrix4, Vector3 } from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import type { OcclusionSource } from "./NaniteCutPipeline";
@@ -51,8 +51,17 @@ export class NaniteSystem {
     private m_pageByteBudget = 0;
     /** Asset → last frame index it appeared in the visible instance list. */
     private readonly m_lastSeenFrame = new Map<NaniteAsset, number>();
+    /** Asset → per-page last-used frame index (CPU mirror cut, low frequency). */
+    private readonly m_pageLastUsed = new WeakMap<NaniteAsset, Map<number, number>>();
+    /** Asset → last frame the mirror cut ran on it. */
+    private readonly m_mirrorFrame = new WeakMap<NaniteAsset, number>();
     private m_frameIndex = 0;
     private m_disposed = false;
+    /** CPU 镜像割的运行间隔（帧）与页陈旧阈值。 */
+    private static readonly MIRROR_INTERVAL = 30;
+    private static readonly PAGE_STALE_FRAMES = 90;
+    private readonly m_scratchMat = new Matrix4();
+    private readonly m_scratchCam = new Vector3();
 
     constructor(renderer: WebGPURenderer) {
         this.capabilities = detectNaniteCapabilities(renderer);
@@ -88,10 +97,12 @@ export class NaniteSystem {
         return this.m_backend?.errorTargetPx ?? 1;
     }
     set errorTargetPx(value: number) {
+        this.m_errorTargetPx = value;
         if (this.m_backend) {
             this.m_backend.errorTargetPx = value;
         }
     }
+    private m_errorTargetPx = 1;
 
     attachBackend(backend: NaniteRenderBackend): void {
         if (this.m_backend && this.m_backend !== backend) {
@@ -114,6 +125,10 @@ export class NaniteSystem {
         }
         this.m_frameIndex++;
         this.evictIfNeeded(instances);
+        if (instances.length > 0 && this.m_pageByteBudget > 0) {
+            // 镜像割只在配置了预算时有意义（它的产出 = 页级 LRU 与流式优先序）
+            this.mirrorCuts(instances, frame);
+        }
         if (instances.length > 0) {
             this.schedulePages(instances, frame);
             this.m_backend?.update(instances, frame);
@@ -122,8 +137,7 @@ export class NaniteSystem {
 
     /** Bytes of live (decoded) vertex data for one asset. */
     private liveBytes(asset: NaniteAsset): number {
-        const stride = asset.resource.meta.hasUVs ? 32 : 24;
-        return asset.resource.arenaStats().usedVertices * stride;
+        return asset.resource.arenaStats().usedVertices * byteStride(asset);
     }
 
     /**
@@ -157,8 +171,8 @@ export class NaniteSystem {
             return;
         }
 
-        // Eviction candidates: assets absent from the visible set, oldest
-        // first. Evict whole assets until under budget.
+        // Eviction candidates, in order: ①整资产离开可见集（LRU 最老先）
+        // ②可见资产的页——页级 LRU（mirrorCuts 产出的 selected 之外且陈旧）。
         const absent = seenAssets
             .filter(([asset]) => !instances.some(mesh => mesh.asset === asset))
             .sort((a, b) => a[1] - b[1]);
@@ -175,9 +189,47 @@ export class NaniteSystem {
                 resource.freePage(p);
             }
             total -= bytes;
-            // Drop the recency entry: a re-appearance starts fresh (and the
-            // streaming scheduler re-loads its pages immediately).
             this.m_lastSeenFrame.delete(asset);
+            this.m_pageLastUsed.delete(asset);
+        }
+        if (total <= budget) {
+            return;
+        }
+        // 页级 LRU：可见资产内、不在当前 selected 集且 lastUsed 陈旧的页。
+        for (const mesh of instances) {
+            if (total <= budget) {
+                break;
+            }
+            const asset = mesh.asset;
+            const stride = byteStride(asset);
+            const resource = asset.resource;
+            const pageLastUsed = this.m_pageLastUsed.get(asset);
+            const selected = this.m_lastSelected.get(asset);
+            if (!pageLastUsed) {
+                continue;
+            }
+            const stale: number[] = [];
+            for (let p = 0; p < resource.totalPages; p++) {
+                if (!resource.isPageLoaded(p)) {
+                    continue;
+                }
+                if (selected && selected.has(p)) {
+                    continue;
+                }
+                const used = pageLastUsed.get(p) ?? 0;
+                if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
+                    stale.push(p);
+                }
+            }
+            stale.sort((a, b) => (pageLastUsed.get(a) ?? 0) - (pageLastUsed.get(b) ?? 0));
+            for (const p of stale) {
+                if (total <= budget) {
+                    break;
+                }
+                const pageBytes = resource.pageVertexSpan(p) * stride;
+                resource.freePage(p);
+                total -= pageBytes;
+            }
         }
     }
 
@@ -227,6 +279,141 @@ export class NaniteSystem {
         }
     }
 
+    /**
+     * CPU 镜像割（UE StreamingManager 的需求信号，低频运行）：按 GPU 割同构的
+     * 谓词遍历资产层级，产出每资产 ①selectedPages（本帧被画簇的页 → LRU 回填）
+     * ②wantedPages（未加载但遍历可达的页 → 流式优先序）。粗粒度近似：同资产
+     * 多实例取最大缩放合并成一次割。
+     */
+    private mirrorCuts(instances: NaniteMesh[], frame: NaniteFrameState): void {
+        const byAsset = new Map<NaniteAsset, NaniteMesh[]>();
+        for (const mesh of instances) {
+            const list = byAsset.get(mesh.asset);
+            if (list) {
+                list.push(mesh);
+            } else {
+                byAsset.set(mesh.asset, [mesh]);
+            }
+        }
+        for (const [asset, meshes] of byAsset) {
+            const last = this.m_mirrorFrame.get(asset) ?? -1;
+            if (this.m_frameIndex - last < NaniteSystem.MIRROR_INTERVAL) {
+                continue;
+            }
+            this.m_mirrorFrame.set(asset, this.m_frameIndex);
+            const mesh = meshes[0];
+            const viewportHeight = this.viewportHeight(frame);
+            if (viewportHeight <= 0) {
+                continue;
+            }
+            let maxScale = 1;
+            for (const m of meshes) {
+                const e = m.matrixWorld.elements;
+                maxScale = Math.max(
+                    maxScale,
+                    Math.hypot(e[0], e[1], e[2]),
+                    Math.hypot(e[4], e[5], e[6]),
+                    Math.hypot(e[8], e[9], e[10])
+                );
+            }
+            const k =
+                (viewportHeight / (2 * Math.tan((((frame.camera as { fov?: number }).fov ?? 60) * Math.PI) / 360))) *
+                maxScale;
+            this.m_scratchCam.copy(frame.camera.position).applyMatrix4(this.m_scratchMat.copy(mesh.matrixWorld).invert());
+            this.runMirrorCut(asset, this.m_scratchCam, k, viewportHeight, this.m_errorTargetPx);
+        }
+    }
+
+    /**
+     * 与 GPU 割同构的 CPU 遍历：簇可画 = 页已加载 ∧（errPx≤target ∨ 无生成组 ∨
+     * 组部分加载）；下探 = errPx>target ∧ 有生成组 ∧ 组有已加载子簇。未加载但
+     * 可达 → wantedPages（流式按此优先）；可画 → selectedPages（LRU 回填）。
+     */
+    private runMirrorCut(
+        asset: NaniteAsset,
+        camLocal: Vector3,
+        k: number,
+        viewportHeight: number,
+        errorTargetPx: number
+    ): void {
+        const resource = asset.resource;
+        const n = resource.clusterCount;
+        const bitmap = resource.pageBitmap;
+        const pageOf = (c: number): number => resource.clusterPageOf(c);
+        const loaded = (c: number): boolean => {
+            const page = pageOf(c);
+            return (bitmap[page >>> 5] & (1 << (page & 31))) !== 0;
+        };
+        // 每组 resident/span（与 refreshAvailability 同口径）
+        const groups = resource.groupCount;
+        const resident = new Uint32Array(groups);
+        const span = new Uint32Array(groups);
+        for (let c = 0; c < n; c++) {
+            const consumer = resource.clusterConsumerGroup(c);
+            if (consumer >= 0) {
+                span[consumer] += 1;
+                if (loaded(c)) {
+                    resident[consumer] += 1;
+                }
+            }
+        }
+        const selected = new Set<number>();
+        const wanted = new Set<number>();
+        const visited = new Set<number>();
+        const stack: number[] = resource.rootClusters.slice();
+        while (stack.length > 0) {
+            const c = stack.pop() as number;
+            if (visited.has(c)) {
+                continue;
+            }
+            visited.add(c);
+            const page = pageOf(c);
+            if (!loaded(c)) {
+                wanted.add(page);
+                continue;
+            }
+            const sphere = resource.clusterLodBounds(c);
+            const dx = sphere[0] - camLocal.x;
+            const dy = sphere[1] - camLocal.y;
+            const dz = sphere[2] - camLocal.z;
+            const distance = Math.max(Math.hypot(dx, dy, dz) - sphere[3], 1);
+            const errPx = (resource.clusterLodError(c) * k) / distance;
+            const genGroup = resource.clusterGeneratingGroup(c);
+            const unresolved = genGroup >= 0 && resident[genGroup] < span[genGroup];
+            if (errPx <= errorTargetPx || genGroup < 0 || unresolved) {
+                selected.add(page);
+                continue;
+            }
+            const children = resource.groupChildren(genGroup);
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i] as number;
+                if (!visited.has(child)) {
+                    stack.push(child);
+                }
+            }
+        }
+        // LRU 回填 + 流式优先序
+        let pageLastUsed = this.m_pageLastUsed.get(asset);
+        if (!pageLastUsed) {
+            pageLastUsed = new Map();
+            this.m_pageLastUsed.set(asset, pageLastUsed);
+        }
+        for (const page of selected) {
+            pageLastUsed.set(page, this.m_frameIndex);
+        }
+        asset.streamingOrder = [...wanted].sort((a, b) => a - b);
+        this.m_lastSelected.set(asset, selected);
+    }
+
+    private readonly m_lastSelected = new WeakMap<NaniteAsset, Set<number>>();
+
+    private readonly m_scratchSize = { width: 0, height: 0 };
+
+    private viewportHeight(frame: NaniteFrameState): number {
+        frame.renderer.getSize(this.m_scratchSize);
+        return this.m_scratchSize.height;
+    }
+
     /** Solid angle of the instance bounds as seen from the camera (RTE frame). */
     private importanceOf(mesh: NaniteMesh, frame: NaniteFrameState): number {
         const m = mesh.matrixWorld.elements;
@@ -259,4 +446,9 @@ export class NaniteSystem {
         this.m_backend?.dispose();
         this.m_backend = null;
     }
+}
+
+/** 每顶点字节数（position+normal 各 3 float，uv 2 float，WebGPU 4 字节/float）。 */
+function byteStride(asset: NaniteAsset): number {
+    return asset.resource.meta.hasUVs ? 32 : 24;
 }

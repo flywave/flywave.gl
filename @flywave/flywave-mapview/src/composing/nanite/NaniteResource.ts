@@ -424,6 +424,11 @@ export class NaniteResource {
         return this.m_clusterArenaBase[cluster];
     }
 
+    /** 该页占用的 arena 顶点槽数（未加载 = 0）。 */
+    pageVertexSpan(pageIndex: number): number {
+        return this.m_pageArena.get(pageIndex)?.count ?? 0;
+    }
+
     /** Arena occupancy stats (bytes across the three attribute streams). */
     arenaStats(): { capacityVertices: number; usedVertices: number } {
         return { capacityVertices: this.m_arena.capacity, usedVertices: this.m_arena.usedVertices };
