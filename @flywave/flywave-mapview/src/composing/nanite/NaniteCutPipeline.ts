@@ -297,6 +297,227 @@ export function buildGpuCutData(resource: NaniteResource): GpuCutData {
 
 type StorageNode = ReturnType<typeof storage>;
 
+/** HZB 一级的几何：格子边长、格子数、在 hzb 缓冲里的起始下标 */
+export interface HzbLevelShared {
+    tile: number;
+    w: number;
+    h: number;
+    base: number;
+}
+
+/**
+ * 跨 asset 共享的视口级割资源（每渲染器一份）：HZB 金字塔（深度来源、各级归约
+ * 内核、诊断计数）。它与"哪个 asset"无关，只与视图相关——逐 pipeline 自带时，
+ * N 资产场景每帧重复 N×HZB_LEVELS 次全屏归约。
+ *
+ * 压实任务队列/拷贝内核不共享：拷贝内核要写各 pipeline 自己的 compact 缓冲，
+ * 共享队列无法用单内核按 pipeline 分账（那需要全局 compact = 阶段二全局管线）。
+ *
+ * 没有 pipeline 注入时退化：每个 GpuCutPipeline 自建一份，行为与旧版逐
+ * pipeline 资源完全一致。
+ */
+export class NaniteSharedCutResources {
+    /** HZB 金字塔缓冲：[(w,h,base)×LEVELS][各级格子 far 值]（重建时整体换内容） */
+    hzb: StorageNode;
+    /** 由上一帧场景深度归约出金字塔的内核，按级依次 submit（空 = 无深度来源） */
+    hzbKernels: ComputeNode[] = [];
+    /** HZB 诊断计数（跨 pipeline 聚合；单资产时与旧逐 pipeline 口径一致） */
+    readonly hzbDebugAttr = new StorageBufferAttribute(
+        new Uint32Array([0, 0, 0, 0x7f7fffff, 0, 0, 0, 0]) as unknown as number,
+        1
+    );
+    readonly hzbDebug: StorageNode;
+    readonly uDepthA = uniform(0);
+    readonly uDepthB = uniform(1);
+    readonly uSamples = uniform(1, 'int');
+    readonly uViewport = uniform(new Vector2(1, 1));
+    readonly uOcclusion = uniform(0);
+
+    private m_hzbKey = '';
+    /** HZB 缓冲随深度纹理重建时通知（各 pipeline 重建 main 内核以重绑共享缓冲） */
+    private readonly m_hzbRebuildListeners: Array<() => void> = [];
+    private m_lastOcclusion = false;
+
+    constructor() {
+        // main 内核绑定 HZB 缓冲，而 HZB 的尺寸随深度纹理而定：先建 1×1 占位，
+        // 深度来源就绪/变化时重建（setOcclusionSource → rebuildHzb）
+        this.rebuildHzb(null, 1, 1, 1);
+        this.hzbDebug = storage(this.hzbDebugAttr, 'uint', 8).toAtomic();
+    }
+
+    /** HZB 重建后需要重建 main 内核的 pipeline 注册回调（重绑共享 HZB 缓冲） */
+    onHzbRebuild(listener: () => void): void {
+        this.m_hzbRebuildListeners.push(listener);
+    }
+
+    /** 最近一帧是否启用了遮挡剔除 */
+    get occlusionActive(): boolean {
+        return this.m_lastOcclusion;
+    }
+
+    /**
+     * 设置 / 清除遮挡剔除的深度来源：纹理、采样数或尺寸变化时重建金字塔与
+     * 内核并广播 main 内核重建。返回是否启用遮挡剔除。
+     */
+    setOcclusionSource(renderer: ComputeRenderer, source: OcclusionSource | null): boolean {
+        if (!source) {
+            if (this.m_hzbKey !== 'none') {
+                this.m_hzbKey = 'none';
+                this.rebuildHzb(null, 1, 1, 1);
+            }
+            this.m_lastOcclusion = false;
+            this.uOcclusion.value = 0;
+            return false;
+        }
+        const tex = source.depthTexture;
+        const image = tex.image as { width: number; height: number } | undefined;
+        const width = image?.width ?? 0;
+        const height = image?.height ?? 0;
+        if (width === 0 || height === 0) {
+            this.m_lastOcclusion = false;
+            this.uOcclusion.value = 0;
+            return false;
+        }
+        const backend = (renderer as unknown as {
+            backend?: { utils?: { getTextureSampleData?(t: Texture): { primarySamples: number } } };
+        }).backend;
+        let samples = 1;
+        try {
+            samples = backend?.utils?.getTextureSampleData?.(tex)?.primarySamples ?? tex.samples ?? 1;
+        } catch {
+            samples = tex.samples ?? 1;
+        }
+        samples = Math.max(1, samples);
+        if (samples > 1 && this.m_hzbKey !== 'msaa-warned') {
+            // WebGPU 多采样深度附件不能采样：HZB 全 0（天空）→ 遮挡剔除静默失效
+            this.m_hzbKey = 'msaa-warned';
+            console.warn(
+                '[nanite] 深度纹理为多采样（samples=%d），无法被 compute 采样，遮挡剔除禁用——把场景 AA 配成 taa/smaa 单采样 pass',
+                samples
+            );
+        }
+        const key = `${width}x${height}x${samples}#${(tex as { id?: number }).id ?? ''}`;
+        if (key === this.m_hzbKey) {
+            const e = source.projection.elements;
+            this.uDepthA.value = e[10];
+            this.uDepthB.value = e[14];
+            this.m_lastOcclusion = true;
+            this.uOcclusion.value = 1;
+            return true;
+        }
+        this.m_hzbKey = key;
+        this.rebuildHzb(source, samples, width, height);
+        // 遮挡矩形的屏幕坐标换算用深度纹理尺寸（不是绘制缓冲尺寸）
+        this.uViewport.value.set(width, height);
+        this.m_lastOcclusion = true;
+        this.uOcclusion.value = 1;
+        return true;
+    }
+
+    /** 按绘制缓冲尺寸重建金字塔缓冲与各级归约内核；广播 main 内核重建 */
+    private rebuildHzb(depth: OcclusionSource | null, samples: number, width: number, height: number): void {
+        const levels = hzbLevels(width, height);
+        const top = levels[HZB_LEVELS - 1];
+        const floats = new Float32Array(top.base + top.w * top.h);
+        for (let l = 0; l < HZB_LEVELS; l++) {
+            floats[l * 3] = levels[l].w;
+            floats[l * 3 + 1] = levels[l].h;
+            floats[l * 3 + 2] = levels[l].base;
+        }
+        this.hzb = bufferOf(floats, 'float');
+        this.hzbKernels = [];
+        if (depth) {
+            const e = depth.projection.elements;
+            this.uDepthA.value = e[10];
+            this.uDepthB.value = e[14];
+            this.uSamples.value = samples;
+            this.hzbKernels.push(this.buildHzbBaseKernel(depth.depthTexture, width, height, levels[0]));
+            for (let l = 1; l < HZB_LEVELS; l++) {
+                this.hzbKernels.push(this.buildHzbReduceKernel(levels[l - 1], levels[l]));
+            }
+        }
+        for (const listener of this.m_hzbRebuildListeners) {
+            listener();
+        }
+    }
+
+    /** 派发 HZB 归约（每帧一次，跨 pipeline 共享；无深度来源时空操作） */
+    dispatchHzb(renderer: ComputeRenderer): void {
+        if (g_skipHzb) {
+            return;
+        }
+        for (const kernel of this.hzbKernels) renderer.compute(kernel);
+    }
+
+    /** 最细一级：每格 = 16×16 像素 × 全部 MSAA 采样点里最远表面的视轴距离 */
+    private buildHzbBaseKernel(
+        depthTexture: Texture,
+        width: number,
+        height: number,
+        level: HzbLevelShared
+    ): ComputeNode {
+        const hzb = this.hzb;
+        const uA = this.uDepthA;
+        const uB = this.uDepthB;
+        const uSamples = this.uSamples;
+        const tile = level.tile;
+        const t = instanceIndex;
+        const tx = int(t).mod(int(level.w));
+        const ty = int(t).div(int(level.w));
+        const debug = this.hzbDebug;
+        const centerTile = uint((level.h >> 1) * level.w + (level.w >> 1));
+        return Fn(() => {
+            const far = float(0).toVar();
+            Loop(tile * tile, ({ i }) => {
+                const px = tx.mul(int(tile)).add(i.mod(int(tile)));
+                const py = ty.mul(int(tile)).add(i.div(int(tile)));
+                If(px.lessThan(int(width)).and(py.lessThan(int(height))), () => {
+                    // three r187 的 textureLoad 直接吃整数纹素坐标；多重采样深度纹理第 3 参数 = 采样点
+                    Loop(uSamples, ({ i: s }) => {
+                        const d = textureLoad(depthTexture, ivec2(px, py), s);
+                        far.assign(max(far, uB.div(d.add(uA))));
+                    });
+                });
+            });
+            hzb.element(uint(level.base).add(t)).assign(far);
+            // 诊断出口：[0]=tile0 far（float bits）[1]=中心 tile far
+            // [2]=含树 tile 计数（跨帧累计）[3]=全屏最小 far（只降不升）
+            If(t.equal(uint(0)), () => {
+                atomicStore(debug.element(uint(0)), bitcast(far, "uint"));
+            });
+            If(t.equal(centerTile), () => {
+                atomicStore(debug.element(uint(1)), bitcast(far, "uint"));
+            });
+            If(far.lessThan(float(1e6)), () => {
+                atomicAdd(debug.element(uint(2)), uint(1));
+            });
+            atomicMin(debug.element(uint(3)), bitcast(far, "uint"));
+        })().compute(level.w * level.h);
+    }
+
+    /** 更粗一级：每格 = 上一级 2×2 个格子里的最大值 */
+    private buildHzbReduceKernel(parent: HzbLevelShared, level: HzbLevelShared): ComputeNode {
+        const hzb = this.hzb;
+        const t = instanceIndex;
+        const tx = int(t).mod(int(level.w));
+        const ty = int(t).div(int(level.w));
+        const parentBase = uint(parent.base);
+        return Fn(() => {
+            const far = float(0).toVar();
+            Loop(4, ({ i }) => {
+                const sx = tx.mul(int(2)).add(i.mod(int(2)));
+                const sy = ty.mul(int(2)).add(i.div(int(2)));
+                If(sx.lessThan(int(parent.w)).and(sy.lessThan(int(parent.h))), () => {
+                    far.assign(
+                        max(far, hzb.element(parentBase.add(uint(sy.mul(int(parent.w)).add(sx)))))
+                    );
+                });
+            });
+            hzb.element(uint(level.base).add(t)).assign(far);
+        })().compute(level.w * level.h);
+    }
+}
+
 /** 遮挡判定的预计算量（见 occlusionRect） */
 interface OcclusionRect {
     /** 簇球心的裁剪坐标（w = 视轴距离） */
@@ -396,13 +617,9 @@ export class GpuCutPipeline {
     private readonly m_uLoadedPages = uniform(1, 'uint');
     private readonly m_uPlanes = Array.from({ length: 6 }, () => uniform(new Vector4()));
 
-    // ---- 遮挡剔除（深度来源就绪后才创建）----
-    /**
-     * [(w, h, base) × HZB_LEVELS][最细一级]…[最粗一级]；每格 = 覆盖区内最远表面的视轴距离
-     * （见 hzbLevels）
-     */
-    private m_hzb: StorageNode | null = null;
-    private m_hzbKey = '';
+    // ---- 遮挡剔除：HZB 金字塔为视口级资源，跨 pipeline 共享（见
+    //      NaniteSharedCutResources）；本类仅保留诊断队列与 compact 等 per-asset 项 ----
+    private readonly m_shared: NaniteSharedCutResources;
     /** 视图指纹（见 updateInstances 缓存注释）：一致时跳过整条割管线 */
     private m_viewKey = '';
     /** 压实任务队列（发射期登记描述符，拷贝期大规模并行）：
@@ -414,22 +631,6 @@ export class GpuCutPipeline {
     private readonly m_runCount: StorageNode;
     private readonly m_runCountRead: StorageNode;
     private readonly m_compactCopyKernel: ComputeNode;
-    /** 由上一帧场景深度归约出金字塔的内核，按级依次 submit（空 = 无深度来源） */
-    private m_hzbKernels: ComputeNode[] = [];
-    /** HZB 基础层诊断（回读用，uint）：[0]=tile0 的 far（float bits）
-     *  [1]=中心 tile 的 far（float bits）[2]=含树 tile 计数（跨帧累计）
-     *  [3]=全屏最小 far（float bits，初始化为 FLT_MAX，只降不升） */
-    readonly hzbDebugAttr = new StorageBufferAttribute(
-        new Uint32Array([0, 0, 0, 0x7f7fffff, 0, 0, 0, 0]) as unknown as number,
-        1
-    );
-    private readonly m_hzbDebug: StorageNode;
-    private readonly m_uDepthA = uniform(0);
-    private readonly m_uDepthB = uniform(1);
-    private readonly m_uSamples = uniform(1, 'int');
-    private readonly m_uViewProj = uniform(new Matrix4());
-    private readonly m_uViewport = uniform(new Vector2(1, 1));
-    private readonly m_uOcclusion = uniform(0);
 
     private readonly m_resetKernel: ComputeNode;
     private m_mainKernel: ComputeNode;
@@ -439,6 +640,8 @@ export class GpuCutPipeline {
     private readonly m_rasterArgs: StorageNode;
     private readonly m_rasterArgsKernel: ComputeNode;
 
+    /** prepareInstances 成功帧的实例数（dispatchMain 按此精确派发） */
+    private m_activeInstanceCount = 0;
     private readonly m_stats: GpuCutStats = {
         cutClusters: 0,
         frustumClusters: 0,
@@ -449,7 +652,14 @@ export class GpuCutPipeline {
     private m_lastMask: Uint32Array | null = null;
     private m_readbackPending = false;
 
-    constructor(resource: NaniteResource, maxInstances = 64) {
+    constructor(
+        resource: NaniteResource,
+        maxInstances = 64,
+        shared?: NaniteSharedCutResources
+    ) {
+        // 共享视口资源先于一切内核构建（main 内核要绑共享 HZB 缓冲）；不注入时
+        // 自建一份 = 与旧版逐 pipeline 资源完全一致
+        this.m_shared = shared ?? new NaniteSharedCutResources();
         const maxInst = Math.max(1, Math.floor(maxInstances));
         const n = resource.clusterCount;
         const groups = resource.groupCount;
@@ -607,14 +817,15 @@ export class GpuCutPipeline {
         this.m_runQueue = storage(this.m_runQueueAttr, "uint", GpuCutPipeline.RUNS_MAX * 5);
         this.m_runCount = storage(this.m_runCountAttr, "uint", 4).toAtomic();
         this.m_runCountRead = storage(this.m_runCountAttr, "uint", 4);
-        this.m_hzbDebug = storage(this.hzbDebugAttr, "uint", 8).toAtomic();
         this.m_resetKernel = this.buildResetKernel();
         this.m_finalizeKernel = this.buildFinalizeKernel();
         this.m_rasterArgsKernel = this.buildRasterArgsKernel();
         this.m_compactCopyKernel = this.buildCompactCopyKernel();
-        // main 内核绑定 HZB 缓冲，而 HZB 的尺寸随深度纹理而定：先建一个 1×1 的占位，
-        // 深度来源就绪/变化时重建（见 setOcclusionSource）
-        this.rebuildHzb(null, 1, 1, 1);
+        // main 内核绑定【共享】HZB 缓冲，而 HZB 的尺寸随深度纹理而定：深度来源
+        // 就绪/变化时共享资源重建缓冲，此处注册重建回调重绑（NaniteSharedCutResources）
+        this.m_shared.onHzbRebuild(() => {
+            this.m_mainKernel = this.buildMainKernel();
+        });
         this.m_mainKernel = this.buildMainKernel();
     }
 
@@ -697,156 +908,6 @@ export class GpuCutPipeline {
         return max(length(center.sub(cam)).sub(radius), this.m_uNear);
     }
 
-    /**
-     * 按绘制缓冲尺寸重建金字塔缓冲、各级归约内核与 main 内核。
-     * 最细一级的归约内核直接绑定深度纹理对象（three 按纹理的多重采样数生成 WGSL 类型），
-     * 所以深度纹理或尺寸变化时也要重建——由 setOcclusionSource 用 key 判断。
-     */
-    private rebuildHzb(depth: OcclusionSource | null, samples: number, width: number, height: number): void {
-        const levels = hzbLevels(width, height);
-        const top = levels[HZB_LEVELS - 1];
-        const floats = new Float32Array(top.base + top.w * top.h);
-        for (let l = 0; l < HZB_LEVELS; l++) {
-            floats[l * 3] = levels[l].w;
-            floats[l * 3 + 1] = levels[l].h;
-            floats[l * 3 + 2] = levels[l].base;
-        }
-        this.m_hzb = bufferOf(floats, 'float');
-        this.m_hzbKernels = [];
-        if (depth) {
-            const e = depth.projection.elements;
-            this.m_uDepthA.value = e[10];
-            this.m_uDepthB.value = e[14];
-            this.m_uSamples.value = samples;
-            this.m_hzbKernels.push(
-                this.buildHzbBaseKernel(depth.depthTexture, width, height, levels[0])
-            );
-            for (let l = 1; l < HZB_LEVELS; l++) {
-                this.m_hzbKernels.push(this.buildHzbReduceKernel(levels[l - 1], levels[l]));
-            }
-        }
-        this.m_mainKernel = this.buildMainKernel();
-    }
-
-    /**
-     * 设置 / 清除遮挡剔除的深度来源。纹理对象、采样数或尺寸变化时重建金字塔与内核。
-     * 返回当前是否启用了遮挡剔除。
-     */
-    setOcclusionSource(renderer: ComputeRenderer, source: OcclusionSource | null): boolean {
-        if (!source) {
-            if (this.m_hzbKey !== 'none') {
-                this.m_hzbKey = 'none';
-                this.rebuildHzb(null, 1, 1, 1);
-            }
-            return false;
-        }
-        const tex = source.depthTexture;
-        const image = tex.image as { width: number; height: number } | undefined;
-        const width = image?.width ?? 0;
-        const height = image?.height ?? 0;
-        if (width === 0 || height === 0) return false;
-        // 多重采样数：优先问后端（three 自己的口径），退化到纹理对象上的 samples
-        const backend = (renderer as unknown as {
-            backend?: { utils?: { getTextureSampleData?(t: Texture): { primarySamples: number } } };
-        }).backend;
-        let samples = 1;
-        try {
-            samples = backend?.utils?.getTextureSampleData?.(tex)?.primarySamples ?? tex.samples ?? 1;
-        } catch {
-            samples = tex.samples ?? 1;
-        }
-        samples = Math.max(1, samples);
-        if (samples > 1 && this.m_hzbKey !== 'msaa-warned') {
-            // WebGPU 多采样深度附件不能采样：此时 HZB 全 0（天空）——遮挡剔除
-            // 静默失效。需要单采样场景 pass（如 antialiasing: "taa"）。
-            this.m_hzbKey = 'msaa-warned';
-            console.warn(
-                '[nanite] 深度纹理为多采样（samples=%d），无法被 compute 采样，遮挡剔除禁用——把场景 AA 配成 taa/smaa 单采样 pass',
-                samples
-            );
-        }
-        const key = `${width}x${height}x${samples}#${(tex as { id?: number }).id ?? ''}`;
-        if (key === this.m_hzbKey) {
-            // 同一张纹理：只刷新投影元素（近远裁剪面会变）
-            const e = source.projection.elements;
-            this.m_uDepthA.value = e[10];
-            this.m_uDepthB.value = e[14];
-            return true;
-        }
-        this.m_hzbKey = key;
-        this.rebuildHzb(source, samples, width, height);
-        return true;
-    }
-
-    /** 最细一级：每格 = 16×16 像素 × 全部 MSAA 采样点里最远表面的视轴距离 */
-    private buildHzbBaseKernel(
-        depthTexture: Texture,
-        width: number,
-        height: number,
-        level: HzbLevel
-    ): ComputeNode {
-        const hzb = this.m_hzb as StorageNode;
-        const uA = this.m_uDepthA;
-        const uB = this.m_uDepthB;
-        const uSamples = this.m_uSamples;
-        const tile = level.tile;
-        const t = instanceIndex;
-        const tx = int(t).mod(int(level.w));
-        const ty = int(t).div(int(level.w));
-        const debug = this.m_hzbDebug;
-        const centerTile = uint((level.h >> 1) * level.w + (level.w >> 1));
-        return Fn(() => {
-            const far = float(0).toVar();
-            Loop(tile * tile, ({ i }) => {
-                const px = tx.mul(int(tile)).add(i.mod(int(tile)));
-                const py = ty.mul(int(tile)).add(i.div(int(tile)));
-                If(px.lessThan(int(width)).and(py.lessThan(int(height))), () => {
-                    // three r187 的 textureLoad 直接吃整数纹素坐标；多重采样深度纹理第 3 参数 = 采样点
-                    Loop(uSamples, ({ i: s }) => {
-                        const d = textureLoad(depthTexture, ivec2(px, py), s);
-                        far.assign(max(far, uB.div(d.add(uA))));
-                    });
-                });
-            });
-            hzb.element(uint(level.base).add(t)).assign(far);
-            // 诊断出口：[0]=tile0 的 far（float bits）[1]=中心 tile 的 far（float bits）
-            // [2]=含树 tile 计数（far < 1e6，跨帧累计，回读两次取差值/帧）
-            If(t.equal(uint(0)), () => {
-                atomicStore(debug.element(uint(0)), bitcast(far, "uint"));
-            });
-            If(t.equal(centerTile), () => {
-                atomicStore(debug.element(uint(1)), bitcast(far, "uint"));
-            });
-            If(far.lessThan(float(1e6)), () => {
-                atomicAdd(debug.element(uint(2)), uint(1));
-            });
-            // [3]=全屏最小 far（float bits，正浮点单调）：画面任何处有树即掉到树距
-            atomicMin(debug.element(uint(3)), bitcast(far, "uint"));
-        })().compute(level.w * level.h);
-    }
-
-    /** 更粗一级：每格 = 上一级 2×2 个格子里的最大值 */
-    private buildHzbReduceKernel(parent: HzbLevel, level: HzbLevel): ComputeNode {
-        const hzb = this.m_hzb as StorageNode;
-        const t = instanceIndex;
-        const tx = int(t).mod(int(level.w));
-        const ty = int(t).div(int(level.w));
-        const parentBase = uint(parent.base);
-        return Fn(() => {
-            const far = float(0).toVar();
-            Loop(4, ({ i }) => {
-                const sx = tx.mul(int(2)).add(i.mod(int(2)));
-                const sy = ty.mul(int(2)).add(i.div(int(2)));
-                If(sx.lessThan(int(parent.w)).and(sy.lessThan(int(parent.h))), () => {
-                    far.assign(
-                        max(far, hzb.element(parentBase.add(uint(sy.mul(int(parent.w)).add(sx)))))
-                    );
-                });
-            });
-            hzb.element(uint(level.base).add(t)).assign(far);
-        })().compute(level.w * level.h);
-    }
-
     /** 实例表读取：inst 为实例下标节点，offset 为字段偏移（float 下标） */
     private instanceField(inst: Node, offset: number): Node {
         return this.m_instanceTable.element(inst.mul(uint(INSTANCE_STRIDE)).add(uint(offset)));
@@ -865,7 +926,7 @@ export class GpuCutPipeline {
         cam: Node,
         uvpRows: Node[]
     ): OcclusionRect {
-        const hzb = this.m_hzb as StorageNode;
+        const hzb = this.m_shared.hzb;
         const center4 = vec4(center, 1);
         const clip = vec4(
             dot(uvpRows[0], center4),
@@ -875,8 +936,8 @@ export class GpuCutPipeline {
         );
         const ndc = clip.xy.div(clip.w);
         // 深度纹理行 0 = 屏幕顶部
-        const sx = ndc.x.mul(0.5).add(0.5).mul(this.m_uViewport.x);
-        const sy = ndc.y.mul(-0.5).add(0.5).mul(this.m_uViewport.y);
+        const sx = ndc.x.mul(0.5).add(0.5).mul(this.m_shared.uViewport.x);
+        const sy = ndc.y.mul(-0.5).add(0.5).mul(this.m_shared.uViewport.y);
         const radiusPx = max(radius.mul(k).div(this.viewDistance(center, radius, cam)), float(1));
         const t = radiusPx.mul(2 / 3);
         let level = float(0);
@@ -911,7 +972,7 @@ export class GpuCutPipeline {
      * 一个角擦到整格是墙的 256px 格子就被剔）。
      */
     private hzbFarthest(rect: OcclusionRect): Node {
-        const hzb = this.m_hzb as StorageNode;
+        const hzb = this.m_shared.hzb;
         const farthest = float(0).toVar();
         // 按矩形实际格数循环（远处簇只有 1×1 格：1 次迭代而非固定 16 次）
         const dx = rect.x1.sub(rect.x0).add(int(1)).toVar();
@@ -945,6 +1006,7 @@ export class GpuCutPipeline {
         const instances = this.m_uInstances;
         const M = this.m_materialCount;
         const n = this.m_clusterCount;
+        const sharedDebug = this.m_shared.hzbDebug;
         return Fn(() => {
             const idx = instanceIndex;
             const inst = idx.div(uint(per));
@@ -957,12 +1019,14 @@ export class GpuCutPipeline {
                     atomicStore(mask.element(inst.mul(uint(n)).add(j)), uint(0));
                 });
             });
-            // 软光栅 args[3] = 本帧三角形总数，随割一起清零
+            // 软光栅 args[3] = 本帧三角形总数，随割一起清零；共享诊断 [6][7] 与
+            // 共享队列计数同样在此清零（幂等：多 pipeline 的 reset 都清一次无害，
+            // 但必须全部先于任何 main 派发——分阶段派发保证）
             If(inst.equal(uint(0)).and(j.equal(uint(0))), () => {
                 atomicStore(rasterArgs.element(uint(3)), uint(0));
                 atomicStore(this.m_runCount.element(uint(0)), uint(0));
-                atomicStore(this.m_hzbDebug.element(uint(6)), uint(0));
-                atomicStore(this.m_hzbDebug.element(uint(7)), uint(0));
+                atomicStore(sharedDebug.element(uint(6)), uint(0));
+                atomicStore(sharedDebug.element(uint(7)), uint(0));
             });
         })().computeKernel([64, 1, 1]);
     }
@@ -977,7 +1041,7 @@ export class GpuCutPipeline {
         const runCountRead = this.m_runCountRead;
         const out = this.m_compact;
         const u = this.m_uints;
-        const dbg = this.m_hzbDebug;
+        const dbg = this.m_shared.hzbDebug;
         return Fn(() => {
             const t = instanceIndex;
             const runId = t.div(uint(4));
@@ -1162,7 +1226,7 @@ export class GpuCutPipeline {
                         atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.frustumVisible));
                         const rect = this.occlusionRect(center, radius, k, cam, uvpRows);
                         const farthest = this.hzbFarthest(rect);
-                        const occluded = this.m_uOcclusion
+                        const occluded = this.m_shared.uOcclusion
                             .greaterThan(float(0.5))
                             .and(rect.tooBig.not())
                             .and(
@@ -1374,20 +1438,19 @@ export class GpuCutPipeline {
     // -------------------------------------------------------------------------
 
     /**
-     * 更新实例表并跑三段 compute（instance-major：一次 dispatch 覆盖全部实例）。
-     * 割在 RTE 帧里算：camera 是渲染相机（position≈0），models 是 RTE 世界矩阵。
-     *
-     * 视图缓存：割的全部输入（相机、实例矩阵、误差目标、页数、遮挡源、视口）
-     * 与上一帧一致时直接复用上帧的割集/压实/间接命令——静止视图下割的
-     * compute（reset+5 级 HZB+遍历+数百万索引压实）纯属重复劳动。
+     * 阶段一：CPU 实例表更新 + reset 派发（共享诊断清零也在本阶段，幂等）。
+     * 返回视图指纹是否变化——false 时后续阶段（HZB/main/copy/finalize）整段跳过。
+     * 分阶段的原因：共享 HZB 归约必须先于所有 pipeline 的 main（main 读 HZB），
+     * 而各 pipeline 的 reset 清共享计数必须先于所有 main（main 原子累加）——
+     * 单方法"reset→hzb→main"的旧顺序在多 pipeline 下会互相清掉对方的产出。
      */
-    updateInstances(
+    prepareInstances(
         renderer: ComputeRenderer,
         camera: Camera,
         models: Matrix4[],
         viewportHeight: number,
         occlusion: OcclusionSource | null = null
-    ): void {
+    ): boolean {
         const count = Math.min(models.length, this.maxInstances);
         // 页可用性派生必须在视图指纹早退之前：页加载只改 pageBitmap、不改视图指纹，
     // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
@@ -1415,9 +1478,10 @@ export class GpuCutPipeline {
         }
         const viewKey = `${h.toString(16)}:${count}`;
         if (viewKey === this.m_viewKey) {
-            return;
+            return false;
         }
         this.m_viewKey = viewKey;
+        this.m_activeInstanceCount = count;
         const n = this.m_clusterCount;
         const M = this.m_materialCount;
         const view = new Matrix4()
@@ -1428,13 +1492,8 @@ export class GpuCutPipeline {
             perspective.fov !== undefined
                 ? viewportHeight / (2 * Math.tan((0.5 * perspective.fov * Math.PI) / 180))
                 : 1;
-        const occlusionOn = occlusion !== null && this.setOcclusionSource(renderer, occlusion);
-        this.m_lastOcclusion = occlusionOn;
-        this.m_uOcclusion.value = occlusionOn ? 1 : 0;
-        if (occlusionOn && occlusion) {
-            const image = occlusion.depthTexture.image as { width: number; height: number };
-            this.m_uViewport.value.set(image.width, image.height);
-        }
+        // uOcclusion/uViewport 由共享资源在 setOcclusionSource 内自维护
+        const occlusionOn = occlusion !== null && this.m_shared.setOcclusionSource(renderer, occlusion);
 
         const data = this.m_instanceData;
         const viewModel = new Matrix4();
@@ -1505,25 +1564,50 @@ export class GpuCutPipeline {
 
         // dispatch 按实际实例数精确派发（computeKernel 节点允许 dispatchSize；
         // 单维 ≤65535，超出折 y 维，instanceIndex 线性展开等价平铺）
+        // 本阶段只派发 reset（清计数/mask/共享队列计数）；main 留给 dispatchMain
+        // ——共享 HZB 归约必须插在两者之间（main 读 HZB）
         const per = Math.max(n, M + 1);
         const wg = Math.ceil((count * per) / 64);
         const gx = Math.min(wg, 65535);
         const gy = Math.ceil(wg / 65535);
         renderer.compute(this.m_resetKernel, [gx, gy, 1]);
-        if (!g_skipHzb) {
-            for (const kernel of this.m_hzbKernels) renderer.compute(kernel);
-        }
-        // main 是层1种子并行遍历：每实例 SEED_CAP 个线程
+        return true;
+    }
+
+    /** 阶段三：main 派发（层1种子并行遍历，每实例 SEED_CAP 线程）。prepare=true 后调用。 */
+    dispatchMain(renderer: ComputeRenderer): void {
+        const count = Math.min(this.m_activeInstanceCount, this.maxInstances);
         const wgMain = Math.ceil((count * SEED_CAP) / 64);
         const mgy = Math.ceil(wgMain / 65535);
         renderer.compute(this.m_mainKernel, [Math.min(wgMain, 65535), mgy, 1]);
-        // 压实拷贝：独立大规模并行内核（每 run 4 线程）
+    }
+
+    /** 阶段四+五：压实拷贝（own 队列，每 run 4 线程）+ finalize（间接命令）。 */
+    dispatchCopyAndFinalize(renderer: ComputeRenderer): void {
         if (!g_skipCompact) {
             const wgCopy = Math.ceil((GpuCutPipeline.RUNS_MAX * 5) / 64);
             const cgy = Math.ceil(wgCopy / 65535);
             renderer.compute(this.m_compactCopyKernel, [Math.min(wgCopy, 65535), cgy, 1]);
         }
         renderer.compute(this.m_finalizeKernel);
+    }
+
+    /**
+     * 单 pipeline 兼容入口：三阶段顺序执行（reset → 共享 HZB → main → copy →
+     * finalize，与旧逐 pipeline 顺序一致）。
+     */
+    updateInstances(
+        renderer: ComputeRenderer,
+        camera: Camera,
+        models: Matrix4[],
+        viewportHeight: number,
+        occlusion: OcclusionSource | null = null
+    ): void {
+        if (this.prepareInstances(renderer, camera, models, viewportHeight, occlusion)) {
+            this.m_shared.dispatchHzb(renderer);
+            this.dispatchMain(renderer);
+            this.dispatchCopyAndFinalize(renderer);
+        }
     }
 
     /** 单实例兼容入口（旧调用方/本仓图元） */
@@ -1537,11 +1621,9 @@ export class GpuCutPipeline {
         this.updateInstances(renderer, camera, [model], viewportHeight, occlusion);
     }
 
-    private m_lastOcclusion = false;
-
-    /** 最近一帧是否启用了遮挡剔除 */
+    /** 最近一帧是否启用了遮挡剔除（委托共享资源，跨 pipeline 一致） */
     get occlusionActive(): boolean {
-        return this.m_lastOcclusion;
+        return this.m_shared.occlusionActive;
     }
 
     /** 最近一帧喂给内核的相机局部位置（资源局部）与"距离 1 处像素/世界单位"（调试 / 验收用） */

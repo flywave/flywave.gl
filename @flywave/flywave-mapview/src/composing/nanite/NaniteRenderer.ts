@@ -56,6 +56,7 @@ import {
 
 import {
     GpuCutPipeline,
+    NaniteSharedCutResources,
     type ComputeRenderer,
     type OcclusionSource
 } from "./NaniteCutPipeline";
@@ -109,6 +110,15 @@ interface RendererWithBufferSize {
     getDrawingBufferSize(target: Vector2): Vector2;
 }
 
+/** 本帧已收集待分阶段派发的 (asset, pipeline, batch) 记录 */
+interface PendingBatch {
+    asset: NaniteAsset;
+    pipeline: GpuCutPipeline;
+    batch: PipelineBatch;
+    /** prepareInstances 的视图指纹是否变化（false=缓存命中，后续割阶段跳过） */
+    prepared: boolean;
+}
+
 /**
  * 首次 compute 前声明缓冲的最终用途（index / indirect）。必须在绑定 storage 之前，
  * 否则 WebGPU 按纯 storage 创建，后续 SetIndexBuffer 因缺 BufferUsage::Index 整帧失败。
@@ -152,6 +162,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private m_errorTargetPx = 1;
     private m_occlusion: OcclusionSource | null = null;
     private readonly m_viewport = new Vector2();
+    /** 跨 asset 共享的视口级割资源（HZB 金字塔等，见 NaniteSharedCutResources） */
+    private readonly m_sharedCut = new NaniteSharedCutResources();
+    /** 本帧分阶段派发的工作集（update 结束时清空） */
+    private readonly m_pending: PendingBatch[] = [];
 
     get errorTargetPx(): number {
         return this.m_errorTargetPx;
@@ -300,54 +314,81 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 pipeline.loadedPages = asset.loadedPages;
                 pipeline.setParams(this.m_errorTargetPx);
                 renderablesDeclare(pipeline, renderer);
-                pipeline.updateInstances(
+                // 阶段一：CPU 实例表 + reset。HZB/main/copy/finalize 在收集完所有
+                // asset 的 pipeline 后分阶段派发（共享 HZB 只归约一次、各 reset 的
+                // 共享计数清零必须先于一切 main）
+                const prepared = pipeline.prepareInstances(
                     renderer,
                     camera,
                     models,
                     viewportHeight,
                     this.m_occlusion
                 );
-                if (software) {
-                    // 割结果已在 counter/compact：软光栅消费它们写可见性缓冲
-                    const raster = this.getRaster(pipeline, asset);
-                    if (raster) {
-                        raster.raster({
-                            renderer: frame.renderer as WebGPURenderer,
-                            instanceCount: batch.meshes.length,
-                            viewProj: viewProjection,
-                            viewportWidth: this.m_viewport.x,
-                            viewportHeight: this.m_viewport.y,
-                            models: pipeline.modelsData
-                        });
-                        raster.addToScene(frame.scene);
-                        for (const mesh of raster.resolveMeshes) mesh.visible = true;
-                    }
-                    // BLEND 材质不进可见性缓冲（UE 语义：透明不在软光栅里）：
-                    // 硬件透明回退段点亮（resolve 是 opaque pass，透明段天然后画）
-                    const chunkSw = Math.floor(batch.entries[0].slot / this.m_maxInstances);
-                    const blendSeg = this.ensureBatchedChunk(
-                        asset,
-                        chunkSw,
-                        meshes[0].parent as Object3D,
-                        renderer,
-                        true
-                    );
-                    // 与硬件分支同款恒等化：positionNode 输出 RTE 世界坐标，anchor
-                    // 父链矩阵若再乘一次会把段送出屏幕
-                    blendSeg.root.matrix.copy(blendSeg.parent.matrixWorld).invert();
-                    blendSeg.root.matrixWorldNeedsUpdate = true;
-                    blendSeg.root.visible = true;
-                } else {
-                    // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮。
-                    // 阴影随段走：castShadow=true 让 shadow pass 复用同一条间接命令
-                    // 与打包索引（r187 把材质 positionNode 合并进阴影 override），
-                    // 无独立代理几何、无每帧 CPU 填充。
-                    const chunk = Math.floor(batch.entries[0].slot / this.m_maxInstances);
-                    const bseg = this.ensureBatchedChunk(asset, chunk, meshes[0].parent as Object3D, renderer);
-                    bseg.root.visible = true;
-                }
+                this.m_pending.push({ asset, pipeline, batch, prepared });
             }
         }
+
+        // 阶段二：共享 HZB 归约（跨 asset 每帧一次；无 pipeline 跑割则跳过）
+        let anyPrepared = false;
+        for (const p of this.m_pending) {
+            if (p.prepared) {
+                anyPrepared = true;
+                break;
+            }
+        }
+        if (anyPrepared) {
+            this.m_sharedCut.dispatchHzb(renderer);
+        }
+        // 阶段三+四：main → 压实拷贝 → finalize（缓存命中帧整段跳过，复用上帧割集）
+        for (const p of this.m_pending) {
+            if (p.prepared) {
+                p.pipeline.dispatchMain(renderer);
+                p.pipeline.dispatchCopyAndFinalize(renderer);
+            }
+        }
+        // 阶段五：消费割结果（软光栅读 compact——必须在 copy 之后）
+        for (const { asset, pipeline, batch } of this.m_pending) {
+            if (software) {
+                // 割结果已在 counter/compact：软光栅消费它们写可见性缓冲
+                const raster = this.getRaster(pipeline, asset);
+                if (raster) {
+                    raster.raster({
+                        renderer: frame.renderer as WebGPURenderer,
+                        instanceCount: batch.meshes.length,
+                        viewProj: viewProjection,
+                        viewportWidth: this.m_viewport.x,
+                        viewportHeight: this.m_viewport.y,
+                        models: pipeline.modelsData
+                    });
+                    raster.addToScene(frame.scene);
+                    for (const mesh of raster.resolveMeshes) mesh.visible = true;
+                }
+                // BLEND 材质不进可见性缓冲（UE 语义：透明不在软光栅里）：
+                // 硬件透明回退段点亮（resolve 是 opaque pass，透明段天然后画）
+                const chunkSw = Math.floor(batch.entries[0].slot / this.m_maxInstances);
+                const blendSeg = this.ensureBatchedChunk(
+                    asset,
+                    chunkSw,
+                    batch.meshes[0].parent as Object3D,
+                    renderer,
+                    true
+                );
+                // 与硬件分支同款恒等化：positionNode 输出 RTE 世界坐标，anchor
+                // 父链矩阵若再乘一次会把段送出屏幕
+                blendSeg.root.matrix.copy(blendSeg.parent.matrixWorld).invert();
+                blendSeg.root.matrixWorldNeedsUpdate = true;
+                blendSeg.root.visible = true;
+            } else {
+                // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮。
+                // 阴影随段走：castShadow=true 让 shadow pass 复用同一条间接命令
+                // 与打包索引（r187 把材质 positionNode 合并进阴影 override），
+                // 无独立代理几何、无每帧 CPU 填充。
+                const chunk = Math.floor(batch.entries[0].slot / this.m_maxInstances);
+                const bseg = this.ensureBatchedChunk(asset, chunk, batch.meshes[0].parent as Object3D, renderer);
+                bseg.root.visible = true;
+            }
+        }
+        this.m_pending.length = 0;
     }
 
     /** Drops per-instance renderables of a mesh. */
@@ -620,6 +661,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
     /**
      * 每 asset 的割管线池：一个管线容纳 m_maxInstances 个实例的割状态，超过
      * 容量时按分块追加管线（compact 缓冲按实例分段，单缓冲受 WebGPU 绑定上限约束）。
+     * 所有管线注入同一份共享视口资源（HZB 跨 asset 每帧只归约一次）。
      */
     private getPipeline(asset: NaniteAsset, chunk = 0): GpuCutPipeline {
         let pool = this.m_pipelines.get(asset);
@@ -628,7 +670,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.m_pipelines.set(asset, pool);
         }
         while (pool.length <= chunk) {
-            const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances);
+            const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_sharedCut);
             pipeline.setParams(this.m_errorTargetPx);
             pool.push(pipeline);
         }
