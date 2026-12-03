@@ -16,7 +16,7 @@ import {
     NaniteLoader,
     setNaniteDebugFlags
 } from "@flywave/flywave.gl";
-import { Group, Vector3 } from "three/webgpu";
+import { Group, Vector3, type Mesh } from "three/webgpu";
 
 import { createExampleMap, demoTerrain, logExampleInfo } from "../common";
 
@@ -63,6 +63,44 @@ function createStatusOverlay(): HTMLDivElement {
     ].join(";");
     document.body.appendChild(status);
     return status;
+}
+
+// 常驻错误收集器（模块首行执行，零漏采）：console + onerror + unhandledrejection
+// （three/WebGPU 管线错误常走未处理 rejection）+ GPU uncapturederror。
+// 调试铁律：先读 __pageErrors 再判任何现象；错误数同时显示在状态面板。
+(window as unknown as { __pageErrors: string[] }).__pageErrors = [];
+{
+    const bag = (window as unknown as { __pageErrors: string[] }).__pageErrors;
+    const push = (tag: string, args: unknown[]): void => {
+        if (bag.length < 200) {
+            bag.push(
+                `${tag}: ${args.map(a => String(a)).join(" ").slice(0, 400)}`
+            );
+        }
+    };
+    const origError = console.error.bind(console);
+    const origWarn = console.warn.bind(console);
+    console.error = (...args: unknown[]) => {
+        push("E", args);
+        origError(...args);
+    };
+    console.warn = (...args: unknown[]) => {
+        push("W", args);
+        origWarn(...args);
+    };
+    window.addEventListener("error", ev =>
+        push("onerror", [ev.message ?? ev.error ?? ev])
+    );
+    window.addEventListener("unhandledrejection", ev =>
+        push("rejection", [ev.reason instanceof Error ? ev.reason.stack : ev.reason])
+    );
+    navigator.gpu?.requestAdapter().then(adapter =>
+        adapter?.requestDevice().then(device =>
+            device.addEventListener("uncapturederror", ev =>
+                push("gpu", [(ev as unknown as { error: unknown }).error])
+            )
+        )
+    );
 }
 
 async function main(): Promise<void> {
@@ -118,6 +156,20 @@ async function main(): Promise<void> {
     });
     logExampleInfo("nanite-test", mapView);
 
+    // three 渲染器自建 GPU device：把 uncapturederror 钩到真设备上（adapter 级
+    // 的 requestDevice 是另一个 device，钩不到渲染器的错误）
+    {
+        const device = (
+            (mapView.renderer as unknown as {
+                backend?: { device?: EventTarget };
+            }).backend?.device
+        ) ?? null;
+        const bag = (window as unknown as { __pageErrors: string[] }).__pageErrors;
+        device?.addEventListener("uncapturederror", ev =>
+            bag.push(`gpu: ${String((ev as unknown as { error: unknown }).error).slice(0, 400)}`)
+        );
+    }
+
     // Terrain + elevation tiles: `?ground=1` 显式开启；默认纯树测试（地面/影像全部
     // 不建，drawcall 与三角形预算完全归 nanite）
     if (params.get("ground") === "1") {
@@ -129,6 +181,25 @@ async function main(): Promise<void> {
 
     const loader = new NaniteLoader();
     const tree = await loader.load(RESOURCE_URL);
+    // `?blend=1`：叶材质改成 BLEND（运行时验证台架——软光栅透明回退路径。
+    // 必须在首帧渲染前改：resolve/批处理材质都按 meta.alphaMode 一次性构建）
+    if (params.get("blend") === "1") {
+        for (const mat of tree.asset.meta.materials) {
+            mat.alphaMode = "BLEND";
+        }
+    }
+    // `?sw=1`：软光栅路径（系统+后端首帧惰性创建，与 mem 旋钮同样重试等待）
+    if (params.get("sw") === "1") {
+        const applySoftware = (): void => {
+            const sys = (mapView as unknown as { m_naniteSystem?: { rasterizer: "hardware" | "software" } }).m_naniteSystem;
+            if (sys) {
+                sys.rasterizer = "software";
+            } else {
+                setTimeout(applySoftware, 200);
+            }
+        };
+        applySoftware();
+    }
     const boundsMin = tree.asset.meta.boundsMin;
     const boundsMax = tree.asset.meta.boundsMax;
     const size = new Vector3(
@@ -263,12 +334,17 @@ async function main(): Promise<void> {
         const meta = tree.asset.meta;
         const sys = nanite.m_naniteSystem;
         const backend = sys?.m_backend;
+        const pageErrors = (window as unknown as { __pageErrors: string[] }).__pageErrors;
+        const errorLine = pageErrors.length > 0
+            ? `⚠ errors ${pageErrors.length}（最新: ${pageErrors[pageErrors.length - 1].slice(0, 120)}）`
+            : "errors 0";
         status.textContent = [
             `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
             `pages ${tree.asset.loadedPages}/${tree.asset.totalPages}`,
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
-            `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`
+            `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
+            errorLine
         ].join("\n");
         requestAnimationFrame(updateStatus);
     };
@@ -316,6 +392,83 @@ async function main(): Promise<void> {
                     }
                 }
                 if (hit) break;
+            }
+        })();
+    }
+
+    // `?depthprobe=<v>`：resolve 材质深度输出替换为常数——深度 convention 的
+    // 消元诊断（0.9/0.1 两点可判定深度缓冲方向与地形深度区间）
+    const depthProbe = params.get("depthprobe");
+    if (depthProbe !== null) {
+        void (async () => {
+            const { float } = await import("three/tsl");
+            const wait = () => new Promise(r => setTimeout(r, 300));
+            for (let i = 0; i < 60; i++) {
+                await wait();
+                const sys = (mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
+                    };
+                }).m_naniteSystem;
+                const rasters = sys?.m_backend?.m_rasterList;
+                if (!rasters || rasters.length === 0) {
+                    continue;
+                }
+                const v = float(parseFloat(depthProbe));
+                let n = 0;
+                for (const r of rasters) {
+                    for (const mesh of r.resolveMeshes) {
+                        const mat = mesh.material as unknown as {
+                            depthNode?: unknown;
+                            depthTest: boolean;
+                            needsUpdate: boolean;
+                        };
+                        mat.depthNode = v;
+                        mat.depthTest = true;
+                        mat.needsUpdate = true;
+                        n++;
+                    }
+                }
+                if (n > 0) {
+                    console.info(`depthprobe=${depthProbe} applied to ${n} resolve materials`);
+                    return;
+                }
+            }
+        })();
+    }
+    // `?resolveflat=1`：resolve colorNode 换纯红（去掉 payload/Discard 依赖）——
+    // 隔离 depthNode 的 storage 读取是否在深度输出路径生效（红树现形=读取正常）
+    if (params.get("resolveflat") === "1") {
+        void (async () => {
+            const { vec4 } = await import("three/tsl");
+            const wait = () => new Promise(r => setTimeout(r, 300));
+            for (let i = 0; i < 60; i++) {
+                await wait();
+                const sys = (mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
+                    };
+                }).m_naniteSystem;
+                const rasters = sys?.m_backend?.m_rasterList;
+                if (!rasters || rasters.length === 0) {
+                    continue;
+                }
+                let n = 0;
+                for (const r of rasters) {
+                    for (const mesh of r.resolveMeshes) {
+                        const mat = mesh.material as unknown as {
+                            colorNode?: unknown;
+                            needsUpdate: boolean;
+                        };
+                        mat.colorNode = vec4(1, 0, 0, 1);
+                        mat.needsUpdate = true;
+                        n++;
+                    }
+                }
+                if (n > 0) {
+                    console.info(`resolveflat applied to ${n} resolve materials`);
+                    return;
+                }
             }
         })();
     }

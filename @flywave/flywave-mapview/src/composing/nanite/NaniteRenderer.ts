@@ -123,6 +123,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_batched = new WeakMap<NaniteAsset, BatchedSegments[]>();
     /** 已创建批处理段的 asset 列表（WeakMap 不可遍历，帧首隐藏用） */
     private readonly m_batchedAssets: NaniteAsset[] = [];
+    /** 软光栅模式下 BLEND 材质的硬件透明回退段（透明不进可见性缓冲，UE 语义） */
+    private readonly m_blendBatched = new WeakMap<NaniteAsset, BatchedSegments[]>();
+    private readonly m_blendBatchedAssets: NaniteAsset[] = [];
     /** 每 pipeline 的批处理材质（positionNode 按顶点取实例矩阵） */
     private readonly m_batchedMaterials = new WeakMap<GpuCutPipeline, Material[]>();
     private readonly m_attributes = new WeakMap<NaniteAsset, AttributeSet>();
@@ -236,11 +239,16 @@ export class NaniteRenderer implements NaniteRenderBackend {
 
         // 视锥外/超出容量的实例不画：先把已建好的段隐藏，命中者再显示。
         // （segment.frustumCulled = false，隐藏必须显式做，否则上一帧的间接命令会继续画。）
-        for (const asset of this.m_batchedAssets) {
-            const batched = this.m_batched.get(asset);
-            if (batched) {
-                for (const chunk of batched) {
-                    if (chunk) chunk.root.visible = false;
+        for (const [cache, assets] of [
+            [this.m_batched, this.m_batchedAssets],
+            [this.m_blendBatched, this.m_blendBatchedAssets]
+        ] as const) {
+            for (const asset of assets) {
+                const batched = cache.get(asset);
+                if (batched) {
+                    for (const chunk of batched) {
+                        if (chunk) chunk.root.visible = false;
+                    }
                 }
             }
         }
@@ -314,6 +322,21 @@ export class NaniteRenderer implements NaniteRenderBackend {
                         raster.addToScene(frame.scene);
                         for (const mesh of raster.resolveMeshes) mesh.visible = true;
                     }
+                    // BLEND 材质不进可见性缓冲（UE 语义：透明不在软光栅里）：
+                    // 硬件透明回退段点亮（resolve 是 opaque pass，透明段天然后画）
+                    const chunkSw = Math.floor(batch.entries[0].slot / this.m_maxInstances);
+                    const blendSeg = this.ensureBatchedChunk(
+                        asset,
+                        chunkSw,
+                        meshes[0].parent as Object3D,
+                        renderer,
+                        true
+                    );
+                    // 与硬件分支同款恒等化：positionNode 输出 RTE 世界坐标，anchor
+                    // 父链矩阵若再乘一次会把段送出屏幕
+                    blendSeg.root.matrix.copy(blendSeg.parent.matrixWorld).invert();
+                    blendSeg.root.matrixWorldNeedsUpdate = true;
+                    blendSeg.root.visible = true;
                 } else {
                     // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮。
                     // 阴影随段走：castShadow=true 让 shadow pass 复用同一条间接命令
@@ -380,17 +403,28 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * （anchor 复制路径上的容器，与旧 per-instance 段同一渲染路径）；段自身恒等
      * 矩阵，顶点级实例矩阵由 positionNode 从 compactInst/models 取。
      */
-    /** 每分块的批处理段惰性创建（chunk 首次被实例命中才建，省显存） */
-    private ensureBatchedChunk(asset: NaniteAsset, chunk: number, parent: Object3D, renderer: ComputeRenderer): BatchedSegments {
-        const existingList = this.m_batched.get(asset);
+    /**
+     * 每分块的批处理段惰性创建（chunk 首次被实例命中才建，省显存）。
+     * `blendOnly` = 软光栅模式的透明回退段：只建 BLEND 材质段（不透明/裁剪内容
+     * 走可见性缓冲 resolve，透明不进 vis-buffer —— UE 语义），缓存与全量段分开。
+     */
+    private ensureBatchedChunk(
+        asset: NaniteAsset,
+        chunk: number,
+        parent: Object3D,
+        renderer: ComputeRenderer,
+        blendOnly = false
+    ): BatchedSegments {
+        const cache = blendOnly ? this.m_blendBatched : this.m_batched;
+        const existingList = cache.get(asset);
         if (existingList && existingList[chunk]) {
             return existingList[chunk];
         }
         let list = existingList;
         if (!list) {
             list = [];
-            this.m_batched.set(asset, list);
-            this.m_batchedAssets.push(asset);
+            cache.set(asset, list);
+            (blendOnly ? this.m_blendBatchedAssets : this.m_batchedAssets).push(asset);
         }
         const attributes = this.getAttributes(asset);
         const materials = this.getMaterials(asset);
@@ -400,12 +434,16 @@ export class NaniteRenderer implements NaniteRenderBackend {
         renderablesDeclare(pipeline, renderer);
         const batchedMaterials = this.getBatchedMaterials(asset, pipeline, vertex);
         const root = new Group();
-        root.name = `nanite-batched-${chunk}`;
+        root.name = blendOnly ? `nanite-blend-${chunk}` : `nanite-batched-${chunk}`;
         root.matrixAutoUpdate = false;
         const segments: Mesh[] = [];
         const data = pipeline.data;
         for (let m = 0; m < batchedMaterials.length && m < data.materialCount; m++) {
             if (data.materialCapacity[m] === 0) {
+                continue;
+            }
+            const isBlend = asset.meta.materials[m]?.alphaMode === "BLEND";
+            if (blendOnly !== isBlend) {
                 continue;
             }
             const geometry = new BufferGeometry();

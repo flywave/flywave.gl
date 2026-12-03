@@ -186,6 +186,14 @@ export interface GpuCutData {
     materialCapacity: Uint32Array;
     /** 压实索引缓冲总容量 */
     compactCapacity: number;
+    /**
+     * 全局压实（每材质一个连续区覆盖全部实例）的段基址/容量/总容量：
+     * 单实例表 × maxInstances。割内核与 resolve 的段定位都用这套；
+     * 单实例表只用于"零容量 ⇒ 全局零容量"这类语义。
+     */
+    globalMaterialBase: Uint32Array;
+    globalMaterialCapacity: Uint32Array;
+    globalCompactCapacity: number;
 }
 
 /** 割是叶簇集的某种替换，每材质三角形数不会超过叶簇总数；余量防记账误差 */
@@ -271,18 +279,21 @@ export function buildGpuCutData(resource: NaniteResource): GpuCutData {
         cursor += materialCapacity[m];
     }
 
-    return {
-        clusterCount,
-        materialCount,
-        runs: new Uint32Array(runs),
-        runOffset,
-        runCount,
-        srcIndex: new Uint32Array(srcIndex),
-        materialBase,
-        materialCapacity,
-        compactCapacity: cursor
-    };
-}
+        return {
+            clusterCount,
+            materialCount,
+            runs: new Uint32Array(runs),
+            runOffset,
+            runCount,
+            srcIndex: new Uint32Array(srcIndex),
+            materialBase,
+            materialCapacity,
+            compactCapacity: cursor,
+            globalMaterialBase: new Uint32Array(0),
+            globalMaterialCapacity: new Uint32Array(0),
+            globalCompactCapacity: 0
+        };
+    }
 
 type StorageNode = ReturnType<typeof storage>;
 
@@ -469,6 +480,12 @@ export class GpuCutPipeline {
             globalMaterialCapacity[m] = data.materialCapacity[m] * maxInst;
             globalCursor += globalMaterialCapacity[m];
         }
+        // 全局压实段表挂到 data：resolve 的段定位必须与割内核的写入区间（uints
+        // 缓冲里的全局表）同源——曾用单实例表做 materialHit 检查，多实例下全局
+        // 偏移全部落区间外，resolve 全部 Discard（软件路径整树不可见的根因）。
+        data.globalMaterialBase = globalMaterialBase;
+        data.globalMaterialCapacity = globalMaterialCapacity;
+        data.globalCompactCapacity = globalCursor;
         // 层级遍历（UE HierarchyTraversal）：组的子簇表 + 根簇表
         this.m_uGroupChildOff = this.m_uGroupMaxPage + groups;
         this.m_uGroupChildren = this.m_uGroupChildOff + groups + 1;

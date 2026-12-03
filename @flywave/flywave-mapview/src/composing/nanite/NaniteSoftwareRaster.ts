@@ -276,6 +276,8 @@ export class NaniteSoftwareRaster {
     /** 材质段基址/容量（构建期常量，kernel 内按材质展开；M 很小） */
     private readonly m_materialBase: Uint32Array;
     private readonly m_materialCapacity: Uint32Array;
+    /** BLEND 材质段位掩码（bit m = 材质 m 是 BLEND；内核运行时按段测，透明段不进可见性缓冲） */
+    private readonly m_uBlendMask = uniform(0, "uint");
     private readonly m_uSunDir = uniform(new Vector3(0.4, 0.3, 0.85).normalize());
     private readonly m_uSunColor = uniform(new Vector3(1.0, 0.95, 0.9));
     private readonly m_uAmbientColor = uniform(new Vector3(0.4, 0.45, 0.5));
@@ -309,8 +311,17 @@ export class NaniteSoftwareRaster {
         this.m_vertex = vertex;
         this.m_materials = materials;
         this.pipelineId = pipelineId;
-        this.m_materialBase = pipeline.materialBase;
-        this.m_materialCapacity = pipeline.materialCapacity;
+        // 段表必须用全局压实区间（与割内核写入同源）：单实例表在多实例下全部
+        // 错位，materialHit 全灭（软件路径不可见树根因，见 GpuCutPipeline 构造器）
+        this.m_materialBase = pipeline.data.globalMaterialBase;
+        this.m_materialCapacity = pipeline.data.globalMaterialCapacity;
+        let blendMask = 0;
+        for (let m = 0; m < materials.length && m < 32; m++) {
+            if (materials[m]?.alphaMode === "BLEND") {
+                blendMask |= 1 << m;
+            }
+        }
+        this.m_uBlendMask.value = blendMask;
         // m_debug 必须先于 kernel 构建赋值（buildRasterKernel 闭包引用它）
         this.m_debug = storage(this.debugAttr, "uint", 8).toAtomic();
         this.m_mvp = storage(this.m_mvpAttr, "float", 16 * this.m_maxRasterInstances);
@@ -330,7 +341,7 @@ export class NaniteSoftwareRaster {
     /** 本帧：uniforms + CPU f64 逐实例 MVP + 提交光栅 kernel（depth → payload 两遍） */
     raster(frame: NaniteRasterFrame): void {
         this.m_uInstances.value = frame.instanceCount;
-        this.m_uCompactCapacity.value = this.m_pipeline.compactCapacity;
+        this.m_uCompactCapacity.value = this.m_pipeline.data.globalCompactCapacity;
         this.m_uViewport.value.set(frame.viewportWidth, frame.viewportHeight);
         // RTE 相机恒在原点
         this.m_uCameraPos.value.set(0, 0, 0);
@@ -447,28 +458,37 @@ export class NaniteSoftwareRaster {
             };
             If(tri.lessThan(total), () => {
                 dbgAdd(0);
-                // 段定位：rem 逐段减去 counter[m]/3，命中段取 materialBase[m] + rem*3
+                // 段定位：rem 逐段减去 counter[m]/3，命中段取 materialBase[m] + rem*3。
+                // BLEND 段不进可见性缓冲（UE 语义：透明不在软光栅里）——命中 BLEND 的
+                // 线程记 segFound=2 退出，由硬件透明回退段绘制（NaniteRenderer）。
+                // 位掩码随 Loop 每迭代右移一位（bit0 = 材质 ms），避开 shiftLeft。
                 const rem = tri.toVar();
                 const segFound = uint(0).toVar();
                 const segOff = uint(0).toVar();
+                const blendMask = this.m_uBlendMask.toVar();
                 Loop({ name: "ms", end: uint(materialCount) }, ({ ms }) => {
                     const segTris = atomicLoad(counter.element(ms)).div(uint(3));
                     If(
                         rem.lessThan(segTris).and(segFound.equal(uint(0))),
                         () => {
-                            segFound.assign(uint(1));
-                            segOff.assign(
-                                uints
-                                    .element(uint(uMaterialBase).add(ms))
-                                    .add(rem.mul(uint(3)))
-                            );
+                            If(blendMask.bitAnd(uint(1)).notEqual(uint(0)), () => {
+                                segFound.assign(uint(2));
+                            }).Else(() => {
+                                segFound.assign(uint(1));
+                                segOff.assign(
+                                    uints
+                                        .element(uint(uMaterialBase).add(ms))
+                                        .add(rem.mul(uint(3)))
+                                );
+                            });
                         }
                     );
                     If(segFound.equal(uint(0)), () => {
                         rem.assign(rem.sub(segTris));
                     });
+                    blendMask.assign(blendMask.shiftRight(uint(1)));
                 });
-                If(segFound.greaterThan(uint(0)), () => {
+                If(segFound.equal(uint(1)), () => {
                 const o = segOff.toVar();
                 // 全局压实 + 打包索引（高 8 位实例号 / 低 24 位顶点号）
                 const packed0 = compact.element(o).toVar();
@@ -627,22 +647,14 @@ export class NaniteSoftwareRaster {
                                                             .div(area)
                                                             .clamp(0.0, 1.0)
                                                             .toVar();
-                                                        const bsum = b0
-                                                            .add(b1)
-                                                            .add(b2)
-                                                            .max(1e-6);
-                                                        const invW = b0
-                                                            .div(c0.w)
-                                                            .add(b1.div(c1.w))
-                                                            .add(b2.div(c2.w))
-                                                            .div(bsum)
-                                                            .max(1e-6);
+                                                        // 深度 = 屏幕重心系数对 NDC z（z/w，屏幕线性量）
+                                                        // 的线性插值——此前再做透视校正除以 invW 等于把
+                                                        // w 除两遍，全屏深度恒 ≈0.5 与距离无关（reversed
+                                                        // 投影下树永远输给地形 z，整片被吞的根因）
                                                         const z = b0
                                                             .mul(z0)
                                                             .add(b1.mul(z1))
-                                                            .add(b2.mul(z2))
-                                                            .div(bsum)
-                                                            .div(invW);
+                                                            .add(b2.mul(z2));
                                                         const pixelIndex = curBase.add(
                                                             py.mul(uint(uViewport.x)).add(px)
                                                         );
@@ -726,6 +738,9 @@ export class NaniteSoftwareRaster {
         );
         for (let m = 0; m < M; m++) {
             const definition = this.m_materials[m];
+            // BLEND 不建 resolve 段：raster 已跳过其三角形，可见性缓冲不会有该段
+            // 像素（透明由硬件回退段绘制，UE 语义）
+            if (definition?.alphaMode === "BLEND") continue;
             const baseTexture = definition?.map ?? whiteTexture();
             const normalTexture = definition?.normalMap ?? null;
             const mrTexture = definition?.metallicRoughnessMap ?? null;
@@ -742,6 +757,8 @@ export class NaniteSoftwareRaster {
             material.name = `nanite-resolve-${m}`;
             // 全屏三角形：顶点直接输出裁剪坐标
             material.vertexNode = vec4(positionGeometry.xy, 0.0, 1.0);
+            // 深度直出可见性缓冲的 NDC z：reversed 深度缓冲（reversedDepthBuffer）
+            // 下硬件比较 GreaterEqual（大=近），与割投影同一 convention，直出即可
             material.depthNode = uintBitsToFloat(
                 visDepth.element(this.pixelIndex().add(visCurBase))
             );
@@ -836,9 +853,13 @@ export class NaniteSoftwareRaster {
                     // 解析 mip 级别（UE GetMaterialTextureDensities 同款）：
                     // 屏幕面积/UV 面积比 → 每纹素像素数。fwidth 在 Discard 后不可用
                     // （非一致控制流），用三角形屏幕面积与 UV 面积之比代替。
-                    const texSize = definition.map
-                        ? Math.max(definition.map.image.width, definition.map.image.height)
-                        : 1;
+                    // map.image 在纹理异步加载完成前是 null——此处每次材质 setup 都会
+                    // 执行，无守卫时抛 TypeError 且管线永不编译（软光栅整树不可见根因，
+                    // 错误日志实测）。回退 1024；图像就绪后 setup 重跑自动取到真值。
+                    const mapImage = definition.map?.image as { width?: number; height?: number } | null;
+                    const texSize = mapImage
+                        ? Math.max(mapImage.width ?? 1024, mapImage.height ?? 1024)
+                        : 1024;
                     const screenArea = area.abs().mul(0.5).max(1e-6);
                     const uvArea = cross(
                         vec3(vertexUv(uvs, v1).sub(vertexUv(uvs, v0)), 0.0),
@@ -914,7 +935,10 @@ export class NaniteSoftwareRaster {
             const mesh = new Mesh(geometry, material);
             mesh.name = `nanite-resolve-${m}`;
             mesh.frustumCulled = false;
-            mesh.renderOrder = -1;
+            // opaque 队列末尾绘制：resolve 的 depthTest 要对的是硬件场景先写好的
+            // 深度（地形/地物遮挡），先画既测不到场景深度，先写出去的深度与硬件
+            // 管线的 convention 也没有一致性保证（实机：先画时地形整片盖过 resolve）
+            mesh.renderOrder = 1000;
             mesh.visible = false;
             this.m_resolveMeshes.push(mesh);
         }
