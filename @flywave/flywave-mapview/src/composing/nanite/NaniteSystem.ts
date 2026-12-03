@@ -10,11 +10,12 @@
  * adding/removing an anchor is the only lifecycle operation needed.
  */
 
-import type { Camera, Frustum, Object3D, WebGPURenderer } from "three/webgpu";
+import { Vector3 } from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import type { OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
+import type { NaniteAsset } from "./NaniteLoader";
 
 export interface NaniteFrameState {
     renderer: WebGPURenderer;
@@ -93,24 +94,46 @@ export class NaniteSystem {
         if (this.m_disposed) {
             return;
         }
-        this.schedulePages(instances);
+        this.schedulePages(instances, frame);
         this.m_backend?.update(instances, frame);
     }
 
     /**
-     * Advances streaming for assets that are not complete. `loadNextPage`
-     * coalesces concurrent calls per asset, so this stays idempotent under the
-     * per-frame budget.
+     * Advances streaming for assets that are not complete, most important
+     * asset first. Importance is the solid angle of the instance bounds
+     * `(radius / distance)²` in the RTE frame — a big, close asset hogs the
+     * budget before a distant one, instead of whichever instance happened to
+     * come first in the scene-graph walk. `loadNextPage` coalesces concurrent
+     * calls per asset, so this stays idempotent under the per-frame budget.
+     *
+     * Pages decode strictly coarse-to-fine (`NaniteResource.decodePage`
+     * enforces the order), so there is no intra-asset page priority yet —
+     * that, and eviction, need a per-page availability bitfield through the
+     * GPU cut (replacing the sequential `groupMaxPage` gate).
      */
-    private schedulePages(instances: NaniteMesh[]): void {
+    private schedulePages(instances: NaniteMesh[], frame: NaniteFrameState): void {
         let budget = this.m_pageBudgetPerFrame;
+        if (budget <= 0) {
+            return;
+        }
+
+        // Best importance per asset (instances of one asset share it).
+        const wanted = new Map<NaniteAsset, number>();
         for (const mesh of instances) {
+            const asset = mesh.asset;
+            if (asset.isComplete || wanted.has(asset)) {
+                continue;
+            }
+            wanted.set(asset, this.importanceOf(mesh, frame));
+        }
+        if (wanted.size === 0) {
+            return;
+        }
+
+        const ordered = [...wanted.entries()].sort((a, b) => b[1] - a[1]);
+        for (const [asset] of ordered) {
             if (budget <= 0) {
                 break;
-            }
-            const asset = mesh.asset;
-            if (asset.isComplete) {
-                continue;
             }
             budget--;
             asset.loadNextPage().catch(error => {
@@ -120,6 +143,33 @@ export class NaniteSystem {
             });
         }
     }
+
+    /** Solid angle of the instance bounds as seen from the camera (RTE frame). */
+    private importanceOf(mesh: NaniteMesh, frame: NaniteFrameState): number {
+        const m = mesh.matrixWorld.elements;
+        // Max basis-column length = the instance's largest scale factor.
+        const sx = Math.hypot(m[0], m[1], m[2]);
+        const sy = Math.hypot(m[4], m[5], m[6]);
+        const sz = Math.hypot(m[8], m[9], m[10]);
+        const maxScale = Math.max(sx, sy, sz);
+
+        const meta = mesh.asset.meta;
+        const cx = (meta.boundsMin[0] + meta.boundsMax[0]) * 0.5;
+        const cy = (meta.boundsMin[1] + meta.boundsMax[1]) * 0.5;
+        const cz = (meta.boundsMin[2] + meta.boundsMax[2]) * 0.5;
+        // Local radius first (both points in the asset's local frame), then
+        // transform the center; radius scales with the instance's max scale.
+        this.m_boundsCorner.set(meta.boundsMax[0], meta.boundsMax[1], meta.boundsMax[2]);
+        const localRadius = this.m_boundsCenter.set(cx, cy, cz).distanceTo(this.m_boundsCorner);
+        this.m_boundsCenter.applyMatrix4(mesh.matrixWorld);
+        const radius = localRadius * maxScale;
+        const distance = this.m_boundsCenter.length();
+        const d = Math.max(distance, radius, 1e-3);
+        return (radius / d) * (radius / d);
+    }
+
+    private readonly m_boundsCenter = new Vector3();
+    private readonly m_boundsCorner = new Vector3();
 
     dispose(): void {
         this.m_disposed = true;
