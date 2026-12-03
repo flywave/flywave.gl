@@ -20,6 +20,7 @@ import {
     type AerialPerspectiveConfig,
     type AtmosphereThemeConfig,
     type CloudConfig,
+    type HeightFogConfig,
     type ToneMappingMode
 } from "@flywave/flywave-datasource-protocol";
 import { ProjectionType } from "@flywave/flywave-geoutils";
@@ -29,6 +30,7 @@ import * as THREE from "three/webgpu";
 
 import { TiltViewClipPlanesEvaluator } from "../ClipPlanesEvaluator";
 import { type MapView } from "../MapView";
+import { computeSunShadowNormalBias } from "./SunShadowNormalBias";
 import { EarthCelestialDirections } from "./celestial/EarthCelestialDirections";
 import { JulianDate } from "./celestial/JulianDate";
 import { Simon1994PlanetaryPositions } from "./celestial/Simon1994PlanetaryPositions";
@@ -55,6 +57,18 @@ function clampShadowCascades(value: number): number {
 function clampShadowMapSize(value: number): number {
     const size = Math.min(4096, Math.max(256, Math.round(value)));
     return 2 ** Math.round(Math.log2(size));
+}
+
+/**
+ * Parse a `#rgb` / `#rgba` / `#rrggbb` / `#rrggbbaa` theme color into a
+ * THREE.Color (ColorManagement converts it into the linear working space).
+ * A malformed string keeps the fallback instead of warning into the console.
+ */
+function parseThemeColor(value: string, fallback: THREE.Color): THREE.Color {
+    if (!/^#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})$/i.test(value.trim())) {
+        return fallback;
+    }
+    return new THREE.Color(value.trim());
 }
 
 export class AtmosphereSystem {
@@ -110,6 +124,25 @@ export class AtmosphereSystem {
     private m_shadowMapSize = 2048;
     private m_shadowFilter: "pcf" | "pcf-soft" = "pcf-soft";
     private m_shadowMaxDistance?: number;
+    // `atmosphere.sunShadowNormalBiasScale`: multiplier on the adaptive
+    // per-cascade receiver normal bias (see SunShadowNormalBias.ts).
+    private m_sunShadowNormalBiasScale: number = 1;
+    // `atmosphere.heightFog` — analytic exponential height fog. These fields are
+    // both the documented theme defaults and the live values; applyHeightFog()
+    // mirrors them into the context uniforms (uniform-fed: no pipeline rebuild).
+    // Colors are hex integers (parsed from theme strings); the shader reads the
+    // linear working-space components via THREE.Color.
+    private m_heightFogEnabled: boolean = false;
+    private m_heightFogDensity: number = 6e-4;
+    private m_heightFogHeight: number = 20;
+    private m_heightFogFalloff: number = 0.02;
+    private m_heightFogStartDistance: number = 0;
+    private m_heightFogEndDistance: number = 0;
+    private m_heightFogMaxOpacity: number = 1;
+    private m_heightFogInscatteringColor: THREE.Color = new THREE.Color(0xa8b8c8);
+    private m_heightFogDirectionalColor: THREE.Color = new THREE.Color(0xfff0dd);
+    private m_heightFogDirectionalExponent: number = 6;
+    private m_heightFogDirectionalStartDistance: number = 1000;
     private readonly m_atmosphereOverrides: {
         rayleighScale: number;
         mieScale: number;
@@ -183,6 +216,7 @@ export class AtmosphereSystem {
         context.correctAltitude = this.m_correctAltitude;
         context.constrainCamera = this.m_constrainCamera;
         context.sunIntensity = this.m_sunIntensity;
+        this.applyHeightFogTo(context);
         return context;
     }
 
@@ -483,6 +517,7 @@ export class AtmosphereSystem {
                 this.m_atmosphereContext.sunIntensity = this.m_sunIntensity;
             }
         }
+        this.updateHeightFog(options?.heightFog);
         if (
             options?.aerialPerspective !== undefined &&
             typeof options.aerialPerspective === "object"
@@ -624,6 +659,14 @@ export class AtmosphereSystem {
                       )
                     : undefined
                 : this.m_shadowMaxDistance;
+        // A non-positive (or non-finite) scale would zero or poison the bias;
+        // keep the current one instead.
+        const nextNormalBiasScale =
+            options.sunShadowNormalBiasScale !== undefined &&
+            Number.isFinite(options.sunShadowNormalBiasScale) &&
+            options.sunShadowNormalBiasScale > 0
+                ? options.sunShadowNormalBiasScale
+                : this.m_sunShadowNormalBiasScale;
 
         // Cascades/map size only before the first shadow render.
         const nextCascades = csmInitialized ? this.m_shadowCascades : requestedCascades;
@@ -642,7 +685,14 @@ export class AtmosphereSystem {
         const mapSizeChanged = nextMapSize !== this.m_shadowMapSize;
         const filterChanged = nextFilter !== this.m_shadowFilter;
         const maxDistanceChanged = nextMaxDistance !== this.m_shadowMaxDistance;
-        if (!cascadesChanged && !mapSizeChanged && !filterChanged && !maxDistanceChanged) {
+        const biasScaleChanged = nextNormalBiasScale !== this.m_sunShadowNormalBiasScale;
+        if (
+            !cascadesChanged &&
+            !mapSizeChanged &&
+            !filterChanged &&
+            !maxDistanceChanged &&
+            !biasScaleChanged
+        ) {
             return;
         }
 
@@ -650,6 +700,7 @@ export class AtmosphereSystem {
         this.m_shadowMapSize = nextMapSize;
         this.m_shadowFilter = nextFilter;
         this.m_shadowMaxDistance = nextMaxDistance;
+        this.m_sunShadowNormalBiasScale = nextNormalBiasScale;
 
         const light = this.m_atmosphereLight;
         if (light != null) {
@@ -1007,6 +1058,22 @@ export class AtmosphereSystem {
             sc.far = viewFar * 3;
             sc.updateProjectionMatrix();
         }
+
+        // Adaptive receiver normal bias, per cascade (see SunShadowNormalBias.ts):
+        // three renders the shadow depth pass itself, so UnrealEngine's texel-size
+        // and slope scaling of the depth bias both land on the sampled normalBias
+        // instead. Writes are plain uniform updates — no material rebuild. The
+        // elevation sine is clamped to [0.05, 1] above; the helper re-guards.
+        for (let i = 0; i < csm.lights.length; i++) {
+            const cascadeShadow = csm.lights[i].shadow;
+            const cascadeCam = cascadeShadow.camera;
+            const texelWidth = (cascadeCam.right - cascadeCam.left) / cascadeShadow.mapSize.width;
+            cascadeShadow.normalBias = computeSunShadowNormalBias(
+                texelWidth,
+                csm.sunElevationSin,
+                this.m_sunShadowNormalBiasScale
+            );
+        }
     }
 
     private applyAtmosphereEnabled(): void {
@@ -1016,12 +1083,14 @@ export class AtmosphereSystem {
         const desiredLensFlare = effective;
         const desiredAerial = effective;
         const desiredClouds = effective && this.m_cloudsEnabled;
+        const desiredHeightFog = effective && this.m_heightFogEnabled;
 
         const vrmChanged =
             vrm == null ||
             vrm.config.lensFlare.enabled !== desiredLensFlare ||
             vrm.config.aerialPerspective.enabled !== desiredAerial ||
-            (vrm.config.clouds != null && vrm.config.clouds.enabled !== desiredClouds);
+            (vrm.config.clouds != null && vrm.config.clouds.enabled !== desiredClouds) ||
+            (vrm.config.heightFog != null && vrm.config.heightFog.enabled !== desiredHeightFog);
 
         const lightNeedsUpdate =
             this.m_atmosphereLight != null &&
@@ -1082,7 +1151,89 @@ export class AtmosphereSystem {
             if (vrm.config.clouds != null) {
                 vrm.config.clouds.enabled = desiredClouds;
             }
+            if (vrm.config.heightFog != null) {
+                vrm.config.heightFog.enabled = desiredHeightFog;
+            }
             vrm.needsUpdate = true;
         }
+    }
+
+    /**
+     * Sync the `atmosphere.heightFog` theme section into the live uniforms.
+     * Uniform-only: nothing here rebuilds the pipeline; the `enabled` flip is
+     * structural and reconciled by {@link applyAtmosphereEnabled} (which
+     * `updateOptions` calls at its end).
+     */
+    private updateHeightFog(fog?: HeightFogConfig): void {
+        if (fog == null) return;
+        if (fog.enabled !== undefined) {
+            this.m_heightFogEnabled = fog.enabled;
+        }
+        const num = (v: number | undefined, fallback: number, clampMin?: number): number => {
+            if (typeof v !== "number" || !Number.isFinite(v)) return fallback;
+            return clampMin !== undefined ? Math.max(v, clampMin) : v;
+        };
+        this.m_heightFogDensity = num(fog.density, this.m_heightFogDensity, 0);
+        this.m_heightFogHeight = num(fog.height, this.m_heightFogHeight);
+        this.m_heightFogFalloff = num(fog.falloff, this.m_heightFogFalloff, 0);
+        this.m_heightFogStartDistance = num(fog.startDistance, this.m_heightFogStartDistance, 0);
+        this.m_heightFogEndDistance = num(fog.endDistance, this.m_heightFogEndDistance, 0);
+        this.m_heightFogMaxOpacity = THREE.MathUtils.clamp(
+            num(fog.maxOpacity, this.m_heightFogMaxOpacity, 0),
+            0,
+            1
+        );
+        this.m_heightFogDirectionalExponent = num(
+            fog.directionalInscatteringExponent,
+            this.m_heightFogDirectionalExponent,
+            1e-3
+        );
+        this.m_heightFogDirectionalStartDistance = num(
+            fog.directionalInscatteringStartDistance,
+            this.m_heightFogDirectionalStartDistance,
+            0
+        );
+        if (typeof fog.inscatteringColor === "string") {
+            this.m_heightFogInscatteringColor = parseThemeColor(
+                fog.inscatteringColor,
+                this.m_heightFogInscatteringColor
+            );
+        }
+        if (typeof fog.directionalInscatteringColor === "string") {
+            this.m_heightFogDirectionalColor = parseThemeColor(
+                fog.directionalInscatteringColor,
+                this.m_heightFogDirectionalColor
+            );
+        }
+        this.applyHeightFogTo(this.m_atmosphereContext);
+    }
+
+    /** Mirror the current height-fog values into a context's uniforms. */
+    private applyHeightFogTo(context: AtmosphereContext | undefined): void {
+        if (context == null) return;
+        context.heightFogParams.value.set(
+            this.m_heightFogDensity,
+            this.m_heightFogFalloff,
+            this.m_heightFogHeight,
+            this.m_heightFogStartDistance
+        );
+        context.heightFogParams2.value.set(
+            this.m_heightFogEndDistance,
+            this.m_heightFogMaxOpacity,
+            this.m_heightFogDirectionalExponent,
+            this.m_heightFogDirectionalStartDistance
+        );
+        // uniform("vec3") values are Vector3s; Color carries r/g/b (no x/y/z),
+        // so copy() would poison the uniform with NaN — write by components.
+        context.heightFogInscattering.value.set(
+            this.m_heightFogInscatteringColor.r,
+            this.m_heightFogInscatteringColor.g,
+            this.m_heightFogInscatteringColor.b
+        );
+        context.heightFogDirectional.value.set(
+            this.m_heightFogDirectionalColor.r,
+            this.m_heightFogDirectionalColor.g,
+            this.m_heightFogDirectionalColor.b
+        );
     }
 }

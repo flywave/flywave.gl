@@ -45,13 +45,11 @@ import {
     Fn,
     If,
     Loop,
-    PI,
     bitAnd,
     computeKernel,
     cross,
+    fwidth,
     log2,
-    mix,
-    pow,
     shiftRight,
     atomicAdd,
     atomicLoad,
@@ -69,21 +67,19 @@ import {
     min,
     normalize,
     positionGeometry,
+    cameraViewMatrix,
     screenCoordinate,
     select,
     smoothstep,
     storage,
-    texture,
     uint,
     uniform,
-    sRGBTransferEOTF,
-    sRGBTransferOETF,
     uvec2,
     vec2,
     vec3,
     vec4
 } from "three/tsl";
-import type { ComputeNode } from "three/webgpu";
+import type { ComputeNode, Material } from "three/webgpu";
 import type { GpuCutPipeline } from "./NaniteCutPipeline";
 import type { VisibilityWriteMode } from "./NaniteCapabilities";
 
@@ -331,6 +327,8 @@ export class NaniteSoftwareRaster {
     private readonly m_vis: NaniteVisibilityBuffer;
     private readonly m_vertex: NaniteVertexStorage;
     private readonly m_materials: NaniteResolveMaterial[];
+    /** 工厂材质（FlywaveStandard 等，含完整贴图/着色链）——resolve 材质的本体来源 */
+    private readonly m_factoryMaterials: Material[];
     private readonly m_uViewProj = uniform(new Matrix4());
     private readonly m_uViewport = uniform(new Vector2(1, 1));
     private readonly m_uInstances = uniform(0, "uint");
@@ -340,10 +338,6 @@ export class NaniteSoftwareRaster {
     private readonly m_materialCapacity: Uint32Array;
     /** BLEND 材质段位掩码（bit m = 材质 m 是 BLEND；内核运行时按段测，透明段不进可见性缓冲） */
     private readonly m_uBlendMask = uniform(0, "uint");
-    private readonly m_uSunDir = uniform(new Vector3(0.4, 0.3, 0.85).normalize());
-    private readonly m_uSunColor = uniform(new Vector3(1.0, 0.95, 0.9));
-    private readonly m_uAmbientColor = uniform(new Vector3(0.4, 0.45, 0.5));
-    private readonly m_uCameraPos = uniform(new Vector3());
     private readonly m_depthKernel: ComputeNode | null;
     private readonly m_payloadKernel: ComputeNode | null;
     /** 融合模式：depth+payload 单遍 packed 原子内核（vis.fused 时替代上面两个） */
@@ -368,12 +362,14 @@ export class NaniteSoftwareRaster {
         vis: NaniteVisibilityBuffer,
         vertex: NaniteVertexStorage,
         materials: NaniteResolveMaterial[],
+        factoryMaterials: Material[],
         pipelineId: number
     ) {
         this.m_pipeline = pipeline;
         this.m_vis = vis;
         this.m_vertex = vertex;
         this.m_materials = materials;
+        this.m_factoryMaterials = factoryMaterials;
         this.pipelineId = pipelineId;
         // 段表必须用全局压实区间（与割内核写入同源）：单实例表在多实例下全部
         // 错位，materialHit 全灭（软件路径不可见树根因，见 GpuCutPipeline 构造器）
@@ -409,8 +405,6 @@ export class NaniteSoftwareRaster {
         this.m_uInstances.value = frame.instanceCount;
         this.m_uCompactCapacity.value = this.m_pipeline.data.globalCompactCapacity;
         this.m_uViewport.value.set(frame.viewportWidth, frame.viewportHeight);
-        // RTE 相机恒在原点
-        this.m_uCameraPos.value.set(0, 0, 0);
         // 逐实例 MVP = viewProj × RTE 模型矩阵，在 CPU（JS f64）里完成乘法——
         // 与内核原式等价，但 ECEF/RTE 混乘的抵消在 f64 里消化。两个输入必须
         // 同坐标系（重基视图 × RTE 模型），混乘 ECEF matrixWorld 是严禁项。
@@ -466,13 +460,6 @@ export class NaniteSoftwareRaster {
 
     get resolveMeshes(): Mesh[] {
         return this.m_resolveMeshes;
-    }
-
-    /** 光照（RTE 世界）：太阳方向/颜色、环境光颜色、相机位置 */
-    setLighting(sunDir: Vector3, sunColor: Vector3, ambientColor: Vector3): void {
-        this.m_uSunDir.value.copy(sunDir).normalize();
-        this.m_uSunColor.value.copy(sunColor);
-        this.m_uAmbientColor.value.copy(ambientColor);
     }
 
     // ---------------- 光栅 kernel ----------------
@@ -829,35 +816,36 @@ export class NaniteSoftwareRaster {
             : this.pixelIndex().add(visCurBase);
         const uViewport = this.m_uViewport;
         const uViewProj = this.m_uViewProj;
-        const uSunDir = this.m_uSunDir;
-        const uSunColor = this.m_uSunColor;
-        const uAmbientColor = this.m_uAmbientColor;
-        const uCameraPos = this.m_uCameraPos;
         const pipelineId = this.pipelineId;
         const geometry = new BufferGeometry();
         geometry.setAttribute(
             "position",
             new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)
         );
+        // 哑 uv/normal 属性：工厂材质（FlywaveStandard）内部有直接引用 uv/
+        // normal attribute 的节点（警告 "Vertex attribute uv not found" 实锤）——
+        // 真正的 UV/法线由 uvNode/normalNode 逐像素提供，哑属性只为让这些
+        // attribute 节点可解析（读零无害）
+        geometry.setAttribute("uv", new Float32BufferAttribute([0, 0, 0, 0, 0, 0], 2));
+        geometry.setAttribute("normal", new Float32BufferAttribute([0, 0, 1, 0, 0, 1, 0, 0, 1], 3));
         for (let m = 0; m < M; m++) {
             const definition = this.m_materials[m];
             // BLEND 不建 resolve 段：raster 已跳过其三角形，可见性缓冲不会有该段
             // 像素（透明由硬件回退段绘制，UE 语义）
             if (definition?.alphaMode === "BLEND") continue;
-            const baseTexture = definition?.map ?? whiteTexture();
-            const normalTexture = definition?.normalMap ?? null;
-            const mrTexture = definition?.metallicRoughnessMap ?? null;
-            const uBaseColor = uniform(
-                definition?.color ?? new Vector4(1, 1, 1, 1)
-            );
-            const uRoughness = uniform(definition?.roughness ?? 0.8);
-            const uMetalness = uniform(definition?.metalness ?? 0.0);
-            const material = new MeshBasicNodeMaterial({
-                depthTest: true,
-                depthWrite: true,
-                side: DoubleSide
-            });
+            // resolve 材质 = 工厂材质本体（FlywaveStandard = UE 双面植被着色移植）：
+            // vis-buffer 只提供逐像素 position/uv/normal 获取节点，着色/alphaTest/
+            // 雾全部走材质自身（与硬件路径同一套场景灯光与后处理）→ 软/硬观感
+            // 天然一致。此前的手写简化 PBR（Lambert+GGX+手调环境光）为自创偏离，
+            // 其全部标定（环境光系数/MASK 阈值/太阳接线）随之作废。
+            const factorySource = this.m_factoryMaterials[m];
+            if (!factorySource) continue;
+            const material = factorySource.clone();
             material.name = `nanite-resolve-${m}`;
+            material.side = DoubleSide; // 植被叶卡双面（同引擎叶片材质行为）
+            material.transparent = false;
+            material.depthTest = true;
+            material.depthWrite = true;
             // 全屏三角形：顶点直接输出裁剪坐标
             material.vertexNode = vec4(positionGeometry.xy, 0.0, 1.0);
             // 深度直出可见性缓冲的 NDC z：reversed 深度缓冲（reversedDepthBuffer）
@@ -865,15 +853,15 @@ export class NaniteSoftwareRaster {
             material.depthNode = uintBitsToFloat(
                 visDepth.element(resolveIdxBase.add(vis.fused ? uint(1) : uint(0)))
             );
-            material.colorNode = Fn(() => {
+
+            // vis-buffer 逐像素属性获取（uvNode/normalNode 共用获取链——JS 层
+            // 复用生成，WGSL 各自展开）：payload → 段校验（Discard）→ 打包索引
+            // 剥实例位 → 顶点池 → MVP → 屏幕 → 透视校正重心
+            const fetchPart = () => {
                 const idx = resolveIdxBase;
                 const payload = visPayload.element(idx);
                 const id = payload.div(uint(1 << 26));
                 const offset = payload.sub(id.mul(uint(1 << 26))).sub(uint(1));
-                // offset 是全局压实偏移（含实例基址 inst*compactCapacity）：
-                // 实例内局部偏移 = offset - inst*CC；材质段区间按局部偏移判断
-                // 全局压实：offset 即全局压实位置；实例号从打包索引值解包
-                const inst = compact.element(offset).shiftRight(uint(24));
                 const baseM = uint(this.m_materialBase[m]);
                 const capM = uint(this.m_materialCapacity[m]);
                 const materialHit = offset
@@ -885,7 +873,6 @@ export class NaniteSoftwareRaster {
                         .or(id.notEqual(uint(pipelineId)))
                         .or(materialHit.not())
                 );
-                // 三个顶点（共享顶点池绝对下标）→ 世界坐标 → 裁剪坐标 → 屏幕
                 // 打包索引必须先剥实例位（低 24 位 = arena 全局槽位）——直接
                 // 用打包值读属性存储，inst≥1 的树全部越界（WebGPU OOB 返回 0）
                 // → UV/法线垃圾 → 颜色噪点团（近景树叶平坦噪点的根因；光栅
@@ -894,6 +881,7 @@ export class NaniteSoftwareRaster {
                 const v0 = compact.element(offset).bitAnd(mask24);
                 const v1 = compact.element(offset.add(uint(1))).bitAnd(mask24);
                 const v2 = compact.element(offset.add(uint(2))).bitAnd(mask24);
+                const inst = compact.element(offset).shiftRight(uint(24));
                 const model = mat4FromStorage(models, inst.mul(uint(16)));
                 const p0 = model.mul(vec4(vertexPosition(positions, v0), 1.0));
                 const p1 = model.mul(vec4(vertexPosition(positions, v1), 1.0));
@@ -913,143 +901,62 @@ export class NaniteSoftwareRaster {
                 const b1raw = edgeFunction(s1, s2, p).div(safeArea).clamp(0.0, 1.0).toVar();
                 const b2raw = edgeFunction(s2, s0, p).div(safeArea).clamp(0.0, 1.0).toVar();
                 const bsum = b0raw.add(b1raw).add(b2raw).max(1e-6);
-                const b0 = b0raw.div(bsum);
-                const b1 = b1raw.div(bsum);
-                const b2 = b2raw.div(bsum);
-                const w0 = b0.div(c0.w.max(1e-6));
-                const w1 = b1.div(c1.w.max(1e-6));
-                const w2 = b2.div(c2.w.max(1e-6));
+                const w0 = b0raw.div(bsum).div(c0.w.max(1e-6));
+                const w1 = b1raw.div(bsum).div(c1.w.max(1e-6));
+                const w2 = b2raw.div(bsum).div(c2.w.max(1e-6));
                 const invW = w0.add(w1).add(w2).max(1e-6);
-                const worldPos = w0
-                    .mul(p0.xyz)
-                    .add(w1.mul(p1.xyz))
-                    .add(w2.mul(p2.xyz))
-                    .div(invW);
                 const normalLocal = normalize(
                     w0.mul(vertexNormal(normals, v0))
                         .add(w1.mul(vertexNormal(normals, v1)))
                         .add(w2.mul(vertexNormal(normals, v2)))
                 );
                 // 世界法线：model 含非均匀缩放时需用逆转置；实例缩放是均匀的，直接 mat3
-                let normalWorld = normalize(model.mul(vec4(normalLocal, 0.0)).xyz);
-                // 双面材质：背面翻转法线（绕序由屏幕空间叉积符号判定）
-                if (definition.doubleSided) {
-                    const facing = edgeFunction(s0, s1, s2).greaterThan(0.0);
-                    normalWorld = normalize(
-                        select(normalWorld.negate(), normalWorld, facing)
-                    );
-                }
+                const normalWorld = normalize(model.mul(vec4(normalLocal, 0.0)).xyz);
                 const uvInterp = w0
                     .mul(vertexUv(uvs, v0))
                     .add(w1.mul(vertexUv(uvs, v1)))
                     .add(w2.mul(vertexUv(uvs, v2)))
                     .div(invW);
-                // ---- 属性解码（UE NaniteShadeCommon）----
-                // baseTex 是 sRGB 纹理：必须 EOTF 线性化后再进光照——直接当线性
-                // 用 = albedo 提亮 ~2.2γ，输出又被 sRGB 编码 = 双重提亮（树叶发白）
-                const baseTex = texture(baseTexture, uvInterp);
-                // EOTF 只作用 RGB（gltf 的 alpha 通道不做 sRGB 转换）
-                const baseTexLinear = vec4(sRGBTransferEOTF(baseTex.rgb), baseTex.a);
-                let albedo = baseTexLinear.rgb.mul(uBaseColor.rgb);
-                let alpha = baseTexLinear.a.mul(uBaseColor.a);
-                let roughness = uRoughness;
-                let metalness = uMetalness;
-                if (mrTexture) {
-                    const mr = texture(mrTexture, uvInterp);
-                    roughness = mr.g.mul(uRoughness);
-                    metalness = mr.b.mul(uMetalness);
-                }
-                // alphaCoverage（UE bDoScaleMipsForAlphaCoverage 的运行时等价）：
-                // 采样 mip 越高、平均 alpha 越低 → 阈值随 mip 衰减，远处不消失
-                if (definition.alphaMode === "MASK") {
-                    // 解析 mip 级别（UE GetMaterialTextureDensities 同款）：
-                    // 屏幕面积/UV 面积比 → 每纹素像素数。fwidth 在 Discard 后不可用
-                    // （非一致控制流），用三角形屏幕面积与 UV 面积之比代替。
-                    // map.image 在纹理异步加载完成前是 null——此处每次材质 setup 都会
-                    // 执行，无守卫时抛 TypeError 且管线永不编译（软光栅整树不可见根因，
-                    // 错误日志实测）。回退 1024；图像就绪后 setup 重跑自动取到真值。
-                    const mapImage = definition.map?.image as { width?: number; height?: number } | null;
-                    const texSize = mapImage
-                        ? Math.max(mapImage.width ?? 1024, mapImage.height ?? 1024)
-                        : 1024;
-                    const screenArea = area.abs().mul(0.5).max(1e-6);
-                    const uvArea = cross(
-                        vec3(vertexUv(uvs, v1).sub(vertexUv(uvs, v0)), 0.0),
-                        vec3(vertexUv(uvs, v2).sub(vertexUv(uvs, v0)), 0.0)
-                    ).z.abs().mul(0.5).max(1e-9);
-                    // texels per pixel = sqrt(uvArea × texSize² / screenArea)
-                    const texelsPerPixel = uvArea
-                        .mul(float(texSize * texSize))
-                        .div(screenArea)
-                        .sqrt();
-                    // 仅丢弃真透明纹素（alpha<0.05）：vis-buffer 每像素只存最近
-                    // 三角，任何更严的 alpha 丢弃都在制造空洞（后面的叶卡已被深度
-                    // 竞争淘汰无法补位——硬件逐 fragment 深度测试则能露出）。
-                    // 叶卡边缘依赖构建链 texture dilation 的扩色（非白底）
-                    Discard(alpha.lessThan(float(0.05)));
-                }
-                // 法线贴图：TBN 由几何法线 + UV 导数构造（无切线属性）
-                if (normalTexture) {
-                    // 切线由三角形的 UV/位置差解析构造（无 fwidth）：
-                    // T = (dp1*du2 - dp2*du1) / det，B = (dp2*dv1 - dp1*dv2) / det
-                    const nTex = texture(normalTexture, uvInterp).xyz.mul(2.0).sub(1.0);
-                    const dp1 = p1.xyz.sub(p0.xyz);
-                    const dp2 = p2.xyz.sub(p0.xyz);
-                    const duv1 = vertexUv(uvs, v1).sub(vertexUv(uvs, v0));
-                    const duv2 = vertexUv(uvs, v2).sub(vertexUv(uvs, v0));
-                    const det = duv1.x.mul(duv2.y).sub(duv2.x.mul(duv1.y));
-                    const safeDet = select(float(1.0), det, det.abs().greaterThan(1e-9));
-                    const tangent = normalize(
-                        dp1.mul(duv2.y).sub(dp2.mul(duv1.y)).div(safeDet)
-                    );
-                    const bitangent = normalize(
-                        dp2.mul(duv1.x).sub(dp1.mul(duv2.x)).div(safeDet)
-                    );
-                    // 正交化（Gram-Schmidt），避免 T 与 N 不垂直
-                    const T = normalize(tangent.sub(normalWorld.mul(dot(tangent, normalWorld))));
-                    const B = normalize(cross(normalWorld, T));
-                    const nWorld = normalize(
-                        T.mul(nTex.x).add(B.mul(nTex.y)).add(normalWorld.mul(nTex.z))
-                    );
-                    normalWorld = nWorld;
-                }
-                // ---- 光照（简化 PBR：Lambert 漫反射 + GGX 高光近似）----
-                const N = normalWorld;
-                const L = uSunDir;
-                const V = normalize(uCameraPos.sub(worldPos));
-                const H = normalize(L.add(V));
-                const ndotl = max(dot(N, L), 0.0);
-                const ndotv = max(dot(N, V), 1e-4);
-                const ndoth = max(dot(N, H), 0.0);
-                const a = roughness.mul(roughness);
-                const d = a.mul(a).div(
-                    PI.mul(pow(ndoth.mul(ndoth).mul(a.mul(a).sub(1.0)).add(1.0), 2.0))
-                );
-                const k = roughness.mul(roughness).div(8.0);
-                const g = ndotl
-                    .div(ndotl.mul(float(1).sub(k)).add(k))
-                    .mul(ndotv.div(ndotv.mul(float(1).sub(k)).add(k)));
-                const f0 = mix(vec3(0.04), albedo, metalness);
-                const F = f0.add(float(1).sub(f0).mul(pow(float(1).sub(dot(H, V)), 5.0)));
-                const specular = d.mul(g).mul(F).div(max(float(4).mul(ndotv).mul(ndotl), 1e-4));
-                const diffuse = albedo.mul(float(1).sub(metalness)).div(PI);
-                const sunColor = uSunColor.mul(ndotl);
-                const color = diffuse
-                    .add(specular)
-                    .mul(sunColor)
-                    .add(albedo.mul(uAmbientColor));
-                // 输出 opaque alpha=1：vis-buffer resolve 是不透明 pass——MASK
-                // 靠上方 alphaCoverage Discard 抠洞，存活像素的纹理 alpha 是 mip
-                // 渐变半透明值，写进帧缓冲会与页面白底合成（three renderer
-                // alpha 默认 true）→ 树冠斑驳发白（实机截图实锤）。
-                // 光照在线性域完成（albedo 已 EOTF 线性化），输出手动 OETF 编码
-                // 到 sRGB——全屏 resolve quad 直出帧缓冲，不走 three 的输出
-                // colorTransform（实测：无编码则整树变暗）
-                return vec4(sRGBTransferOETF(color), 1.0);
+                return { uvInterp, normalWorld };
+            };
+
+            // uvNode：payload 校验（内联 Discard，fragment 早期求值）+ 透视校正 UV
+            // ——工厂材质的 map/normalMap/MR 采样与 alphaTest 全部引用 uvNode
+            material.uvNode = Fn(() => {
+                const { uvInterp } = fetchPart();
+                return uvInterp;
             })();
-            // MASK 走 colorNode 内的 Discard（alphaCoverage 阈值）；OPAQUE 不裁
-            material.alphaTest = 0.0;
-            material.transparent = false;
+
+            // normalNode：世界法线变换到【视空间】——three 的光照法线槽位是
+            // 视空间（reversed 深度/方向光均在视空间求值），世界法线直给会
+            // N·L 全错 → 树冠近黑（实测）
+            material.normalNode = Fn(() => {
+                const { normalWorld } = fetchPart();
+                // 世界法线 → 视空间：cameraViewMatrix 旋转分量（逆转置对均匀
+                // 缩放/刚体视图矩阵等价）
+                return normalize(cameraViewMatrix.mul(vec4(normalWorld, 0.0)).xyz);
+            })();
+
+            // 工厂 alphaTestNode 硬编码 uv attribute（全屏三角形无 uv 属性）——
+            // 重写为 uvNode 版 mip-fade（同 getBatchedMaterials 的重写）
+            const fly = material as unknown as {
+                alphaTestNode?: unknown;
+                alphaTest: number;
+                uvNode?: unknown;
+            };
+            if (fly.alphaTestNode !== undefined && fly.uvNode) {
+                const map = definition.map as { image?: { width?: number; height?: number } } | null;
+                const texSize = Math.max(
+                    map?.image?.width ?? 1024,
+                    map?.image?.height ?? 1024,
+                    1024
+                );
+                const texelsPerPixel = fwidth(fly.uvNode as never).length().mul(float(texSize));
+                const mipLevel = log2(max(texelsPerPixel, float(1)));
+                const fade = smoothstep(float(1), float(5), mipLevel);
+                fly.alphaTestNode = float(fly.alphaTest).mul(max(float(1).sub(fade), float(0.1)));
+            }
+
             const mesh = new Mesh(geometry, material);
             mesh.name = `nanite-resolve-${m}`;
             mesh.frustumCulled = false;

@@ -28,8 +28,6 @@ export interface NaniteFrameState {
 export interface NaniteRenderBackend {
     update(instances: NaniteMesh[], frame: NaniteFrameState): void;
     setOcclusionSource?(source: OcclusionSource | null): void;
-    /** 软光栅 resolve 的太阳光照（方向=RTE 帧指向太阳；null=回退默认） */
-    setSunLight?(sun: { direction: Vector3; color: Vector3; intensity: number } | null): void;
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer?: "hardware" | "software";
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
@@ -140,15 +138,6 @@ export class NaniteSystem {
         this.m_backend?.setOcclusionSource?.(source);
     }
 
-    /**
-     * 软光栅 resolve 的太阳光照（来自大气系统的当前太阳状态；方向 = RTE 帧指向
-     * 太阳）。null = 大气未启用，resolve 回退内置默认光照。
-     */
-    setSunLight(sun: { direction: Vector3; color: Vector3; intensity: number } | null): void {
-        this.m_sunLight = sun;
-        this.m_backend?.setSunLight?.(sun);
-    }
-    private m_sunLight: { direction: Vector3; color: Vector3; intensity: number } | null = null;
 
     /** Per-frame entry point, called before the scene pass. */
     update(instances: NaniteMesh[], frame: NaniteFrameState): void {

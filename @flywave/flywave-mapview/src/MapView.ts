@@ -4631,18 +4631,6 @@ export class MapView extends EventDispatcher {
                 ? { depthTexture, projection: renderCamera.projectionMatrix }
                 : null
         );
-        // 软光栅 resolve 的太阳光照：大气太阳随 sunTime 动画移动，每帧快照
-        const atmosphere = this.m_sceneEnvironment?.atmosphere;
-        const sun = atmosphere?.sunLightState ?? null;
-        this.m_naniteSystem.setSunLight(
-            sun
-                ? {
-                      direction: sun.direction,
-                      color: new THREE.Vector3(sun.color.r, sun.color.g, sun.color.b),
-                      intensity: sun.intensity
-                  }
-                : null
-        );
         // 空实例表也要推进系统：淘汰管理器需要回收已卸载资产的页内存
         this.m_naniteSystem.update(instances, {
             renderer: this.m_renderer as WebGPURenderer,
