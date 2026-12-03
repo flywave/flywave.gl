@@ -1371,11 +1371,21 @@ export class GpuCutPipeline {
             inverseModel.copy(viewModel).invert();
             camLocal.set(0, 0, 0).applyMatrix4(inverseModel);
             frustum.setFromProjectionMatrix(mvp, camera.coordinateSystem, camera.reversedDepth);
+            // UE per-instance cut: cluster errors are in the asset's local
+            // units, so the screen error must scale with the instance's max
+            // axis scale — a scaled-up instance cuts finer, a shrunk one
+            // coarser. Unscaled instances keep k unchanged (exact identity).
+            const mEl = models[i].elements;
+            const maxScale = Math.max(
+                Math.hypot(mEl[0], mEl[1], mEl[2]),
+                Math.hypot(mEl[4], mEl[5], mEl[6]),
+                Math.hypot(mEl[8], mEl[9], mEl[10])
+            );
             const base = i * INSTANCE_STRIDE;
             data[base + INSTANCE_CAM] = camLocal.x;
             data[base + INSTANCE_CAM + 1] = camLocal.y;
             data[base + INSTANCE_CAM + 2] = camLocal.z;
-            data[base + INSTANCE_K] = k;
+            data[base + INSTANCE_K] = k * maxScale;
             data[base + INSTANCE_TARGET] = this.m_errorTargetPx;
             data[base + INSTANCE_LOADED_PAGES] = this.loadedPages;
             for (let p = 0; p < 6; p++) {
