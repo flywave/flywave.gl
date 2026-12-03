@@ -91,13 +91,24 @@ export class NaniteAsset {
     /**
      * Decodes the next vertex page (coarse to fine). Concurrent calls share the
      * same in-flight page.
+     *
+     * Page selection walks the availability bitmap for the LOWEST unloaded
+     * page instead of a high-water counter: eviction clears bits mid-sequence,
+     * and the coarse-first order guarantees the DAG stays renderable.
      */
     loadNextPage(): Promise<NaniteVertexRange[]> {
         if (this.m_loading) {
             return this.m_loading;
         }
-        const pageIndex = this.resource.loadedPages;
-        if (pageIndex >= this.m_pageFiles.length) {
+        const totalPages = this.m_pageFiles.length;
+        let pageIndex = -1;
+        for (let p = 0; p < totalPages; p++) {
+            if (!this.resource.isPageLoaded(p)) {
+                pageIndex = p;
+                break;
+            }
+        }
+        if (pageIndex === -1 || pageIndex >= totalPages) {
             return Promise.resolve([]);
         }
         const file = this.m_pageFiles[pageIndex];

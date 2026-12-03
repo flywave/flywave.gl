@@ -4595,9 +4595,7 @@ export class MapView extends EventDispatcher {
                 ? { depthTexture, projection: renderCamera.projectionMatrix }
                 : null
         );
-        if (instances.length === 0) {
-            return;
-        }
+        // 空实例表也要推进系统：淘汰管理器需要回收已卸载资产的页内存
         this.m_naniteSystem.update(instances, {
             renderer: this.m_renderer as WebGPURenderer,
             scene: this.m_scene,

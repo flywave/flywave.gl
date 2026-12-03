@@ -42,6 +42,16 @@ export class NaniteSystem {
     private m_occlusion: OcclusionSource | null = null;
     /** Maximum vertex pages decoded per frame (across all instances). */
     private m_pageBudgetPerFrame = 2;
+    /**
+     * Live-vertex memory budget in bytes across all assets (position+normal
+     * +uv floats per vertex). 0 = unbounded (default; no eviction). When the
+     * total exceeds the budget, whole assets outside the current visible
+     * instance set are evicted least-recently-seen first.
+     */
+    private m_pageByteBudget = 0;
+    /** Asset → last frame index it appeared in the visible instance list. */
+    private readonly m_lastSeenFrame = new Map<NaniteAsset, number>();
+    private m_frameIndex = 0;
     private m_disposed = false;
 
     constructor(renderer: WebGPURenderer) {
@@ -53,6 +63,14 @@ export class NaniteSystem {
     }
     set pageBudgetPerFrame(budget: number) {
         this.m_pageBudgetPerFrame = Math.max(0, Math.floor(budget));
+    }
+
+    /** Live-vertex memory budget in bytes (0 = unbounded; no eviction). */
+    get pageByteBudget(): number {
+        return this.m_pageByteBudget;
+    }
+    set pageByteBudget(budget: number) {
+        this.m_pageByteBudget = Math.max(0, Math.floor(budget));
     }
 
     /** 光栅化路径（转发给 backend；缺省 hardware） */
@@ -94,8 +112,73 @@ export class NaniteSystem {
         if (this.m_disposed) {
             return;
         }
-        this.schedulePages(instances, frame);
-        this.m_backend?.update(instances, frame);
+        this.m_frameIndex++;
+        this.evictIfNeeded(instances);
+        if (instances.length > 0) {
+            this.schedulePages(instances, frame);
+            this.m_backend?.update(instances, frame);
+        }
+    }
+
+    /** Bytes of live (decoded) vertex data for one asset. */
+    private liveBytes(asset: NaniteAsset): number {
+        const stride = asset.resource.meta.hasUVs ? 32 : 24;
+        return asset.resource.arenaStats().usedVertices * stride;
+    }
+
+    /**
+     * UE StreamingManager-style budget eviction, whole-asset granularity:
+     * when live vertex bytes exceed {@link pageByteBudget}, assets OUTSIDE the
+     * current visible instance set are evicted least-recently-seen first (all
+     * pages of the asset at once). Per-page LRU inside a visible asset needs a
+     * CPU-visible cut signal and is deliberately not approximated here.
+     */
+    private evictIfNeeded(instances: NaniteMesh[]): void {
+        const budget = this.m_pageByteBudget;
+        if (budget <= 0) {
+            return;
+        }
+        // Refresh visibility recency.
+        for (const mesh of instances) {
+            this.m_lastSeenFrame.set(mesh.asset, this.m_frameIndex);
+        }
+
+        let total = 0;
+        for (const mesh of instances) {
+            total += this.liveBytes(mesh.asset);
+        }
+        const seenAssets = [...this.m_lastSeenFrame.entries()].filter(([, seen]) => seen > 0);
+        for (const [asset] of seenAssets) {
+            if (!instances.some(mesh => mesh.asset === asset)) {
+                total += this.liveBytes(asset);
+            }
+        }
+        if (total <= budget) {
+            return;
+        }
+
+        // Eviction candidates: assets absent from the visible set, oldest
+        // first. Evict whole assets until under budget.
+        const absent = seenAssets
+            .filter(([asset]) => !instances.some(mesh => mesh.asset === asset))
+            .sort((a, b) => a[1] - b[1]);
+        for (const [asset, seen] of absent) {
+            if (total <= budget) {
+                break;
+            }
+            const bytes = this.liveBytes(asset);
+            if (bytes === 0) {
+                continue;
+            }
+            const resource = asset.resource;
+            for (let p = 0; p < resource.totalPages; p++) {
+                resource.freePage(p);
+            }
+            total -= bytes;
+            // Drop the recency entry: a re-appearance starts fresh (and the
+            // streaming scheduler re-loads its pages immediately).
+            this.m_lastSeenFrame.delete(asset);
+        }
     }
 
     /**

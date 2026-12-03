@@ -204,6 +204,19 @@ async function main(): Promise<void> {
 
     // The engine renders on demand: keep requesting frames so base tiles and
     // Nanite page streaming keep progressing while the test is open.
+    // `?mem=N`：页内存预算（MB，0 = 不限）——淘汰管理器的可见可调旋钮。
+    const memParam = Number.parseFloat(new URLSearchParams(window.location.search).get("mem") ?? "");
+    if (Number.isFinite(memParam) && memParam >= 0) {
+        const applyBudget = (): void => {
+            const sys = (mapView as unknown as { m_naniteSystem?: { pageByteBudget: number } }).m_naniteSystem;
+            if (sys) {
+                sys.pageByteBudget = memParam * 1024 * 1024;
+            } else {
+                setTimeout(applyBudget, 200);
+            }
+        };
+        applyBudget();
+    }
     const tick = (): void => {
         // Schedule first: a throwing update must not kill the loop (that made
         // the tree flash once and then the canvas went black).
