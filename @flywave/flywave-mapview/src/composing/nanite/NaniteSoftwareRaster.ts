@@ -886,9 +886,14 @@ export class NaniteSoftwareRaster {
                         .or(materialHit.not())
                 );
                 // 三个顶点（共享顶点池绝对下标）→ 世界坐标 → 裁剪坐标 → 屏幕
-                const v0 = compact.element(offset);
-                const v1 = compact.element(offset.add(uint(1)));
-                const v2 = compact.element(offset.add(uint(2)));
+                // 打包索引必须先剥实例位（低 24 位 = arena 全局槽位）——直接
+                // 用打包值读属性存储，inst≥1 的树全部越界（WebGPU OOB 返回 0）
+                // → UV/法线垃圾 → 颜色噪点团（近景树叶平坦噪点的根因；光栅
+                // 内核有 mask24 而此处漏了）
+                const mask24 = uint(0xffffff);
+                const v0 = compact.element(offset).bitAnd(mask24);
+                const v1 = compact.element(offset.add(uint(1))).bitAnd(mask24);
+                const v2 = compact.element(offset.add(uint(2))).bitAnd(mask24);
                 const model = mat4FromStorage(models, inst.mul(uint(16)));
                 const p0 = model.mul(vec4(vertexPosition(positions, v0), 1.0));
                 const p1 = model.mul(vec4(vertexPosition(positions, v1), 1.0));
@@ -977,6 +982,12 @@ export class NaniteSoftwareRaster {
                         .mul(float(texSize * texSize))
                         .div(screenArea)
                         .sqrt();
+                    // ⚠ mip 级乘 texSize 是刻意保留的覆盖率补偿：UE 依赖纹理导入
+                    // 期 bDoScaleMipsForAlphaCoverage（各 mip alpha 预缩放保覆盖率）
+                    // + 固定阈值；我们的纹理无该预处理（mip alpha 均值随层级衰减），
+                    // 高估 mip 级 → decay 恒 1 → 阈值降到 0.1×cutoff 补偿覆盖率。
+                    // 若按 UE 原文 log2(texelsPerPixel) 固定阈值，整树丢叶（实测）。
+                    // 正解 = 构建链 dilate 阶段做 alpha mip 缩放（待办）。
                     const mipLevel = log2(max(texelsPerPixel, float(1)).mul(float(texSize)));
                     const fade = smoothstep(float(1), float(5), mipLevel);
                     const threshold = float(definition.alphaCutoff).mul(
