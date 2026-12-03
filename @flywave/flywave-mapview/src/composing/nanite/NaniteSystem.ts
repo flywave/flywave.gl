@@ -63,6 +63,25 @@ export class NaniteSystem {
     private readonly m_scratchMat = new Matrix4();
     private readonly m_scratchCam = new Vector3();
     private readonly m_scratchSize = new Vector2();
+    /** 预算超限告警的边沿标记：越界时告警一次，回到界内复位（不逐帧刷屏） */
+    private m_budgetBreached = false;
+
+    /** 流式/淘汰的累计观测（HUD / 长时行为观察用；数值在 evictIfNeeded 内结账） */
+    readonly stats = {
+        /** 已解码顶点字节总量（所有见过的资产；每帧淘汰后口径） */
+        liveBytes: 0,
+        /** 上界（pageByteBudget；0 = 未配置预算） */
+        budget: 0,
+        /** 当前是否超限（淘汰跑完后仍 > budget） */
+        overBudget: false,
+        /** 累计整资产淘汰数 */
+        evictedAssets: 0,
+        /** 累计页淘汰数（含整资产淘汰展开的页） */
+        evictedPages: 0,
+        /** Σ已加载页 / Σ总页数（所有见过资产） */
+        loadedPages: 0,
+        totalPages: 0
+    };
 
     constructor(renderer: WebGPURenderer) {
         this.capabilities = detectNaniteCapabilities(renderer);
@@ -160,22 +179,45 @@ export class NaniteSystem {
             this.m_lastSeenFrame.set(mesh.asset, this.m_frameIndex);
         }
 
-        let total = 0;
+        // 字节账按【asset 去重】累加：同 asset 的全部实例共享一份解码数据，
+        // 按 mesh 累加会把总量乘上实例数（500 实例 = 500 倍虚高，预算判定全歪）
+        const activeAssets = new Set<NaniteAsset>();
         for (const mesh of instances) {
-            total += this.liveBytes(mesh.asset);
+            activeAssets.add(mesh.asset);
+        }
+        let total = 0;
+        let loadedPages = 0;
+        let totalPages = 0;
+        for (const asset of activeAssets) {
+            total += this.liveBytes(asset);
+            loadedPages += asset.loadedPages;
+            totalPages += asset.totalPages;
         }
         const seenAssets = [...this.m_lastSeenFrame.entries()].filter(([, seen]) => seen > 0);
         for (const [asset] of seenAssets) {
-            if (!instances.some(mesh => mesh.asset === asset)) {
+            if (!activeAssets.has(asset)) {
                 total += this.liveBytes(asset);
+                loadedPages += asset.loadedPages;
+                totalPages += asset.totalPages;
             }
         }
+        // 观测口径先于早退结账：预算未配置/未超限的帧也要刷新（HUD 读数）
+        const record = this.stats;
+        record.liveBytes = total;
+        record.budget = budget;
+        record.loadedPages = loadedPages;
+        record.totalPages = totalPages;
         if (total <= budget) {
+            // 回到界内：复位告警边沿
+            record.overBudget = false;
+            this.m_budgetBreached = false;
             return;
         }
 
         // Eviction candidates, in order: ①整资产离开可见集（LRU 最老先）
         // ②可见资产的页——页级 LRU（mirrorCuts 产出的 selected 之外且陈旧）。
+        let evictedAssets = 0;
+        let evictedPages = 0;
         const absent = seenAssets
             .filter(([asset]) => !instances.some(mesh => mesh.asset === asset))
             .sort((a, b) => a[1] - b[1]);
@@ -189,52 +231,70 @@ export class NaniteSystem {
             }
             const resource = asset.resource;
             for (let p = 0; p < resource.totalPages; p++) {
-                resource.freePage(p);
+                if (resource.isPageLoaded(p)) {
+                    evictedPages++;
+                    resource.freePage(p);
+                }
             }
             total -= bytes;
+            evictedAssets++;
             this.m_lastSeenFrame.delete(asset);
             this.m_pageLastUsed.delete(asset);
         }
-        if (total <= budget) {
-            return;
-        }
-        // 页级 LRU：可见资产内、不在当前 selected 集且 lastUsed 陈旧的页。
-        for (const mesh of instances) {
-            if (total <= budget) {
-                break;
-            }
-            const asset = mesh.asset;
-            const stride = byteStride(asset);
-            const resource = asset.resource;
-            const pageLastUsed = this.m_pageLastUsed.get(asset);
-            const selected = this.m_lastSelected.get(asset);
-            if (!pageLastUsed) {
-                continue;
-            }
-            const stale: number[] = [];
-            for (let p = 0; p < resource.totalPages; p++) {
-                if (!resource.isPageLoaded(p)) {
-                    continue;
-                }
-                if (selected && selected.has(p)) {
-                    continue;
-                }
-                // 从未进过镜像的页（刚加载）按上次镜像时刻起算：保证至少一个
-                // 镜像周期的宽限，否则载入即被 90 帧陈旧判定误杀（抖动根因）。
-                const used = pageLastUsed.get(p) ?? (this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL);
-                if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
-                    stale.push(p);
-                }
-            }
-            stale.sort((a, b) => (pageLastUsed.get(a) ?? 0) - (pageLastUsed.get(b) ?? 0));
-            for (const p of stale) {
+        if (total > budget) {
+            // 页级 LRU：可见资产内、不在当前 selected 集且 lastUsed 陈旧的页。
+            // 按 asset 去重遍历（同 asset 实例共享页表，按 mesh 跑是重复扫描）
+            for (const asset of activeAssets) {
                 if (total <= budget) {
                     break;
                 }
-                const pageBytes = resource.pageVertexSpan(p) * stride;
-                resource.freePage(p);
-                total -= pageBytes;
+                const stride = byteStride(asset);
+                const resource = asset.resource;
+                const pageLastUsed = this.m_pageLastUsed.get(asset);
+                const selected = this.m_lastSelected.get(asset);
+                if (!pageLastUsed) {
+                    continue;
+                }
+                const stale: number[] = [];
+                for (let p = 0; p < resource.totalPages; p++) {
+                    if (!resource.isPageLoaded(p)) {
+                        continue;
+                    }
+                    if (selected && selected.has(p)) {
+                        continue;
+                    }
+                    // 从未进过镜像的页（刚加载）按上次镜像时刻起算：保证至少一个
+                    // 镜像周期的宽限，否则载入即被 90 帧陈旧判定误杀（抖动根因）。
+                    const used = pageLastUsed.get(p) ?? (this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL);
+                    if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
+                        stale.push(p);
+                    }
+                }
+                stale.sort((a, b) => (pageLastUsed.get(a) ?? 0) - (pageLastUsed.get(b) ?? 0));
+                for (const p of stale) {
+                    if (total <= budget) {
+                        break;
+                    }
+                    const pageBytes = resource.pageVertexSpan(p) * stride;
+                    resource.freePage(p);
+                    total -= pageBytes;
+                    evictedPages++;
+                }
             }
+        }
+        // 上界断言：淘汰跑完仍超界 = 预算配得太小（selected 集本身就超预算）或
+        // 记账漂移——边沿告警一次，回界内复位（不逐帧刷屏）。
+        record.liveBytes = total;
+        record.overBudget = total > budget;
+        record.evictedAssets += evictedAssets;
+        record.evictedPages += evictedPages;
+        if (record.overBudget && !this.m_budgetBreached) {
+            this.m_budgetBreached = true;
+            console.warn(
+                `[nanite] 页预算超限且淘汰后仍无法回落：live ${(total / 1048576).toFixed(1)}MB > budget ${(budget / 1048576).toFixed(1)}MB（selected 集超过预算本身？可见资产的工作集大于预算，或预算配得太小）`
+            );
+        } else if (!record.overBudget) {
+            this.m_budgetBreached = false;
         }
     }
 

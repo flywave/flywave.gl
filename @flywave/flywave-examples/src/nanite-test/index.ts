@@ -309,6 +309,15 @@ async function main(): Promise<void> {
         m_naniteSystem?: {
             errorTargetPx: number;
             rasterizer: "hardware" | "software";
+            stats?: {
+                liveBytes: number;
+                budget: number;
+                overBudget: boolean;
+                evictedAssets: number;
+                evictedPages: number;
+                loadedPages: number;
+                totalPages: number;
+            };
             m_backend?: { stats: { instances: number; visible: number; submitted: number } };
         }
     });
@@ -338,12 +347,17 @@ async function main(): Promise<void> {
         const errorLine = pageErrors.length > 0
             ? `⚠ errors ${pageErrors.length}（最新: ${pageErrors[pageErrors.length - 1].slice(0, 120)}）`
             : "errors 0";
+        const st = sys?.stats;
+        const memLine = st && st.budget > 0
+            ? `mem ${((st.liveBytes / 1048576) || 0).toFixed(1)}/${(st.budget / 1048576).toFixed(0)}MB${st.overBudget ? " ⚠超限" : ""} · 淘汰 ${st.evictedAssets} 资产 / ${st.evictedPages} 页 · 页 ${st.loadedPages}/${st.totalPages}`
+            : `mem 无预算 · 页 ${st ? st.loadedPages : "?"}/${st ? st.totalPages : "?"}`;
         status.textContent = [
             `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
             `pages ${tree.asset.loadedPages}/${tree.asset.totalPages}`,
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
             `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
+            memLine,
             errorLine
         ].join("\n");
         requestAnimationFrame(updateStatus);
