@@ -219,7 +219,9 @@ export class NaniteSystem {
                 if (selected && selected.has(p)) {
                     continue;
                 }
-                const used = pageLastUsed.get(p) ?? 0;
+                // 从未进过镜像的页（刚加载）按上次镜像时刻起算：保证至少一个
+                // 镜像周期的宽限，否则载入即被 90 帧陈旧判定误杀（抖动根因）。
+                const used = pageLastUsed.get(p) ?? (this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL);
                 if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
                     stale.push(p);
                 }
