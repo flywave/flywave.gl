@@ -76,6 +76,8 @@ import {
     texture,
     uint,
     uniform,
+    sRGBTransferEOTF,
+    sRGBTransferOETF,
     uvec2,
     vec2,
     vec3,
@@ -938,9 +940,13 @@ export class NaniteSoftwareRaster {
                     .add(w2.mul(vertexUv(uvs, v2)))
                     .div(invW);
                 // ---- 属性解码（UE NaniteShadeCommon）----
+                // baseTex 是 sRGB 纹理：必须 EOTF 线性化后再进光照——直接当线性
+                // 用 = albedo 提亮 ~2.2γ，输出又被 sRGB 编码 = 双重提亮（树叶发白）
                 const baseTex = texture(baseTexture, uvInterp);
-                let albedo = baseTex.rgb.mul(uBaseColor.rgb);
-                let alpha = baseTex.a.mul(uBaseColor.a);
+                // EOTF 只作用 RGB（gltf 的 alpha 通道不做 sRGB 转换）
+                const baseTexLinear = vec4(sRGBTransferEOTF(baseTex.rgb), baseTex.a);
+                let albedo = baseTexLinear.rgb.mul(uBaseColor.rgb);
+                let alpha = baseTexLinear.a.mul(uBaseColor.a);
                 let roughness = uRoughness;
                 let metalness = uMetalness;
                 if (mrTexture) {
@@ -1031,8 +1037,11 @@ export class NaniteSoftwareRaster {
                 // 输出 opaque alpha=1：vis-buffer resolve 是不透明 pass——MASK
                 // 靠上方 alphaCoverage Discard 抠洞，存活像素的纹理 alpha 是 mip
                 // 渐变半透明值，写进帧缓冲会与页面白底合成（three renderer
-                // alpha 默认 true）→ 树冠斑驳发白（实机截图实锤）
-                return vec4(color, 1.0);
+                // alpha 默认 true）→ 树冠斑驳发白（实机截图实锤）。
+                // 光照在线性域完成（albedo 已 EOTF 线性化），输出手动 OETF 编码
+                // 到 sRGB——全屏 resolve quad 直出帧缓冲，不走 three 的输出
+                // colorTransform（实测：无编码则整树变暗）
+                return vec4(sRGBTransferOETF(color), 1.0);
             })();
             // MASK 走 colorNode 内的 Discard（alphaCoverage 阈值）；OPAQUE 不裁
             material.alphaTest = 0.0;
