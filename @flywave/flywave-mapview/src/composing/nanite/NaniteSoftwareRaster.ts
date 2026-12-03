@@ -982,18 +982,11 @@ export class NaniteSoftwareRaster {
                         .mul(float(texSize * texSize))
                         .div(screenArea)
                         .sqrt();
-                    // ⚠ mip 级乘 texSize 是刻意保留的覆盖率补偿：UE 依赖纹理导入
-                    // 期 bDoScaleMipsForAlphaCoverage（各 mip alpha 预缩放保覆盖率）
-                    // + 固定阈值；我们的纹理无该预处理（mip alpha 均值随层级衰减），
-                    // 高估 mip 级 → decay 恒 1 → 阈值降到 0.1×cutoff 补偿覆盖率。
-                    // 若按 UE 原文 log2(texelsPerPixel) 固定阈值，整树丢叶（实测）。
-                    // 正解 = 构建链 dilate 阶段做 alpha mip 缩放（待办）。
-                    const mipLevel = log2(max(texelsPerPixel, float(1)).mul(float(texSize)));
-                    const fade = smoothstep(float(1), float(5), mipLevel);
-                    const threshold = float(definition.alphaCutoff).mul(
-                        max(float(1).sub(fade), float(0.1))
-                    );
-                    Discard(alpha.lessThan(threshold));
+                    // 仅丢弃真透明纹素（alpha<0.05）：vis-buffer 每像素只存最近
+                    // 三角，任何更严的 alpha 丢弃都在制造空洞（后面的叶卡已被深度
+                    // 竞争淘汰无法补位——硬件逐 fragment 深度测试则能露出）。
+                    // 叶卡边缘依赖构建链 texture dilation 的扩色（非白底）
+                    Discard(alpha.lessThan(float(0.05)));
                 }
                 // 法线贴图：TBN 由几何法线 + UV 导数构造（无切线属性）
                 if (normalTexture) {

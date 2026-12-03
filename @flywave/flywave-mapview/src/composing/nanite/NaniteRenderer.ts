@@ -375,9 +375,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
                             this.m_sunColorScratch
                                 .copy(color)
                                 .multiplyScalar(Math.min(intensity, 1));
+                            // 环境光系数标定：0.22 ≈ 硬件路径叶冠亮度（同位姿像素
+                            // 采样实测校准——0.45 时叶冠偏亮黄绿，硬件为深橄榄绿）
                             this.m_ambientScratch
                                 .copy(this.m_sunColorScratch)
-                                .multiplyScalar(0.45);
+                                .multiplyScalar(0.22);
                             raster.setLighting(direction, this.m_sunColorScratch, this.m_ambientScratch);
                         }
                         raster.raster({
