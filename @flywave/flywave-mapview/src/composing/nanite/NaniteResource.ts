@@ -177,6 +177,7 @@ export class NaniteResource {
         this.m_positions = new Float32Array(meta.vertexCount * 3);
         this.m_normals = new Float32Array(meta.vertexCount * 3);
         this.m_uvs = meta.hasUVs ? new Float32Array(meta.vertexCount * 2) : null;
+        this.m_pageBitmap = new Uint32Array((meta.pages.length + 31) >>> 5);
         // clusterTriMat 是"每三角一个材质"的紧凑流，按下标 = 累计三角形序寻址；
         // clusterRange[2] 是混合位宽索引流的字节偏移（u16 簇一字节顶两索引），
         // 直接 /3 会在首个 u16 簇之后整体错位（树皮被路由进叶子段 → 树干发绿）。
@@ -221,7 +222,14 @@ export class NaniteResource {
         return this.meta.pages.length;
     }
     get isComplete(): boolean {
-        return this.m_loadedPages >= this.totalPages;
+        // Bitmap is the source of truth (decode order is now free); the
+        // counter is only a progress display.
+        for (let i = 0; i < this.totalPages; i++) {
+            if (!this.isPageLoaded(i)) {
+                return false;
+            }
+        }
+        return this.totalPages > 0;
     }
 
     clusterPageOf(cluster: number): number {
@@ -234,12 +242,14 @@ export class NaniteResource {
     }
 
     /**
-     * Decodes one page into the pre-allocated attribute arrays. Pages must be
-     * decoded in order (coarse to fine).
+     * Decodes one page into the pre-allocated attribute arrays. Pages used to
+     * be forced to decode in order; the availability bitmap (pageBitmap) is
+     * the streaming gate now, so the loader may decode in any order (see
+     * NaniteCutPipeline availability-bitfield migration).
      */
     decodePage(pageIndex: number, bytes: Uint8Array): NaniteVertexRange[] {
-        if (pageIndex !== this.m_loadedPages) {
-            throw new Error(`Nanite page must be decoded in order: expected ${this.m_loadedPages}, got ${pageIndex}`);
+        if (pageIndex < 0 || pageIndex >= this.totalPages || this.isPageLoaded(pageIndex)) {
+            throw new Error(`Nanite page ${pageIndex} is out of range or already decoded`);
         }
         const list: number[] = [];
         for (let c = 0; c < this.clusterCount; c++) {
@@ -280,7 +290,32 @@ export class NaniteResource {
             }
         }
         this.m_loadedPages = pageIndex + 1;
+        this.markPageLoaded(pageIndex);
         return ranges;
+    }
+
+    /**
+     * Per-page availability bitmap — the streaming gate the GPU cut reads
+     * (replaces the scalar `loadedPages` comparisons page by page). Pages may
+     * be marked/unmarked in any order; eviction clears its bit.
+     */
+    private readonly m_pageBitmap: Uint32Array;
+
+    markPageLoaded(pageIndex: number): void {
+        this.m_pageBitmap[pageIndex >>> 5] |= 1 << (pageIndex & 31);
+    }
+
+    unmarkPageLoaded(pageIndex: number): void {
+        this.m_pageBitmap[pageIndex >>> 5] &= ~(1 << (pageIndex & 31)) >>> 0;
+    }
+
+    isPageLoaded(pageIndex: number): boolean {
+        return (this.m_pageBitmap[pageIndex >>> 5] & (1 << (pageIndex & 31))) !== 0;
+    }
+
+    /** Raw bitmap words for upload to the GPU cut's availability gate. */
+    get pageBitmap(): Uint32Array {
+        return this.m_pageBitmap;
     }
 
     clusterSphere(cluster: number): ArrayLike<number> {
