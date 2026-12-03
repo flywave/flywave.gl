@@ -205,6 +205,12 @@ const DEFAULT_MAX_COLOR_ATTACHMENT_BYTES = 32;
 // i.e. 40 B per sample — above the WebGPU default of 32. Probed once per page
 // and passed as requiredLimits when the adapter supports more.
 let maxColorAttachmentBytesPerSample = DEFAULT_MAX_COLOR_ATTACHMENT_BYTES;
+/** 适配器的 maxBufferSize（nanite 全局压实缓冲在大资产 ×256 实例下可达
+ *  数百 MB，超 WebGPU 默认 256MB 上限——GPUValidationError 刷屏整树不画）。
+ *  0 = 未探测（WebGL 回退 / 无 adapter）。 */
+let adapterMaxBufferSize = 0;
+/** 适配器的 maxStorageBufferBindingSize（nanite compact 作 compute storage 绑定的上限）。 */
+let adapterMaxStorageBufferBindingSize = 0;
 
 /**
  * Queries the adapter's `maxColorAttachmentBytesPerSample` so the device can be
@@ -221,10 +227,23 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
         const gpu = (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown> } })
             .gpu;
         const adapter = await gpu?.requestAdapter?.();
-        const limit = (adapter as { limits?: { maxColorAttachmentBytesPerSample?: number } } | null)
-            ?.limits?.maxColorAttachmentBytesPerSample;
-        if (typeof limit === "number") {
-            maxColorAttachmentBytesPerSample = limit;
+        const limits = (adapter as {
+            limits?: {
+                maxColorAttachmentBytesPerSample?: number;
+                maxBufferSize?: number;
+                maxStorageBufferBindingSize?: number;
+            };
+        } | null)?.limits;
+        if (typeof limits?.maxColorAttachmentBytesPerSample === "number") {
+            maxColorAttachmentBytesPerSample = limits.maxColorAttachmentBytesPerSample;
+        }
+        if (typeof limits?.maxBufferSize === "number") {
+            adapterMaxBufferSize = limits.maxBufferSize;
+        }
+        // nanite compact 同时作为 compute 的 storage 绑定：绑定大小上限也要一并
+        // 提升（默认 128MB，与 maxBufferSize 是两道独立的墙）
+        if (typeof limits?.maxStorageBufferBindingSize === "number") {
+            adapterMaxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
         }
     } catch {
         // Keep the default — pipeline creation errors are reported by three.
@@ -1238,6 +1257,19 @@ export class MapView extends EventDispatcher {
                 if (maxColorAttachmentBytesPerSample > DEFAULT_MAX_COLOR_ATTACHMENT_BYTES) {
                     Object.assign(rendererParams.requiredLimits!, {
                         maxColorAttachmentBytesPerSample
+                    });
+                }
+                // 请求适配器自身的 maxBufferSize（≥ 默认 256MB）：nanite 大资产
+                // 全局压实缓冲可超默认上限，CreateBuffer 校验失败会整帧丢弃。
+                // 值 = 适配器自己的 limit，requestDevice 必然满足。
+                if (adapterMaxBufferSize > 0) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxBufferSize: adapterMaxBufferSize
+                    });
+                }
+                if (adapterMaxStorageBufferBindingSize > 0) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxStorageBufferBindingSize: adapterMaxStorageBufferBindingSize
                     });
                 }
                 return this.m_renderer.init();

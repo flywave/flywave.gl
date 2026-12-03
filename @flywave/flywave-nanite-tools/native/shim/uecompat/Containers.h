@@ -82,6 +82,10 @@ public:
 
     void Reset(int32 /*NewMax*/ = 0) { Inner.clear(); }
     void Empty(int32 /*NewMax*/ = 0) { Inner.clear(); }
+    // UE TArray::Init(值, N)：填充重置（Cluster.cpp SimplifyTriangles 后的
+    // ExternalEdges 必须零填充——SetNum 缩容保留旧字节，非 Locked 边残留
+    // 旧旗标被当外边：堆外溢 + 邻接污染，Dracaena 装配模型 delta=40 实锤）
+    void Init(T Value, int32 Count) { Inner.assign((size_t)Count, Value); }
     void SetNum(int32 N) { Inner.resize((size_t)N); }
     void SetNum(int32 N, EAllowShrinking) { Inner.resize((size_t)N); }
     void SetNumUninitialized(int32 N) { Inner.resize((size_t)N); }

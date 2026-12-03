@@ -165,9 +165,12 @@ async function main(): Promise<void> {
             }).backend?.device
         ) ?? null;
         const bag = (window as unknown as { __pageErrors: string[] }).__pageErrors;
-        device?.addEventListener("uncapturederror", ev =>
-            bag.push(`gpu: ${String((ev as unknown as { error: unknown }).error).slice(0, 400)}`)
-        );
+        device?.addEventListener("uncapturederror", ev => {
+            // GPUValidationError 必须取 .message——String(error) 只得到
+            // "[object GPUValidationError]"（多资产 GPU 校验刷屏时全靠它定位）
+            const err = (ev as unknown as { error?: { message?: string } }).error;
+            bag.push(`gpu: ${err?.message ?? String(err)}`.slice(0, 500));
+        });
     }
 
     // Terrain + elevation tiles: `?ground=1` 显式开启；默认纯树测试（地面/影像全部
@@ -180,12 +183,28 @@ async function main(): Promise<void> {
     }
 
     const loader = new NaniteLoader();
+    // `?assets=a,b`：多资产 bench（跨 pipeline/HZB 共享路径的真实消费者）。
+    // 主资产照旧 RESOURCE_URL，附加资产从 /nanite/v3/<名>.nanite.json 加载，
+    // 实例按下标轮询分配（物种在林丛间交错）。
+    const extraNames = (params.get("assets") ?? "")
+        .split(",")
+        .map(name => name.trim())
+        .filter(Boolean);
     const tree = await loader.load(RESOURCE_URL);
+    const trees = [tree];
+    const treeLabels = [RESOURCE_URL.split("/").pop()?.replace(/\.nanite\.json$/, "") ?? "primary"];
+    for (const name of extraNames) {
+        const extra = await loader.load(`/nanite/v3/${name}.nanite.json`);
+        trees.push(extra);
+        treeLabels.push(name);
+    }
     // `?blend=1`：叶材质改成 BLEND（运行时验证台架——软光栅透明回退路径。
     // 必须在首帧渲染前改：resolve/批处理材质都按 meta.alphaMode 一次性构建）
     if (params.get("blend") === "1") {
-        for (const mat of tree.asset.meta.materials) {
-            mat.alphaMode = "BLEND";
+        for (const t of trees) {
+            for (const mat of t.asset.meta.materials) {
+                mat.alphaMode = "BLEND";
+            }
         }
     }
     // `?sw=1`：软光栅路径（系统+后端首帧惰性创建，与 mem 旋钮同样重试等待）
@@ -239,7 +258,9 @@ async function main(): Promise<void> {
 
     for (let i = 0; i < spawnCount; i++) {
         const centre = centres[i % centres.length];
-        const instance = i === 0 ? tree : tree.instantiate();
+        // 多资产：按下标轮询分配物种（0 号恒为主资产）；单资产时退化为原行为
+        const src = trees[i % trees.length];
+        const instance = i === 0 ? tree : src.instantiate();
         if (minimal) {
             // 确定性横排：间距 9m，朝向 0，等比 1——只留下"树的数量"这一个变量
             instance.position.set((i - (spawnCount - 1) / 2) * 9, -60, 0);
@@ -351,9 +372,13 @@ async function main(): Promise<void> {
         const memLine = st && st.budget > 0
             ? `mem ${((st.liveBytes / 1048576) || 0).toFixed(1)}/${(st.budget / 1048576).toFixed(0)}MB${st.overBudget ? " ⚠超限" : ""} · 淘汰 ${st.evictedAssets} 资产 / ${st.evictedPages} 页 · 页 ${st.loadedPages}/${st.totalPages}`
             : `mem 无预算 · 页 ${st ? st.loadedPages : "?"}/${st ? st.totalPages : "?"}`;
+        // 多资产：逐资产页数（流式进度对账）
+        const perAssetPages = trees
+            .map((t, i) => `${treeLabels[i]} ${t.asset.loadedPages}/${t.asset.totalPages}`)
+            .join(" · ");
         status.textContent = [
             `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
-            `pages ${tree.asset.loadedPages}/${tree.asset.totalPages}`,
+            `pages ${perAssetPages}`,
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
             `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,

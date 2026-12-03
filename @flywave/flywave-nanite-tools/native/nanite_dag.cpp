@@ -234,7 +234,10 @@ void FClusterDAG::Build()
         }
 
         //（ClusterDAG.cpp:1130-1141 ON_SCOPE_EXIT：层池替换为本层新产出父簇）
-        check(ClusterOffset < NumClusters);
+        // SplitCluster 按 UE 原文可返回 false（分区失败），本层零父簇 → 以当前
+        // 层（全部 ≤MaxClusterSize）为终端根集，与"整层无净收缩"同出口
+        if ((uint32)NumClusters.load() <= (uint32)ClusterOffset)
+            break;
         MeshInput[0].Reset();
         for (uint32 ClusterIndex = ClusterOffset; ClusterIndex < (uint32)NumClusters.load(); ClusterIndex++)
             MeshInput[0].Add(FClusterRef(ClusterIndex));
@@ -504,16 +507,10 @@ bool SplitCluster(FCluster& Merged, TArray<FCluster>& Clusters, std::atomic<int3
         }
     }
 
-    // UE 以逐级减目标的重试保证本函数总能产出父簇（DAG 不变量：组必有父）。
-    // 简化饿死的组（开放边叶子网格）重试耗尽仍未达预算时，按 bIsSingleCluster
-    // 同款处理：整组合并为单父簇（保留简化结果，防层循环死转）。
-    ParentEnd = (NumClusters += 1);
-    ParentStart = ParentEnd - 1;
-
-    Clusters.SetNum(NumClusters.load());
-    Clusters[ParentStart] = Merged;
-    Clusters[ParentStart].Bound();
-    return true;
+    // UE 原文：分区失败（Ranges > NumParents）返回 false，本层不产父簇——
+    // 层循环以当前 ≤MaxClusterSize 层为终端根集。此前自创回退把超限合并簇
+    // 整个当单父簇（verify 簇形超限 + crack 3簇/1簇 裂缝的双重来源）。
+    return false;
 }
 
 /* ---------- ReduceGroup（ClusterDAG.cpp:1378-1620；voxels/curves 分支裁剪） ---------- */
@@ -562,6 +559,14 @@ void FClusterDAG::ReduceGroup(std::atomic<int32>& NumClusters, uint32 MaxCluster
 
     //（ClusterDAG.cpp:155-156：Bounds / LODBounds 均为球集合成）
     Group.LODBounds = FSphere3f(Children_LODBounds.GetData(), Children_LODBounds.Num());
+    // 严格包含收尾：FSphere3f 并集的 float32 累加链可留 ~1e-3 欠包含（Dracaena
+    // 实测 10 簇超出 0.0013）。验收门槛 6（子球 ⊆ 组球）与割剔除保守性都依赖
+    // 严格包含；UE 无此验收门槛故原文无此步骤。
+    for (const FSphere3f& Child : Children_LODBounds)
+    {
+        const float Dist = (Child.Center - Group.LODBounds.Center).Size();
+        Group.LODBounds.W = FMath::Max(Group.LODBounds.W, Dist + Child.W);
+    }
     Group.Bounds = FBounds3f();
     for (const FSphere3f& Sphere : Children_Bounds)
     {

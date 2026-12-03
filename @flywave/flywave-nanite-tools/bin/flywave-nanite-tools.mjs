@@ -23,4 +23,12 @@ if (!fs.existsSync(cliPath)) {
     process.exit(1);
 }
 
-await import(cliPath);
+// CJS 产物经 ESM import 加载时，src/cli.ts 的 require.main 自动执行守卫不成立
+// （曾经静默空转 exit 0）——这里显式调用导出的 cliMain 并透传退出码
+const cli = await import(cliPath);
+const main = cli.cliMain ?? cli.default?.cliMain;
+if (typeof main !== 'function') {
+    console.error('flywave-nanite-tools: lib/cli.js 未导出 cliMain。');
+    process.exit(1);
+}
+process.exitCode = await main(process.argv.slice(2));

@@ -468,7 +468,7 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
     Verts.SetNum(Simplifier.GetRemainingNumVerts());
     Indexes.SetNum(Simplifier.GetRemainingNumTris() * 3);
     MaterialIndexes.SetNum(Simplifier.GetRemainingNumTris());
-    ExternalEdges.SetNum(Simplifier.GetRemainingNumTris() * 3);
+    ExternalEdges.Init( 0, Simplifier.GetRemainingNumTris() * 3 ); // Cluster.cpp:1085 Init(0,N) 零填充，SetNum 残留旧旗标=漏抄
 
     NumTris = Simplifier.GetRemainingNumTris();
 
