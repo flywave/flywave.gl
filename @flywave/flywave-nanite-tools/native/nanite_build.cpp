@@ -452,6 +452,10 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
         }
     }
 
+    //（Cluster.cpp:1043 SetCorrectAttributes——漏抄：折叠候选的
+    // CalcAttributesAndEvaluate 之后需归一化属性（MeshSimplify.cpp:519），
+    // 缺失时误差值带偏置 → 折叠序列与 UE 不同 → 锁边对侧面被折出裂缝）
+    Simplifier.SetCorrectAttributes( CorrectAttributesFunctions[ Verts.Format.bHasTangents ][ Verts.Format.bHasCurveRadius ][ Verts.Format.bHasColors ] );
     Simplifier.SetAttributeWeights(AttributeWeights.data());
     Simplifier.SetEdgeWeight(2.0f);
     Simplifier.SetMaxEdgeLengthFactor(MaxEdgeLengthFactor);

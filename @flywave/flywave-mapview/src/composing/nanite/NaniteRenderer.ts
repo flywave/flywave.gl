@@ -179,6 +179,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_occlusion = source;
     }
 
+    /**
+     * 软光栅 resolve 的太阳光照（大气系统当前太阳状态；方向 = RTE 帧指向太阳）。
+     * null = 回退光栅构造时的内置默认光照。
+     */
+    setSunLight(sun: { direction: Vector3; color: Vector3; intensity: number } | null): void {
+        this.m_sunLight = sun;
+    }
+    private m_sunLight: { direction: Vector3; color: Vector3; intensity: number } | null = null;
+    private readonly m_sunColorScratch = new Vector3();
+    private readonly m_ambientScratch = new Vector3();
+
     /** Per-frame instance statistics (observability: HUD / diagnostics). */
     readonly stats = {
         /** Instances collected from the scene graph this frame. */
@@ -348,11 +359,24 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
         // 阶段五：消费割结果（软光栅读 compact——必须在 copy 之后）
         for (const { asset, pipeline, batch } of this.m_pending) {
-            if (software) {
-                // 割结果已在 counter/compact：软光栅消费它们写可见性缓冲
-                const raster = this.getRaster(pipeline, asset);
-                if (raster) {
-                    raster.raster({
+                if (software) {
+                    // 割结果已在 counter/compact：软光栅消费它们写可见性缓冲
+                    const raster = this.getRaster(pipeline, asset);
+                    if (raster) {
+                        // 太阳光照每帧刷新（大气太阳随 sunTime 动画移动）；环境光
+                        // 取太阳色 ×0.45 的天空漫射近似——此前 resolve 永远用内置
+                        // 默认太阳（setLighting 零调用者），观感整体偏暗的根因
+                        if (this.m_sunLight) {
+                            const { direction, color, intensity } = this.m_sunLight;
+                            this.m_sunColorScratch
+                                .copy(color)
+                                .multiplyScalar(Math.min(intensity, 1));
+                            this.m_ambientScratch
+                                .copy(this.m_sunColorScratch)
+                                .multiplyScalar(0.45);
+                            raster.setLighting(direction, this.m_sunColorScratch, this.m_ambientScratch);
+                        }
+                        raster.raster({
                         renderer: frame.renderer as WebGPURenderer,
                         instanceCount: batch.meshes.length,
                         viewProj: viewProjection,

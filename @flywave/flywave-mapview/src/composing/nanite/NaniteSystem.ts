@@ -28,6 +28,8 @@ export interface NaniteFrameState {
 export interface NaniteRenderBackend {
     update(instances: NaniteMesh[], frame: NaniteFrameState): void;
     setOcclusionSource?(source: OcclusionSource | null): void;
+    /** 软光栅 resolve 的太阳光照（方向=RTE 帧指向太阳；null=回退默认） */
+    setSunLight?(sun: { direction: Vector3; color: Vector3; intensity: number } | null): void;
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer?: "hardware" | "software";
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
@@ -137,6 +139,16 @@ export class NaniteSystem {
         this.m_occlusion = source;
         this.m_backend?.setOcclusionSource?.(source);
     }
+
+    /**
+     * 软光栅 resolve 的太阳光照（来自大气系统的当前太阳状态；方向 = RTE 帧指向
+     * 太阳）。null = 大气未启用，resolve 回退内置默认光照。
+     */
+    setSunLight(sun: { direction: Vector3; color: Vector3; intensity: number } | null): void {
+        this.m_sunLight = sun;
+        this.m_backend?.setSunLight?.(sun);
+    }
+    private m_sunLight: { direction: Vector3; color: Vector3; intensity: number } | null = null;
 
     /** Per-frame entry point, called before the scene pass. */
     update(instances: NaniteMesh[], frame: NaniteFrameState): void {
@@ -263,12 +275,18 @@ export class NaniteSystem {
                     if (selected && selected.has(p)) {
                         continue;
                     }
-                    // 从未进过镜像的页（刚加载）按上次镜像时刻起算：保证至少一个
-                    // 镜像周期的宽限，否则载入即被 90 帧陈旧判定误杀（抖动根因）。
-                    const used = pageLastUsed.get(p) ?? (this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL);
-                    if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
-                        stale.push(p);
-                    }
+                // 从未进过镜像的页（刚加载）按【首次检查时刻】锚定一个镜像周期
+                // 的宽限——旧版用移动参照（frameIndex-30），页龄永远停在 30 帧，
+                // 永远达不到 90 帧陈旧线 = 淘汰永不触发（长时观察实锤）。
+                // 锚定后宽限随真实时间增长；期间被 selected 刷新则由镜像分支重置。
+                let used = pageLastUsed.get(p);
+                if (used === undefined) {
+                    used = this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL;
+                    pageLastUsed.set(p, used);
+                }
+                if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
+                    stale.push(p);
+                }
                 }
                 stale.sort((a, b) => (pageLastUsed.get(a) ?? 0) - (pageLastUsed.get(b) ?? 0));
                 for (const p of stale) {
@@ -454,12 +472,16 @@ export class NaniteSystem {
                 pageLastUsed.set(page, this.m_frameIndex);
                 continue;
             }
-            pageLastUsed.set(page, this.m_frameIndex);
             if (errPx <= errorTargetPx || genGroup < 0) {
                 // 真正解析：本簇即绘制内容，不再下探
                 selected.add(page);
+                pageLastUsed.set(page, this.m_frameIndex);
                 continue;
             }
+            // 下探途经的已加载粗页【不刷新 lastUsed】——遍历路过 ≠ 使用。
+            // 旧版无条件刷新导致粗页永远新鲜，页级 LRU 形同虚设（预算超限
+            // 也 0 淘汰，长时观察实锤）。粗页仍是 selected（其它更近实例/更粗
+            // 视角选它）时由 selected 分支统一刷新。
             // 需要更细：下探。子簇未加载的记 wanted，GPU 侧由 unresolved 门控
             // 画父簇渐进显示。
             const children = resource.groupChildren(genGroup);
