@@ -67,6 +67,15 @@ export interface QualityPresetConfig {
     maxShadowLengthIterationCount: number;
     minShadowLengthStepSize: number;
     maxShadowLengthRayDistance: number;
+    /**
+     * In-scatter sun shadowing mode (UE VolumetricCloud budget model):
+     * false = fast — one Beer-shadow-map cascade tap per lit sample (the
+     * default at every tier; the BSM already integrates the layer along the
+     * sun ray once per frame, so re-marching it per sample repeats that work
+     * for every view sample). true = hybrid — near-field sun march at full
+     * octaves plus the BSM for the ray remainder (ultra only).
+     */
+    inScatterSunMarch: boolean;
 }
 
 const high: QualityPresetConfig = {
@@ -103,7 +112,9 @@ const high: QualityPresetConfig = {
     // shorter view rays instead of only capping the count.
     maxShadowLengthIterationCount: 500,
     minShadowLengthStepSize: 50,
-    maxShadowLengthRayDistance: 2e5
+    maxShadowLengthRayDistance: 2e5,
+    // UE-style budget: the BSM alone lights in-scatter except on ultra.
+    inScatterSunMarch: false
 };
 
 export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
@@ -157,7 +168,9 @@ export const qualityPresets: Record<QualityPreset, QualityPresetConfig> = {
     ultra: {
         ...high,
         accuratePhaseFunction: true,
-        minStepSize: 10
+        minStepSize: 10,
+        // Only ultra pays the near-field sun march for in-scatter shadows.
+        inScatterSunMarch: true
         // The shadow map keeps the high preset's 512: its size is applied as
         // allocated, and 1024 would quadruple the shadow march.
     }

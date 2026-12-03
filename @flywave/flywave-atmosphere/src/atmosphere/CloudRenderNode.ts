@@ -222,6 +222,13 @@ export const createCloudResolveNodes = (
                 );
 
                 if (block > 1) {
+                    // NOTE: deliberately NOT relaxing the history towards the
+                    // clip (tried: static grain did converge, but the persistent
+                    // bilinear-resampled history accumulates block-scale noise
+                    // into directional smear on the drifting clouds — worse than
+                    // the grain it removed). Persistent history only becomes
+                    // viable once the per-frame noise sources (march jitter
+                    // variance, BSM cascade noise at low presets) shrink.
                     result.assign(clipped);
                     resultShadowLen.assign(shadowClipped.r);
                 } else {
@@ -605,6 +612,7 @@ export class CloudRenderNode extends TempNode {
             opticalDepthTailScale: number;
             groundShadowFloor?: number;
             groundShadowFade?: [number, number];
+            inScatterSunMarch?: boolean;
         }>
     ): void {
         if (!this.cloudRenderReady) {
@@ -734,6 +742,8 @@ export class CloudRenderNode extends TempNode {
                 Math.min(8, Math.floor(config.multiScatteringOctaves))
             );
         if (config.turbulence != null) u.turbulenceEnabled.value = config.turbulence ? 1 : 0;
+        if (config.inScatterSunMarch != null)
+            u.inScatterSunMarch.value = config.inScatterSunMarch ? 1 : 0;
         if (config.opticalDepthTailScale != null)
             u.opticalDepthTailScale.value = config.opticalDepthTailScale;
         if (config.groundShadowFloor != null) {

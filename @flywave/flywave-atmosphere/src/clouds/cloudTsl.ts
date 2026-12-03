@@ -1251,6 +1251,18 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                     const maxDensity = max(density.x, max(density.y, max(density.z, density.w)));
                     const isEmpty = maxDensity.lessThanEqual(u.minDensity);
 
+                    // NOTE on multi-step skips (UE r.VolumetricCloud.
+                    // StepSizeOnZeroConservativeDensity): deliberately NOT ported.
+                    // UE's steps are a uniform lattice (segment/stepCount), so
+                    // jumping N cells lands back on the lattice; this marcher
+                    // grows its step geometrically (perspectiveStepScale), where
+                    // a N-step jump desynchronises neighbouring rays' step
+                    // trajectories and lands each pixel in a different phase of
+                    // the cloud it enters — screen-anchored noise at cloud
+                    // boundaries that crawls with the camera (verified live on
+                    // the low preset; single-step advance keeps trajectories in
+                    // sync and is already widened to maxStepSize at far mips).
+
                     // ---- DEBUG 315-318: pre-sampleMedia diagnostics (all samples) ----
                     // Each in its own If to avoid deep select chains (which broke
                     // compilation when containing textureLevel calls).
@@ -1297,28 +1309,54 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                 );
                             });
 
-                            const sunMarchResult = marchOpticalDepth(
-                                position,
-                                u.sunDirection,
-                                jitter,
-                                mipLevel,
-                                u.maxIterationCountToSun
-                            ).toConst();
-                            const opticalDepth = sunMarchResult.x.toVar();
-                            const sunRayDistance = sunMarchResult.y;
-
-                            // BSM shadow
-                            If(height.lessThan(u.shadowTopHeight), () => {
-                                const shadowOD = sampleShadowOpticalDepth(
-                                    position,
-                                    sunRayDistance,
-                                    u.maxShadowFilterRadius.mul(
-                                        remapClamped(dot(u.sunDirection, n), float(0.1), float(0))
-                                    ),
-                                    jitter
-                                ).toVar();
-                                opticalDepth.addAssign(shadowOD);
-                            });
+                            // In-scatter sun shadowing, UE-style budget model:
+                            // fast (default, presets low..high) — a single BSM
+                            // cascade tap per lit sample. The Beer shadow map
+                            // already integrates the whole layer along the sun
+                            // ray once per frame for every texel of the shadow
+                            // window; re-marching it per view sample (the legacy
+                            // hybrid path below) repeated that work 200-500×
+                            // across a ray. hybrid (ultra) — near-field sun
+                            // march at full octaves plus the BSM for the ray
+                            // remainder. Samples above the BSM shell (e.g. an
+                            // unshadowed cirrus layer) always keep the march —
+                            // the shadow map does not cover them, and when no
+                            // layer casts shadows (shadowTopHeight = 0) every
+                            // sample degrades to the march, preserving the
+                            // shadows-disabled look.
+                            const opticalDepth = float(0).toVar();
+                            If(
+                                u.inScatterSunMarch
+                                    .greaterThan(0.5)
+                                    .or(height.greaterThanEqual(u.shadowTopHeight)),
+                                () => {
+                                    const sunMarchResult = marchOpticalDepth(
+                                        position,
+                                        u.sunDirection,
+                                        jitter,
+                                        mipLevel,
+                                        u.maxIterationCountToSun
+                                    ).toConst();
+                                    opticalDepth.assign(sunMarchResult.x);
+                                    If(height.lessThan(u.shadowTopHeight), () => {
+                                        const shadowOD = sampleShadowOpticalDepth(
+                                            position,
+                                            sunMarchResult.y,
+                                            u.maxShadowFilterRadius.mul(
+                                                remapClamped(dot(u.sunDirection, n), float(0.1), float(0))
+                                            ),
+                                            jitter
+                                        ).toVar();
+                                        opticalDepth.addAssign(shadowOD);
+                                    });
+                                }
+                            ).Else(() => {
+                                // Fast path: one tap (PCF kicks in inside when
+                                // the sun angular radius is enlarged).
+                                opticalDepth.assign(
+                                    sampleShadowOpticalDepth(position, float(0), float(0), jitter)
+                                );
+                            });;
 
                             let radiance = sunIrradiance.mul(
                                 approximateMultipleScattering(opticalDepth, cosTheta, u)

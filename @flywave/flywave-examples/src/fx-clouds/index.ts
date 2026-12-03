@@ -145,6 +145,10 @@ async function main(): Promise<void> {
 
     await mapView.getTheme();
     setupGui(mapView);
+
+    // Automation hook (same convention as nanite-test): camera/pose probes
+    // for A/B benchmarking of the cloud marcher.
+    Object.assign(window, { fxClouds: { mapView } });
 }
 
 void main();

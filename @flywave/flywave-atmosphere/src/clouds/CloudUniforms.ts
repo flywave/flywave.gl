@@ -46,6 +46,10 @@ export class CloudUniforms {
     minSecondaryStepSize = uniform(100.0);
     secondaryStepScale = uniform(2.0);
 
+    // In-scatter sun shadowing mode (UE budget model): 0 = one BSM cascade tap
+    // per lit sample, 1 = near-field sun march + BSM remainder (ultra only).
+    inScatterSunMarch = uniform(0.0);
+
     // Shadow length (light shafts). The step count, first step and longest ray
     // followed all come from the quality preset.
     maxShadowLengthIterationCount = uniform(500);
@@ -351,5 +355,6 @@ export class CloudUniforms {
         this.maxShadowLengthIterationCount.value = p.maxShadowLengthIterationCount;
         this.minShadowLengthStepSize.value = p.minShadowLengthStepSize;
         this.maxShadowLengthRayDistance.value = p.maxShadowLengthRayDistance;
+        this.inScatterSunMarch.value = p.inScatterSunMarch ? 1 : 0;
     }
 }
