@@ -354,6 +354,7 @@ export class GpuCutPipeline {
     private readonly m_uGroupMaxPage = 0;
     private readonly m_uAvail = 0;
     private readonly m_uGroupResident = 0;
+    private readonly m_uGroupSpan = 0;
     private readonly m_uintsAttr: StorageBufferAttribute;
     private readonly m_resource: NaniteResource;
     /** 层级遍历（UE HierarchyTraversal）：[groupChildOff G+1][groupChildren C][roots R] */
@@ -479,7 +480,8 @@ export class GpuCutPipeline {
         // 每帧由 pageBitmap 派生（见 refreshAvailability），淘汰清位即自动生效。
         this.m_uAvail = this.m_uSrcIndexOff + data.srcIndex.length;
         this.m_uGroupResident = this.m_uAvail + n;
-        const uints = new Uint32Array(this.m_uGroupResident + groups);
+        this.m_uGroupSpan = this.m_uGroupResident + groups;
+        const uints = new Uint32Array(this.m_uGroupSpan + groups);
         for (let c = 0; c < n; c++) {
             const gen = resource.clusterGeneratingGroup(c);
             const consumer = resource.clusterConsumerGroup(c);
@@ -498,6 +500,9 @@ export class GpuCutPipeline {
         }
         for (let g = 0; g < groups; g++) {
             uints[this.m_uGroupMaxPage + g] = resource.groupMaxPage(g);
+        }
+        for (let g = 0; g < groups; g++) {
+            uints[this.m_uGroupSpan + g] = resource.groupChildren(g).length;
         }
         let childCursor = 0;
         for (let g = 0; g < groups; g++) {
@@ -648,7 +653,8 @@ export class GpuCutPipeline {
         const uConsumer = this.m_uConsumer;
         const uAvail = this.m_uAvail;
         const uResident = this.m_uGroupResident;
-        uints.fill(0, uAvail, uResident + groups);
+        uints.fill(0, uAvail, uAvail + n);
+        uints.fill(0, uResident, uResident + groups);
         for (let c = 0; c < n; c++) {
             const page = uints[uPageOf + c];
             if ((bitmap[page >>> 5] & (1 << (page & 31))) === 0) {
@@ -1067,6 +1073,7 @@ export class GpuCutPipeline {
         const uGroupMaxPage = this.m_uGroupMaxPage;
         const uAvail = this.m_uAvail;
         const uGroupResident = this.m_uGroupResident;
+        const uGroupSpan = this.m_uGroupSpan;
         const uGroupChildOff = this.m_uGroupChildOff;
         const uGroupChildren = this.m_uGroupChildren;
         const uRoots = this.m_uRoots;
@@ -1207,7 +1214,9 @@ export class GpuCutPipeline {
                                     const unresolved = noGen
                                         .not()
                                         .and(
-                                            u.element(genIdx.add(uint(uGroupResident))).greaterThan(uint(0))
+                                            u.element(genIdx.add(uint(uGroupResident))).lessThan(
+                                                u.element(genIdx.add(uint(uGroupSpan)))
+                                            )
                                         );
                                     // 消费者组够细时父簇在割里：整棵子树剪枝
                                     const noGroup = u.element(c.add(uint(uConsumer))).equal(uint(NONE));
@@ -1284,7 +1293,11 @@ export class GpuCutPipeline {
                     const genIdxR = select(noGenR, uint(0), genR);
                     const unresolvedR = noGenR
                         .not()
-                        .and(u.element(genIdxR.add(uint(uGroupResident))).greaterThan(uint(0)));
+                        .and(
+                            u.element(genIdxR.add(uint(uGroupResident))).lessThan(
+                                u.element(genIdxR.add(uint(uGroupSpan)))
+                            )
+                        );
                     const fineR = this.screenError(
                         f.element(root.add(uint(fLodError))),
                         rootSphere.center,
