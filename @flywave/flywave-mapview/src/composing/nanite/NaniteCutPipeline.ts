@@ -669,6 +669,9 @@ export class GpuCutPipeline {
             }
             uints[this.m_uArenaBase + c] = this.m_resource.clusterArenaBase(c);
         }
+        // needsUpdate 单独对 storage 属性静默失效（首建后 GPU 内容不随 CPU
+        // 数组刷新——页解码时代的同族坑），必须显式声明更新区间。
+        this.m_uintsAttr.addUpdateRange(0, this.m_uintsAttr.array.length);
         this.m_uintsAttr.needsUpdate = true;
     }
 
@@ -1209,15 +1212,12 @@ export class GpuCutPipeline {
                         If(sp.greaterThan(uint(0)), () => {
                             sp.subAssign(uint(1));
                             const c = atomicLoad(counter.element(stackBase.add(sp))).toVar();
-                            // 分页可用性：逐簇位面（avail 字段由 pageBitmap 每帧派生）。
-                            // 簇在入栈时已被本线程 atomicMax 认领（恰一线程拥有），判定无需再抢
+                            // 【二分】标量门控对照：loadedPages 顺序语义
                             If(u.element(c.add(uint(uAvail))).equal(uint(1)), () => {
                                 If(true, () => {
                                     const gen = u.element(c);
                                     const noGen = gen.equal(uint(NONE));
                                     const genIdx = select(noGen, uint(0), gen);
-                                    // 组门控仅剪枝：resident>0 即放行（精确性由簇级门控兜底，
-                                    // 淘汰制造空洞也安全），替代顺序语义的 groupMaxPage>=loadedPages
                                     const unresolved = noGen
                                         .not()
                                         .and(
@@ -1300,11 +1300,9 @@ export class GpuCutPipeline {
                     const genIdxR = select(noGenR, uint(0), genR);
                     const unresolvedR = noGenR
                         .not()
-                        .and(
-                            u.element(genIdxR.add(uint(uGroupResident))).lessThan(
-                                u.element(genIdxR.add(uint(uGroupSpan)))
-                            )
-                        );
+                        .and(u.element(genIdxR.add(uint(uGroupResident))).lessThan(
+                            u.element(genIdxR.add(uint(uGroupSpan)))
+                        ));
                     const fineR = this.screenError(
                         f.element(root.add(uint(fLodError))),
                         rootSphere.center,
