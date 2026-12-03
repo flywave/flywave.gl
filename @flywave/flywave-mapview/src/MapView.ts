@@ -57,6 +57,7 @@ import {
     MapRenderingManager
 } from "./composing";
 import { installCoalescedUniformUploads } from "./composing/CoalescedUniformBackend";
+import { installAtomicVec2UAdapterProxy } from "./composing/nanite/NaniteAtomicFeature";
 import type { NaniteMesh } from "./composing/nanite/NaniteMesh";
 import { NaniteRenderer } from "./composing/nanite/NaniteRenderer";
 import { NaniteSystem } from "./composing/nanite/NaniteSystem";
@@ -222,6 +223,9 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
     if (forceWebGL || typeof navigator === "undefined" || !("gpu" in navigator)) {
         return;
     }
+    // nanite 可见性缓冲的 64 位原子特性：在任何 requestAdapter 之前包一层
+    // 适配器代理（幂等），device 创建时并入 requiredFeatures
+    installAtomicVec2UAdapterProxy();
     try {
         // No DOM WebGPU typings guaranteed across build targets.
         const gpu = (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown> } })

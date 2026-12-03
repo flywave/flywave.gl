@@ -76,6 +76,7 @@ import {
     texture,
     uint,
     uniform,
+    uvec2,
     vec2,
     vec3,
     vec4
@@ -154,30 +155,49 @@ function vertexUv(uvs: StorageNode | null, index: Node): Node {
 
 /**
  * 可见性缓冲（8B/像素：depth u32 + payload u32）。写入路径三态，布局不变。
+ *
+ * `fused = true` 时启用 64 位原子单遍写入（WebGPU 特性
+ * `atomic-vec2u-min-max`，W3C 规范 GPUFeatureName）：每像素打包为
+ * `vec2u(payload, depthBits)`（x=低 32 位，y=高 32 位；比较按 64 位整数值，
+ * 深度位序单调 ⇒ 深度优先裁决），单次 `atomicMax` 替代 depth+payload 两遍。
+ * 非融合布局不变（无该特性的浏览器回退两遍路径）。
  */
 export class NaniteVisibilityBuffer {
     readonly mode: VisibilityWriteMode;
+    readonly fused: boolean;
     readonly width: number;
     readonly height: number;
     readonly pixelCount: number;
-    /** compute 阶段 atomic 写入 */
+    /** compute 阶段 atomic 写入（融合模式下不用——见 packedAtomic） */
     readonly depth: StorageNode;
     readonly payload: StorageNode;
-    /** resolve 阶段只读 */
+    /** resolve 阶段只读（融合模式下 = packed 缓冲的 plain u32 视图，索引 ×2） */
     readonly depthRead: StorageNode;
     readonly payloadRead: StorageNode;
     readonly clearKernel: ComputeNode;
     /** 原始属性（读回/诊断用） */
     readonly depthAttribute: StorageBufferAttribute;
     readonly payloadAttribute: StorageBufferAttribute;
+    /** 融合模式：每像素 [payload, depthBits] 交错的 u32 缓冲（2N 长度） */
+    readonly packedAttribute: StorageBufferAttribute;
+    /** 融合模式：`array<atomic<vec2u>>` 原子视图（N 元素，x=payload y=depth） */
+    readonly packedAtomic: StorageNode;
+    /** 融合模式：plain u32 视图（clear / prev 拷贝 / resolve 读） */
+    readonly packedPlain: StorageNode;
+    /** 融合模式：上一帧最终深度（prevPlain[i]，供光栅内核早期剔除 plain 读——
+     *  packed 原子绑定与 plain 绑定不能同 bind group 共存，故独立缓冲） */
+    readonly prevDepthAttribute: StorageBufferAttribute;
+    readonly prevDepthPlain: StorageNode;
+    readonly copyPrevKernel: ComputeNode | null;
     /**
      * 帧间乒乓：深度缓冲双倍长（cur 半区 + prev 半区），parity 翻转选择，
      * 无需 GPU→CPU→GPU 拷贝。0 = 前半是 cur；1 = 后半是 cur。
      */
     readonly parity = uniform(0, "uint");
 
-    constructor(mode: VisibilityWriteMode, width: number, height: number) {
+    constructor(mode: VisibilityWriteMode, width: number, height: number, fused = false) {
         this.mode = mode;
+        this.fused = fused;
         this.width = width;
         this.height = height;
         this.pixelCount = width * height;
@@ -187,16 +207,53 @@ export class NaniteVisibilityBuffer {
         this.payloadAttribute = payloadAttr;
         this.depth = storage(depthAttr, "uint", this.pixelCount * 2).toAtomic();
         this.payload = storage(payloadAttr, "uint", this.pixelCount * 2).toAtomic();
+        // resolve 只读视图：非融合 = 各自缓冲；融合 = packed 的 plain u32 视图
+        // （depth 在 2i+1，payload 在 2i，消费方按 fused 调索引）
         this.depthRead = storage(depthAttr, "uint", this.pixelCount * 2).toReadOnly();
         this.payloadRead = storage(payloadAttr, "uint", this.pixelCount * 2).toReadOnly();
-        this.clearKernel = Fn(() => {
-            const i = instanceIndex;
-            If(i.lessThan(uint(this.pixelCount)), () => {
-                const idx = i.add(this.parity.mul(uint(this.pixelCount)));
-                atomicStore(this.depth.element(idx), uint(0));
-                atomicStore(this.payload.element(idx), uint(0));
-            });
-        })().compute(this.pixelCount);
+        if (fused) {
+            this.packedAttribute = new StorageBufferAttribute(this.pixelCount * 2, 1, Uint32Array);
+            // array<atomic<vec2u>>：x = payload（低 32 位），y = depthBits（高 32 位）
+            this.packedAtomic = storage(this.packedAttribute, "uvec2", this.pixelCount).toAtomic();
+            this.packedPlain = storage(this.packedAttribute, "uint", this.pixelCount * 2);
+            this.prevDepthAttribute = new StorageBufferAttribute(this.pixelCount, 1, Uint32Array);
+            this.prevDepthPlain = storage(this.prevDepthAttribute, "uint", this.pixelCount);
+            // 融合模式清屏：packed 原子绑定与 plain 绑定不能同 bind group 共存，
+            // 清屏只用 plain 视图写零（feature 只含 min/max，无 vec2u atomicStore）
+            this.clearKernel = Fn(() => {
+                const i = instanceIndex;
+                If(i.lessThan(uint(this.pixelCount)), () => {
+                    const idx = i.add(this.parity.mul(uint(this.pixelCount))).mul(uint(2));
+                    this.packedPlain.element(idx).assign(uint(0));
+                    this.packedPlain.element(idx.add(uint(1))).assign(uint(0));
+                });
+            })().compute(this.pixelCount);
+            // 本帧栅格完成后把 cur 深度拷入 prevPlain（下一帧早期剔除 plain 读）
+            this.copyPrevKernel = Fn(() => {
+                const i = instanceIndex;
+                If(i.lessThan(uint(this.pixelCount)), () => {
+                    const cur = i.add(this.parity.mul(uint(this.pixelCount)));
+                    this.prevDepthPlain.element(i).assign(
+                        this.packedPlain.element(cur.mul(uint(2)).add(uint(1)))
+                    );
+                });
+            })().compute(this.pixelCount);
+        } else {
+            this.packedAttribute = depthAttr; // 占位（融合路径不使用）
+            this.packedAtomic = this.depth;
+            this.packedPlain = this.depthRead;
+            this.prevDepthAttribute = depthAttr;
+            this.prevDepthPlain = this.depthRead;
+            this.copyPrevKernel = null;
+            this.clearKernel = Fn(() => {
+                const i = instanceIndex;
+                If(i.lessThan(uint(this.pixelCount)), () => {
+                    const idx = i.add(this.parity.mul(uint(this.pixelCount)));
+                    atomicStore(this.depth.element(idx), uint(0));
+                    atomicStore(this.payload.element(idx), uint(0));
+                });
+            })().compute(this.pixelCount);
+        }
     }
 
     /** cur 半区基址（本帧写入/resolve 读取） */
@@ -216,7 +273,10 @@ export class NaniteVisibilityBuffer {
 
     /** 本帧最终深度（诊断读回用；cur 半区） */
     get curDepthAttributeView(): { attr: StorageBufferAttribute; offset: number } {
-        return { attr: this.depthAttribute, offset: this.parity.value * this.pixelCount };
+        return {
+            attr: this.fused ? this.packedAttribute : this.depthAttribute,
+            offset: this.parity.value * this.pixelCount * (this.fused ? 2 : 1)
+        };
     }
 }
 
@@ -282,8 +342,10 @@ export class NaniteSoftwareRaster {
     private readonly m_uSunColor = uniform(new Vector3(1.0, 0.95, 0.9));
     private readonly m_uAmbientColor = uniform(new Vector3(0.4, 0.45, 0.5));
     private readonly m_uCameraPos = uniform(new Vector3());
-    private readonly m_depthKernel: ComputeNode;
-    private readonly m_payloadKernel: ComputeNode;
+    private readonly m_depthKernel: ComputeNode | null;
+    private readonly m_payloadKernel: ComputeNode | null;
+    /** 融合模式：depth+payload 单遍 packed 原子内核（vis.fused 时替代上面两个） */
+    private readonly m_fusedKernel: ComputeNode | null;
     /** 间接 dispatch 参数（args kernel 写入 [wg,1,1]）：按实际三角形数精确派发 */
     private readonly m_dispatchAttr: IndirectStorageBufferAttribute;
     private readonly m_dispatchKernel: ComputeNode;
@@ -325,8 +387,10 @@ export class NaniteSoftwareRaster {
         // m_debug 必须先于 kernel 构建赋值（buildRasterKernel 闭包引用它）
         this.m_debug = storage(this.debugAttr, "uint", 8).toAtomic();
         this.m_mvp = storage(this.m_mvpAttr, "float", 16 * this.m_maxRasterInstances);
-        this.m_depthKernel = this.buildRasterKernel("depth");
-        this.m_payloadKernel = this.buildRasterKernel("payload");
+        // 融合模式：单遍 packed 原子内核替代 depth+payload 两遍
+        this.m_depthKernel = this.m_vis.fused ? null : this.buildRasterKernel("depth");
+        this.m_payloadKernel = this.m_vis.fused ? null : this.buildRasterKernel("payload");
+        this.m_fusedKernel = this.m_vis.fused ? this.buildRasterKernel("fused") : null;
         this.m_dispatchAttr = new IndirectStorageBufferAttribute(4, 1, Uint32Array);
         this.m_dispatchKernel = this.buildDispatchKernel();
         this.m_debugKernel = Fn(() => {
@@ -380,8 +444,15 @@ export class NaniteSoftwareRaster {
         // dispatch 参数由 dispatchKernel 写入（wg = ceil(total/64)+1）
         r.compute(this.m_dispatchKernel);
         r.compute(this.m_debugKernel);
-        r.compute(this.m_depthKernel, this.m_dispatchAttr);
-        r.compute(this.m_payloadKernel, this.m_dispatchAttr);
+        if (this.m_fusedKernel) {
+            // 单遍：packed vec2u 原子 max（深度+载荷一次写入），随后把 cur 深度
+            // 拷入 prevPlain（下一帧早期剔除 plain 读）
+            r.compute(this.m_fusedKernel, this.m_dispatchAttr);
+            r.compute(this.m_vis.copyPrevKernel!);
+        } else {
+            r.compute(this.m_depthKernel!, this.m_dispatchAttr);
+            r.compute(this.m_payloadKernel!, this.m_dispatchAttr);
+        }
     }
 
     /** resolve 全屏三角形加入场景（可见性由 renderer 每帧切换） */
@@ -432,10 +503,11 @@ export class NaniteSoftwareRaster {
      * 把 compact 当连续三角形数组读（段间有未写零槽，读出 (0,0,0) 退化三角）。
      * dispatch = Σ counter[m]/3（rasterArgs[3]），线程按本帧 total 早退。
      */
-    private buildRasterKernel(pass: "depth" | "payload"): ComputeNode {
+    private buildRasterKernel(pass: "depth" | "payload" | "fused"): ComputeNode {
         const compact = this.m_pipeline.compactNode;
         const positions = this.m_vertex.positions;
-        const visDepth = this.m_vis.depth;
+        // fused：visDepth 绑定 = packed vec2u 原子视图（x=payload y=depth）
+        const visDepth = pass === "fused" ? this.m_vis.packedAtomic : this.m_vis.depth;
         const visPayload = this.m_vis.payload;
         const uViewport = this.m_uViewport;
         const rasterArgs = this.m_pipeline.rasterArgsNode;
@@ -452,7 +524,7 @@ export class NaniteSoftwareRaster {
             const total = atomicLoad(rasterArgs.element(uint(3))).toVar();
             // 诊断计数（仅 depth pass 记账）：[0]=进入线程 [1]=w>0 [2]=bbox 有效
             // [3]=area 有效 [4]=写入像素 [5]=≥1像素三角形 [6]=bbox 扫描像素数
-            const dbg = pass === "depth" ? this.m_debug : null;
+            const dbg = pass === "payload" ? null : this.m_debug;
             const dbgAdd = (slot: number, value?: Node): void => {
                 if (dbg) atomicAdd(dbg.element(uint(slot)), value === undefined ? uint(1) : value);
             };
@@ -533,9 +605,17 @@ export class NaniteSoftwareRaster {
                         // 之后（reversed depth：z 大 = 近）→ 整三角形跳过（UE 深度桶同族）
                         const triNearest = max(max(z0, z1), z2);
                         // prev 与 cur 是同一底层缓冲：prev 读取必须走 atomicLoad，
-                        // 避免 read-write 与 read-only 同 pass 双绑（WebGPU 禁止）
+                        // 避免 read-write 与 read-only 同 pass 双绑（WebGPU 禁止）。
+                        // fused：prev 深度在独立 prevPlain 缓冲（packed 原子绑定
+                        // 与 plain 绑定不能同 bind group 共存），plain 读、无偏移。
                         const prevAt = (pt: Node): Node =>
-                            atomicLoad(visDepth.element(prevBase.add(pt.y.mul(uint(uViewport.x)).add(pt.x))));
+                            pass === "fused"
+                                ? this.m_vis.prevDepthPlain.element(
+                                      pt.y.mul(uint(uViewport.x)).add(pt.x)
+                                  )
+                                : atomicLoad(
+                                      visDepth.element(prevBase.add(pt.y.mul(uint(uViewport.x)).add(pt.x)))
+                                  );
                         const s00 = vec2(minX, minY);
                         const s10 = vec2(maxX, minY);
                         const s01 = vec2(minX, maxY);
@@ -666,6 +746,23 @@ export class NaniteSoftwareRaster {
                                                             );
                                                             dbgAdd(4);
                                                             wrote.add(1);
+                                                        } else if (pass === "fused") {
+                                                            // vec2u(x=payload 低 32 位,
+                                                            // y=depthBits 高 32 位)：64 位值
+                                                            // 语义 max = 深度优先裁决，深度
+                                                            // 同分时取更大 payload（无差别）。
+                                                            // 单次原子替代 depth+payload 两遍。
+                                                            atomicMax(
+                                                                visDepth.element(pixelIndex),
+                                                                uvec2(
+                                                                    o
+                                                                        .add(uint(1))
+                                                                        .add(uint(pipelineId << 26)),
+                                                                    depthBits
+                                                                )
+                                                            );
+                                                            dbgAdd(4);
+                                                            wrote.add(1);
                                                         } else {
                                                             If(
                                                                 atomicLoad(
@@ -719,11 +816,15 @@ export class NaniteSoftwareRaster {
         const positions = this.m_vertex.positions;
         const normals = this.m_vertex.normals;
         const uvs = this.m_vertex.uvs;
-        const visDepth = this.m_vis.depthRead;
-        const visPayload = this.m_vis.payloadRead;
         const vis = this.m_vis;
+        const visDepth = vis.fused ? vis.packedPlain : vis.depthRead;
+        const visPayload = vis.fused ? vis.packedPlain : vis.payloadRead;
         // cur 半区基址节点（引用共享 parity uniform，运行时取值）
         const visCurBase = vis.parity.mul(uint(vis.pixelCount));
+        // fused：每像素对占 2 槽（payload 在 2i、depth 在 2i+1），resolve 索引 ×2
+        const resolveIdxBase = vis.fused
+            ? this.pixelIndex().add(visCurBase).mul(uint(2))
+            : this.pixelIndex().add(visCurBase);
         const uViewport = this.m_uViewport;
         const uViewProj = this.m_uViewProj;
         const uSunDir = this.m_uSunDir;
@@ -760,10 +861,10 @@ export class NaniteSoftwareRaster {
             // 深度直出可见性缓冲的 NDC z：reversed 深度缓冲（reversedDepthBuffer）
             // 下硬件比较 GreaterEqual（大=近），与割投影同一 convention，直出即可
             material.depthNode = uintBitsToFloat(
-                visDepth.element(this.pixelIndex().add(visCurBase))
+                visDepth.element(resolveIdxBase.add(vis.fused ? uint(1) : uint(0)))
             );
             material.colorNode = Fn(() => {
-                const idx = this.pixelIndex().add(visCurBase);
+                const idx = resolveIdxBase;
                 const payload = visPayload.element(idx);
                 const id = payload.div(uint(1 << 26));
                 const offset = payload.sub(id.mul(uint(1 << 26))).sub(uint(1));

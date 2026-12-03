@@ -73,6 +73,7 @@ import {
     type NaniteResolveMaterial,
     type NaniteVertexStorage
 } from "./NaniteSoftwareRaster";
+import { deviceSupportsAtomicVec2U } from "./NaniteAtomicFeature";
 import { createNaniteMaterials } from "./NaniteMaterialFactory";
 import type { NaniteAsset } from "./NaniteLoader";
 import type { NaniteMesh } from "./NaniteMesh";
@@ -153,6 +154,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
     rasterizer: "hardware" | "software" = "hardware";
     private m_capabilities: NaniteCapabilities | null = null;
     private m_vis: NaniteVisibilityBuffer | null = null;
+    /** bench A/B：强制关闭/开启融合路径（null = 按设备探测） */
+    m_fusedOverride: boolean | null = null;
     private m_rasters = new WeakMap<GpuCutPipeline, NaniteSoftwareRaster>();
     private readonly m_rasterList: NaniteSoftwareRaster[] = [];
     private readonly m_pipelineIds = new Map<GpuCutPipeline, number>();
@@ -230,6 +233,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         );
         if (software) {
             const vis = this.ensureVisibilityBuffer(
+                frame.renderer,
                 this.m_capabilities.visibilityWrite,
                 this.m_viewport.x,
                 this.m_viewport.y
@@ -731,6 +735,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
 
     /** 可见性缓冲按绘制缓冲尺寸分配；尺寸变化时重建（旧 raster/resolve 全部作废） */
     private ensureVisibilityBuffer(
+        renderer: ComputeRenderer,
         mode: VisibilityWriteMode,
         width: number,
         height: number
@@ -746,7 +751,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_rasterList.length = 0;
         this.m_rasters = new WeakMap();
         this.m_pipelineIds.clear();
-        this.m_vis = new NaniteVisibilityBuffer(mode, w, h);
+        // 64 位原子融合（atomic-vec2u-min-max）：设备特性启用则单遍写入，
+        // 否则回退两遍路径（CoalescedUniformBackend 同款能力适配）。
+        // m_fusedOverride：bench A/B 强制开关（null = 按设备探测）
+        const fused = this.m_fusedOverride ?? deviceSupportsAtomicVec2U(renderer);
+        this.m_vis = new NaniteVisibilityBuffer(mode, w, h, fused);
         return this.m_vis;
     }
 
