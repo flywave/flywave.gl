@@ -1028,7 +1028,11 @@ export class NaniteSoftwareRaster {
                     .add(specular)
                     .mul(sunColor)
                     .add(albedo.mul(uAmbientColor));
-                return vec4(color, alpha);
+                // 输出 opaque alpha=1：vis-buffer resolve 是不透明 pass——MASK
+                // 靠上方 alphaCoverage Discard 抠洞，存活像素的纹理 alpha 是 mip
+                // 渐变半透明值，写进帧缓冲会与页面白底合成（three renderer
+                // alpha 默认 true）→ 树冠斑驳发白（实机截图实锤）
+                return vec4(color, 1.0);
             })();
             // MASK 走 colorNode 内的 Discard（alphaCoverage 阈值）；OPAQUE 不裁
             material.alphaTest = 0.0;
