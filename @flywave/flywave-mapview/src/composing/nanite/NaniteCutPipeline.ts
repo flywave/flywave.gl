@@ -352,6 +352,10 @@ export class GpuCutPipeline {
     private readonly m_uMaterialEnd = 0;
     private readonly m_uPageOf = 0;
     private readonly m_uGroupMaxPage = 0;
+    private readonly m_uAvail = 0;
+    private readonly m_uGroupResident = 0;
+    private readonly m_uintsAttr: StorageBufferAttribute;
+    private readonly m_resource: NaniteResource;
     /** 层级遍历（UE HierarchyTraversal）：[groupChildOff G+1][groupChildren C][roots R] */
     private readonly m_uGroupChildOff = 0;
     private readonly m_uGroupChildren = 0;
@@ -440,6 +444,7 @@ export class GpuCutPipeline {
         this.data = data;
         this.m_clusterCount = n;
         this.m_materialCount = data.materialCount;
+        this.m_resource = resource;
 
     // ---- uint 打包缓冲 ----
     this.m_uConsumer = n;
@@ -470,7 +475,11 @@ export class GpuCutPipeline {
         this.m_rootCount = resource.rootClusters.length;
         this.m_uRoots = this.m_uGroupChildren + childTotal;
         this.m_uSrcIndexOff = this.m_uRoots + this.m_rootCount;
-        const uints = new Uint32Array(this.m_uSrcIndexOff + data.srcIndex.length);
+        // 每簇可用位（1=页已加载）+ 每组已加载簇计数：流式闸门逐页化。
+        // 每帧由 pageBitmap 派生（见 refreshAvailability），淘汰清位即自动生效。
+        this.m_uAvail = this.m_uSrcIndexOff + data.srcIndex.length;
+        this.m_uGroupResident = this.m_uAvail + n;
+        const uints = new Uint32Array(this.m_uGroupResident + groups);
         for (let c = 0; c < n; c++) {
             const gen = resource.clusterGeneratingGroup(c);
             const consumer = resource.clusterConsumerGroup(c);
@@ -504,7 +513,8 @@ export class GpuCutPipeline {
             uints[this.m_uRoots + r] = resource.rootClusters[r];
         }
         uints.set(data.srcIndex, this.m_uSrcIndexOff);
-        this.m_uints = bufferOf(uints, 'uint').toReadOnly();
+        this.m_uintsAttr = new StorageBufferAttribute(uints as unknown as number, 1);
+        this.m_uints = storage(this.m_uintsAttr, 'uint', uints.length).toReadOnly();
 
         // ---- float 打包缓冲 ----
         this.m_fLodError = 4 * n;
@@ -623,6 +633,34 @@ export class GpuCutPipeline {
     /** 屏幕误差 = lodError × 像素/世界单位（按包围球最近距离），与 CPU 参考割同式 */
     private screenError(error: Node, center: Node, radius: Node, k: Node, cam: Node): Node {
         return error.mul(k).div(this.viewDistance(center, radius, cam));
+    }
+
+    /**
+     * 从 resource.pageBitmap 派生每簇可用位与每组已加载簇计数，整缓冲重上传。
+     * 淘汰清位后下一帧自动生效；本缓冲每帧全量刷新，无增量记账。
+     */
+    private refreshAvailability(): void {
+        const uints = this.m_uintsAttr.array as unknown as Uint32Array;
+        const n = this.m_clusterCount;
+        const groups = this.m_resource.groupCount;
+        const bitmap = this.m_resource.pageBitmap;
+        const uPageOf = this.m_uPageOf;
+        const uConsumer = this.m_uConsumer;
+        const uAvail = this.m_uAvail;
+        const uResident = this.m_uGroupResident;
+        uints.fill(0, uAvail, uResident + groups);
+        for (let c = 0; c < n; c++) {
+            const page = uints[uPageOf + c];
+            if ((bitmap[page >>> 5] & (1 << (page & 31))) === 0) {
+                continue;
+            }
+            uints[uAvail + c] = 1;
+            const consumer = uints[uConsumer + c];
+            if (consumer !== NONE) {
+                uints[uResident + consumer] += 1;
+            }
+        }
+        this.m_uintsAttr.needsUpdate = true;
     }
 
     /** 包围球到相机的最近距离（不小于近裁剪） */
@@ -1027,6 +1065,8 @@ export class GpuCutPipeline {
         const uMaterialEnd = this.m_uMaterialEnd;
         const uPageOf = this.m_uPageOf;
         const uGroupMaxPage = this.m_uGroupMaxPage;
+        const uAvail = this.m_uAvail;
+        const uGroupResident = this.m_uGroupResident;
         const uGroupChildOff = this.m_uGroupChildOff;
         const uGroupChildren = this.m_uGroupChildren;
         const uRoots = this.m_uRoots;
@@ -1049,7 +1089,6 @@ export class GpuCutPipeline {
                 );
                 const k = instField(instBase, INSTANCE_K);
                 const target = instField(instBase, INSTANCE_TARGET);
-                const loadedPages = instField(instBase, INSTANCE_LOADED_PAGES);
                 const planes: Node[] = [];
                 for (let p = 0; p < 6; p++) {
                     const o = INSTANCE_PLANES + p * 4;
@@ -1156,19 +1195,19 @@ export class GpuCutPipeline {
                         If(sp.greaterThan(uint(0)), () => {
                             sp.subAssign(uint(1));
                             const c = atomicLoad(counter.element(stackBase.add(sp))).toVar();
-                            // 分页可用性：本簇页未加载不可画，子簇页只会更深，整枝跳过。
+                            // 分页可用性：逐簇位面（avail 字段由 pageBitmap 每帧派生）。
                             // 簇在入栈时已被本线程 atomicMax 认领（恰一线程拥有），判定无需再抢
-                            If(float(u.element(c.add(uint(uPageOf)))).lessThan(loadedPages), () => {
+                            If(u.element(c.add(uint(uAvail))).equal(uint(1)), () => {
                                 If(true, () => {
                                     const gen = u.element(c);
                                     const noGen = gen.equal(uint(NONE));
                                     const genIdx = select(noGen, uint(0), gen);
+                                    // 组门控仅剪枝：resident>0 即放行（精确性由簇级门控兜底，
+                                    // 淘汰制造空洞也安全），替代顺序语义的 groupMaxPage>=loadedPages
                                     const unresolved = noGen
                                         .not()
                                         .and(
-                                            float(u.element(genIdx.add(uint(uGroupMaxPage)))).greaterThanEqual(
-                                                loadedPages
-                                            )
+                                            u.element(genIdx.add(uint(uGroupResident))).greaterThan(uint(0))
                                         );
                                     // 消费者组够细时父簇在割里：整棵子树剪枝
                                     const noGroup = u.element(c.add(uint(uConsumer))).equal(uint(NONE));
@@ -1239,13 +1278,13 @@ export class GpuCutPipeline {
                     // 单根资产（常规情形）：线程 0 判根，线程 1.. 各领一个子簇
                     const root = u.element(uint(uRoots));
                     const rootSphere = this.sphereAt(root.mul(uint(4)));
-                    const rootLoaded = float(u.element(root.add(uint(uPageOf)))).lessThan(loadedPages);
+                    const rootLoaded = u.element(root.add(uint(uAvail))).equal(uint(1));
                     const genR = u.element(root);
                     const noGenR = genR.equal(uint(NONE));
                     const genIdxR = select(noGenR, uint(0), genR);
                     const unresolvedR = noGenR
                         .not()
-                        .and(float(u.element(genIdxR.add(uint(uGroupMaxPage)))).greaterThanEqual(loadedPages));
+                        .and(u.element(genIdxR.add(uint(uGroupResident))).greaterThan(uint(0)));
                     const fineR = this.screenError(
                         f.element(root.add(uint(fLodError))),
                         rootSphere.center,
@@ -1382,10 +1421,11 @@ export class GpuCutPipeline {
                 Math.hypot(mEl[8], mEl[9], mEl[10])
             );
             const base = i * INSTANCE_STRIDE;
+            const scaleFix = k * maxScale;
             data[base + INSTANCE_CAM] = camLocal.x;
             data[base + INSTANCE_CAM + 1] = camLocal.y;
             data[base + INSTANCE_CAM + 2] = camLocal.z;
-            data[base + INSTANCE_K] = k * maxScale;
+            data[base + INSTANCE_K] = scaleFix;
             data[base + INSTANCE_TARGET] = this.m_errorTargetPx;
             data[base + INSTANCE_LOADED_PAGES] = this.loadedPages;
             for (let p = 0; p < 6; p++) {
@@ -1410,6 +1450,7 @@ export class GpuCutPipeline {
         }
         this.m_uInstances.value = count;
         this.m_instanceTableAttr.needsUpdate = true;
+        this.refreshAvailability();
         // 软光栅用：每实例 RTE 世界矩阵（列主序）
         for (let i = 0; i < count; i++) {
             this.m_modelsData.set(models[i].elements, i * 16);
