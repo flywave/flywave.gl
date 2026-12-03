@@ -66,9 +66,9 @@ function createStatusOverlay(): HTMLDivElement {
 }
 
 async function main(): Promise<void> {
+    const params = new URLSearchParams(window.location.search);
     // 诊断开关（消元测试）：?nohzb=1 跳过 HZB 重建、?nocompact=1 跳过索引压实
     {
-        const params = new URLSearchParams(window.location.search);
         setNaniteDebugFlags({
             skipHzb: params.get("nohzb") === "1",
             skipCompact: params.get("nocompact") === "1"
@@ -93,14 +93,18 @@ async function main(): Promise<void> {
                 }
             ],
             atmosphere: {
-                enabled: new URLSearchParams(window.location.search).get("atmo") !== "0",
+                enabled: params.get("atmo") !== "0",
                 sunTime: new Date().setHours(11, 0, 0, 0)
             },
             // 后处理 SMAA（定案）：alpha 裁剪植被的标准配置——
             // 原生 MSAA + alphaTest 禁用 early-z，满屏叶卡叠层时成本 ×8；
             // 单采样场景 pass 同时让 HZB 可用。TAA 有拖影（叶卡高对比闪烁会被
             // 历史拉出鬼影），SMAA 无历史、无拖影，静态观感好。
-            postEffects: { antialiasing: "smaa" }
+            postEffects: { antialiasing: "smaa" },
+            // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
+            // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
+            // 开关会被这次重置抹掉）
+            enableShadows: params.get("shadows") === "1"
         },
         // 关闭原生 MSAA（配合上面的 SMAA）
         enableNativeWebglAntialias: false,
@@ -116,7 +120,7 @@ async function main(): Promise<void> {
 
     // Terrain + elevation tiles: `?ground=1` 显式开启；默认纯树测试（地面/影像全部
     // 不建，drawcall 与三角形预算完全归 nanite）
-    if (new URLSearchParams(window.location.search).get("ground") === "1") {
+    if (params.get("ground") === "1") {
         const terrain = demoTerrain();
         terrain.enableCameraCollision = false;
         mapView.setElevationSource(terrain);

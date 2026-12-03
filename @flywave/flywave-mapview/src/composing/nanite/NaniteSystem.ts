@@ -363,7 +363,6 @@ export class NaniteSystem {
             }
         }
         const selected = new Set<number>();
-        const selectedClusters = new Set<number>();
         const wanted = new Set<number>();
         const visited = new Set<number>();
         let pageLastUsed = this.m_pageLastUsed.get(asset);
@@ -399,7 +398,6 @@ export class NaniteSystem {
             if (errPx <= errorTargetPx || genGroup < 0) {
                 // 真正解析：本簇即绘制内容，不再下探
                 selected.add(page);
-                selectedClusters.add(c);
                 continue;
             }
             // 需要更细：下探。子簇未加载的记 wanted，GPU 侧由 unresolved 门控
@@ -418,9 +416,8 @@ export class NaniteSystem {
         }
         asset.streamingOrder = [...wanted].sort((a, b) => a - b);
         this.m_lastSelected.set(asset, selected);
-        // 阴影并入割集管线：镜像割的选中簇集 = 阴影代理的绘制内容（粗细随割）
-        asset.shadowClusters = selectedClusters;
-        asset.shadowClustersRevision++;
+        // 阴影不再消耗镜像割产出：阴影 = 主 pass 割集的间接绘制复用（批处理段
+        // castShadow），镜像割只保留流式需求信号（wanted/selected 页）。
     }
 
     private readonly m_lastSelected = new WeakMap<NaniteAsset, Set<number>>();

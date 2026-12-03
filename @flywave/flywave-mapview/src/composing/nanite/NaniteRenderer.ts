@@ -2,13 +2,16 @@
 // @ts-nocheck — TSL-typed node graph (same convention as ViewRenderManager)
 
 /**
- * Hardware-raster Nanite backend: one GPU cut pipeline per instance, rendering
+ * Hardware-raster Nanite backend: one GPU cut pipeline per asset chunk, rendering
  * through a per-material-segment indirect draw that reads the compacted index
- * buffer produced by the cut compute pass.
+ * buffer produced by the cut compute pass. Shadows reuse the same indirect
+ * draw (`castShadow` on the batched segments): the shadow pass inherits the
+ * material `positionNode` (three r187 Renderer merges it into the shadow
+ * override), so no separate proxy geometry exists.
  *
- * Instances of the same asset share vertex attributes, materials, the decoded
- * pages and a full-resolution shadow-proxy geometry; only the per-frame cut
- * state (mask, counters, compacted indices, indirect commands) is per instance.
+ * Instances of the same asset share vertex attributes, materials and the
+ * decoded pages; only the per-frame cut state (mask, counters, compacted
+ * indices, indirect commands) is per pipeline chunk.
  */
 
 import {
@@ -17,10 +20,8 @@ import {
     BufferGeometry,
     Frustum,
     Group,
-    InstancedMesh,
     Matrix4,
     Mesh,
-    MeshBasicMaterial,
     MeshStandardNodeMaterial,
     Sphere,
     StorageBufferAttribute,
@@ -116,14 +117,6 @@ function renderablesDeclare(pipeline: GpuCutPipeline, renderer: ComputeRenderer)
     pipeline.declareBuffers(renderer);
 }
 
-
-/** Proxy material: writes nothing in the main pass, still casts into CSM. */
-const SHADOW_PROXY_MATERIAL = new MeshBasicMaterial({
-    colorWrite: false,
-    depthWrite: false,
-    depthTest: false
-});
-
 export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_renderables = new WeakMap<NaniteMesh, InstanceRenderables>();
     /** 每 asset 的批处理段（每 pipeline 分块 × 材质一条间接命令，挂实例父节点=anchor 复制路径） */
@@ -143,11 +136,6 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_maxInstances = 256;
     /** 每 asset 的割管线分块数上限（超出容量的最远实例不画） */
     private readonly m_maxPipelineChunks = 4;
-    private readonly m_shadowGeometries = new WeakMap<NaniteAsset, BufferGeometry>();
-    /** 每 asset 的阴影代理（一次 draw 覆盖全部实例；全分辨率/逐实例代理会压垮阴影 pass） */
-    private readonly m_shadowMeshes = new WeakMap<NaniteAsset, InstancedMesh>();
-    /** 已创建代理的 asset 列表（WeakMap 不可遍历；每帧先整体隐藏） */
-    private readonly m_shadowAssets: NaniteAsset[] = [];
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer: "hardware" | "software" = "hardware";
     private m_capabilities: NaniteCapabilities | null = null;
@@ -256,11 +244,6 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 }
             }
         }
-        // 阴影代理同样先整体隐藏，本帧提交的实例再填充实例矩阵
-        for (const asset of this.m_shadowAssets) {
-            const proxy = this.m_shadowMeshes.get(asset);
-            if (proxy) proxy.visible = false;
-        }
 
         const capacity = this.m_maxInstances * this.m_maxPipelineChunks;
         const groups = new Map<NaniteAsset, NaniteMesh[]>();
@@ -278,13 +261,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
             // 槽位决定分块，分块内实例号每帧按提交顺序重排（间接命令随之重写）。
             // 批处理段挂【实例的父节点】（anchor 复制路径上的容器），按分块惰性创建
             const batches = new Map<GpuCutPipeline, PipelineBatch>();
-            const submitted: NaniteMesh[] = [];
             for (const mesh of meshes) {
                 const entry = this.ensureRenderables(mesh);
                 if (!entry) {
                     continue; // 槽位耗尽：超出割池容量，本帧不画
                 }
-                submitted.push(mesh);
                 let batch = batches.get(entry.pipeline);
                 if (!batch) {
                     batch = { meshes: [], entries: [] };
@@ -334,48 +315,16 @@ export class NaniteRenderer implements NaniteRenderBackend {
                         for (const mesh of raster.resolveMeshes) mesh.visible = true;
                     }
                 } else {
-                    // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮
+                    // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮。
+                    // 阴影随段走：castShadow=true 让 shadow pass 复用同一条间接命令
+                    // 与打包索引（r187 把材质 positionNode 合并进阴影 override），
+                    // 无独立代理几何、无每帧 CPU 填充。
                     const chunk = Math.floor(batch.entries[0].slot / this.m_maxInstances);
                     const bseg = this.ensureBatchedChunk(asset, chunk, meshes[0].parent as Object3D, renderer);
                     bseg.root.visible = true;
                 }
             }
-
-            this.updateShadowProxy(asset, submitted, frame.scene);
         }
-    }
-
-    /**
-     * 每 asset 一个 InstancedMesh 阴影代理：把本帧提交实例的 world 矩阵写入实例表，
-     * 阴影 pass 一次 draw 覆盖全部实例。逐实例代理在 500 棵时会多出 500 次 draw，
-     * 移动镜头时直接把帧预算顶爆（p95 16.7→32ms 实测）。
-     */
-    private updateShadowProxy(asset: NaniteAsset, meshes: NaniteMesh[], scene: Object3D): void {
-        let proxy = this.m_shadowMeshes.get(asset);
-        if (!proxy) {
-            const capacity = this.m_maxInstances * this.m_maxPipelineChunks;
-            proxy = new InstancedMesh(
-                this.getShadowGeometry(asset),
-                SHADOW_PROXY_MATERIAL,
-                capacity
-            );
-            proxy.name = "nanite-shadow-instances";
-            proxy.frustumCulled = false; // 实例矩阵是 RTE world，几何包围球不含实例变换
-            proxy.castShadow = true;
-            proxy.receiveShadow = false;
-            proxy.matrixAutoUpdate = false;
-            proxy.count = 0;
-            this.m_shadowMeshes.set(asset, proxy);
-            this.m_shadowAssets.push(asset);
-            scene.add(proxy);
-        }
-        const count = Math.min(meshes.length, proxy.instanceMatrix.count);
-        for (let i = 0; i < count; i++) {
-            proxy.setMatrixAt(i, meshes[i].matrixWorld);
-        }
-        proxy.count = count;
-        proxy.instanceMatrix.needsUpdate = true;
-        proxy.visible = count > 0;
     }
 
     /** Drops per-instance renderables of a mesh. */
@@ -396,11 +345,6 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.release(mesh);
         }
         this.m_active.clear();
-        for (const asset of this.m_shadowAssets) {
-            const proxy = this.m_shadowMeshes.get(asset);
-            if (proxy) proxy.removeFromParent();
-        }
-        this.m_shadowAssets.length = 0;
     }
 
     private releaseRemoved(instances: NaniteMesh[]): void {
@@ -483,7 +427,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
             segment.name = `nanite-batched-${chunk}-${m}`;
             segment.frustumCulled = false; // culling happens per cluster in compute
             segment.receiveShadow = true;
-            segment.castShadow = false; // shadows come from the instanced proxy
+            // 阴影 = 主 pass 割集的间接绘制复用：shadow pass 继承材质 positionNode
+            // （Renderer._getShadowNodes），MASK 材质的 alpha 抠洞由 colorNode.a
+            // （拉取式 UV）驱动——见 getBatchedMaterials 里 map 置空的注释。
+            segment.castShadow = true;
             segment.matrixAutoUpdate = false;
             segments.push(segment);
             root.add(segment);
@@ -572,8 +519,13 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 // 而 batched 索引是打包值（inst<<24|vtx），多实例时对 slot≥1 越界——
                 // WebGPU 钳到末顶点 → 整树采样同一 texel（近看纯色平板的根因）。
                 // colorNode 直接采样 map 即绕开该路径；alpha（alphaTest 用）随 vec4 保留。
+                // map 槽位置空（贴图由 colorNode 持引用）：shadow pass 的 alpha 公式是
+                // map.a(默认 uv) × colorNode.a——批处理段的 vertex_index 是打包值，默认
+                // uv 属性钳位到末顶点 = 单 texel 垃圾，会污染阴影抠洞；置空后阴影 alpha
+                // 只走 colorNode.a（拉取式 UV，正确）。
                 if (mat.map) {
                     mat.colorNode = texture(mat.map, uvFetched);
+                    mat.map = null;
                 }
             }
             // FlywaveStandard 的 mip-fade alphaTestNode 硬编码 uv attribute（序号索引下
@@ -864,59 +816,5 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const materials = createNaniteMaterials(asset.manifestUrl, asset.meta);
         this.m_materials.set(asset, materials);
         return materials;
-    }
-
-    /**
-     * 阴影代理几何：取**最粗一级**（根簇）的索引。全分辨率代理在密林里等于把
-     * 主 pass 再画一遍（500 棵 × 26.8k = 1340 万三角形），阴影轮廓用粗级足够；
-     * 顶点共享主段的 attribute，材质与主 pass 相同（colorWrite=false 只进 CSM）。
-     */
-    private getShadowGeometry(asset: NaniteAsset): BufferGeometry {
-        // 阴影并入割集管线：镜像割产出选中簇集（asset.shadowClusters），阴影
-        // 画割选内容（粗细随割自适应）；镜像未运行（null）退化为最粗一级。
-        // revision 变化才重建索引（镜像割低频运行）。
-        const existing = this.m_shadowGeometries.get(asset);
-        const revision = asset.shadowClustersRevision;
-        if (existing && existing.userData.shadowRevision === revision && existing.userData.shadowReady === true) {
-            return existing.geometry;
-        }
-        const resource = asset.resource;
-        const attributes = this.getAttributes(asset);
-        let maxMip = 0;
-        for (let cluster = 0; cluster < resource.clusterCount; cluster++) {
-            const mip = resource.clusterMisc(cluster)[0];
-            if (mip > maxMip) maxMip = mip;
-        }
-        const cutSet = asset.shadowClusters;
-        const indices: number[] = [];
-        for (let cluster = 0; cluster < resource.clusterCount; cluster++) {
-            if (cutSet ? !cutSet.has(cluster) : resource.clusterMisc(cluster)[0] !== maxMip) {
-                continue;
-            }
-            if (!resource.isPageLoaded(resource.clusterPageOf(cluster))) {
-                continue;
-            }
-            const range = resource.clusterRange(cluster);
-            const slots = resource.clusterIndices(cluster);
-            const base = resource.clusterArenaBase(cluster);
-            for (let i = 0; i < range[3]; i++) {
-                indices.push(base + slots[i]);
-            }
-        }
-        const geometry = existing ? existing.geometry : new BufferGeometry();
-        geometry.setAttribute("position", attributes.position);
-        geometry.setAttribute("normal", attributes.normal);
-        if (attributes.uv) {
-            geometry.setAttribute("uv", attributes.uv);
-        }
-        geometry.setIndex(new BufferAttribute(new Uint32Array(indices), 1));
-        geometry.boundingSphere = new Box3(
-            new Vector3(...asset.meta.boundsMin),
-            new Vector3(...asset.meta.boundsMax)
-        ).getBoundingSphere(new Sphere());
-        geometry.userData.shadowRevision = revision;
-        geometry.userData.shadowReady = indices.length > 0;
-        this.m_shadowGeometries.set(asset, geometry);
-        return geometry;
     }
 }

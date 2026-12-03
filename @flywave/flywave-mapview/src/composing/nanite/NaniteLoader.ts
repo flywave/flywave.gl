@@ -92,12 +92,6 @@ export class NaniteAsset {
      * null = 无信号，按最低未加载页顺序。
      */
     streamingOrder: number[] | null = null;
-    /**
-     * 阴影代理的割集（镜像割选中的簇号集合）+ 代数。NaniteSystem 每次镜像割
-     * 后更新；阴影几何按 revision 变化重建索引（阴影并入割集管线）。
-     */
-    shadowClusters: Set<number> | null = null;
-    shadowClustersRevision = 0;
 
     /**
      * Decodes the next vertex page (coarse to fine). Concurrent calls share the
