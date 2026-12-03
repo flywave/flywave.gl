@@ -9,6 +9,8 @@
  * is format-only (no rendering); {@link NaniteRenderer} consumes it.
  */
 
+import { VertexArena } from "./NaniteVertexArena";
+
 /** Mesh conversion clamp shared with the CLI; 21 bits for positions, 15 for normals. */
 const POSITION_QUANTA = 2 ** 21 - 1;
 const NORMAL_QUANTA = 2 ** 15 - 1;
@@ -148,6 +150,24 @@ export class NaniteResource {
     private readonly m_normals: Float32Array;
     private readonly m_uvs: Float32Array | null;
     private m_loadedPages = 0;
+    /**
+     * 顶点 arena（UE StreamingManager 语义的地基）：每页从共享槽位空间分配连续
+     * 区间，淘汰时归还。槽位容量 = 全资产顶点数（与旧全量预分配等大，后续格式
+     * 演进可缩为活跃页容量），CPU 侧 positions/normals/uvs 即 arena 镜像——
+     * 身份恒定，消费方（renderer/软光栅）零改动。
+     */
+    private readonly m_arena: VertexArena;
+    /** 每簇在 arena 中的起始槽位（decodePage 时落账；0 = 未加载占位） */
+    private readonly m_clusterArenaBase: Uint32Array;
+    /** 每页的 arena 区间（freePage 归还用） */
+    private readonly m_pageArena = new Map<number, { base: number; count: number }>();
+    /**
+     * arena 镜像的代数：粗细页共享顶点跨页重复（crack-free 语义），页槽位总和
+     * 可以超过 meta.vertexCount → arena 扩容时镜像与 GPU 侧缓冲必须整体重建
+     * （消费方经 vertexRevision 感知）。
+     */
+    private m_vertexRevision = 0;
+    private m_mirrorCapacity = 0;
     /** 每簇在 clusterTriMat 紧凑流中的三角形起始序号（见构造器注释） */
     private m_triOrdStart!: Uint32Array;
 
@@ -174,10 +194,33 @@ export class NaniteResource {
                     break;
             }
         }
-        this.m_positions = new Float32Array(meta.vertexCount * 3);
-        this.m_normals = new Float32Array(meta.vertexCount * 3);
-        this.m_uvs = meta.hasUVs ? new Float32Array(meta.vertexCount * 2) : null;
+        // Arena 容量 = 各页槽位跨度之和（精确上界）：crack-free 语义下共享顶点
+        // 跨页重复，总和 > meta.vertexCount（去重顶点数）——按 vertexCount 预留
+        // 会在细页解码时溢出（镜像越界写被 JS 静默忽略 + updateRange 越界
+        // → writeBuffer "Data offset is too large"）。
+        let totalSlots = 0;
+        for (let p = 0; p < meta.pages.length; p++) {
+            let lo = Infinity;
+            let hi = 0;
+            for (let c = 0; c < meta.clusters; c++) {
+                if (this.u16("clusterPage")[c] !== p) {
+                    continue;
+                }
+                const r = this.u32("clusterRange").subarray(c * 4, c * 4 + 4);
+                lo = Math.min(lo, r[0]);
+                hi = Math.max(hi, r[0] + r[1]);
+            }
+            if (lo !== Infinity) {
+                totalSlots += hi - lo;
+            }
+        }
+        this.m_positions = new Float32Array(totalSlots * 3);
+        this.m_normals = new Float32Array(totalSlots * 3);
+        this.m_uvs = meta.hasUVs ? new Float32Array(totalSlots * 2) : null;
         this.m_pageBitmap = new Uint32Array((meta.pages.length + 31) >>> 5);
+        this.m_arena = new VertexArena(totalSlots);
+        this.m_mirrorCapacity = totalSlots;
+        this.m_clusterArenaBase = new Uint32Array(meta.clusters);
         // clusterTriMat 是"每三角一个材质"的紧凑流，按下标 = 累计三角形序寻址；
         // clusterRange[2] 是混合位宽索引流的字节偏移（u16 簇一字节顶两索引），
         // 直接 /3 会在首个 u16 簇之后整体错位（树皮被路由进叶子段 → 树干发绿）。
@@ -246,6 +289,11 @@ export class NaniteResource {
      * be forced to decode in order; the availability bitmap (pageBitmap) is
      * the streaming gate now, so the loader may decode in any order (see
      * NaniteCutPipeline availability-bitfield migration).
+     *
+     * The page's vertices land in a contiguous arena range (UE page-owned
+     * semantics): cluster slots become `arenaBase + (range[0] - pageStart)`,
+     * returned ranges are arena-relative, and per-cluster bases are recorded
+     * for the cut kernel's index emission and eviction.
      */
     decodePage(pageIndex: number, bytes: Uint8Array): NaniteVertexRange[] {
         if (pageIndex < 0 || pageIndex >= this.totalPages || this.isPageLoaded(pageIndex)) {
@@ -263,12 +311,25 @@ export class NaniteResource {
             return mb - ma || a - b;
         });
 
+        let pageStart = Infinity;
+        let pageEnd = 0;
+        for (const cluster of list) {
+            const range = this.clusterRange(cluster);
+            pageStart = Math.min(pageStart, range[0]);
+            pageEnd = Math.max(pageEnd, range[0] + range[1]);
+        }
+        const pageVertexCount = pageEnd - pageStart;
+        const arenaBase = this.m_arena.alloc(pageVertexCount);
+        this.growMirrorsIfNeeded();
+        this.m_pageArena.set(pageIndex, { base: arenaBase, count: pageVertexCount });
+
         const ranges: NaniteVertexRange[] = [];
         const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
         let offset = 0;
         for (const cluster of list) {
             const range = this.clusterRange(cluster);
             const vertexCount = range[1];
+            const slot = arenaBase + (range[0] - pageStart);
             offset = decodeClusterVertices(
                 view,
                 offset,
@@ -277,21 +338,95 @@ export class NaniteResource {
                 this.m_positions,
                 this.m_normals,
                 this.m_uvs,
-                range[0],
-                range[0],
+                slot,
+                slot,
                 this.meta.globalStep,
                 this.meta.globalOrigin
             );
+            this.m_clusterArenaBase[cluster] = slot;
             const last = ranges[ranges.length - 1];
-            if (last && last.start + last.count === range[0]) {
+            if (last && last.start + last.count === slot) {
                 last.count += vertexCount;
             } else {
-                ranges.push({ start: range[0], count: vertexCount });
+                ranges.push({ start: slot, count: vertexCount });
             }
         }
         this.m_loadedPages = pageIndex + 1;
         this.markPageLoaded(pageIndex);
         return ranges;
+    }
+
+    /**
+     * Arena 扩容后重建镜像数组（拷贝旧数据）并递增 vertexRevision——消费方
+     * （renderer 的 BufferAttribute/StorageNode、软光栅）据此重建 GPU 侧缓冲。
+     */
+    private growMirrorsIfNeeded(): void {
+        const capacity = this.m_arena.capacity;
+        if (capacity <= this.m_mirrorCapacity) {
+            return;
+        }
+        const grow = (arr: Float32Array | null, stride: number): Float32Array | null => {
+            if (!arr) return null;
+            const next = new Float32Array(capacity * stride);
+            next.set(arr);
+            return next;
+        };
+        this.m_positions = grow(this.m_positions, 3) as Float32Array;
+        this.m_normals = grow(this.m_normals, 3) as Float32Array;
+        this.m_uvs = grow(this.m_uvs, 2);
+        this.m_mirrorCapacity = capacity;
+        this.m_vertexRevision++;
+    }
+
+    /** arena 镜像代数：变化 = positions/normals/uvs 引用已更换，消费方须重建。 */
+    get vertexRevision(): number {
+        return this.m_vertexRevision;
+    }
+
+    /**
+     * Returns a page's arena range (UE eviction): clears the availability bit
+     * (the cut gates its clusters off on the next frame's derive) and frees
+     * the arena slots for future page loads. Stale mirror data is harmless —
+     * those slots are unreferenced until a later page reuses them.
+     */
+    freePage(pageIndex: number): void {
+        const range = this.m_pageArena.get(pageIndex);
+        if (!range) {
+            return;
+        }
+        this.m_arena.free(range.base, range.count);
+        this.m_pageArena.delete(pageIndex);
+        for (let c = 0; c < this.clusterCount; c++) {
+            if (this.clusterPageOf(c) === pageIndex) {
+                this.m_clusterArenaBase[c] = 0;
+            }
+        }
+        this.unmarkPageLoaded(pageIndex);
+        if (this.m_loadedPages >= this.totalPages) {
+            // Counter is progress display only, but keep it honest after
+            // eviction: no high-water mark beyond total makes isComplete lie.
+            this.m_loadedPages = this.countLoadedPages();
+        }
+    }
+
+    private countLoadedPages(): number {
+        let count = 0;
+        for (let p = 0; p < this.totalPages; p++) {
+            if (this.isPageLoaded(p)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /** Arena base slot of a decoded cluster (0 before its page decodes). */
+    clusterArenaBase(cluster: number): number {
+        return this.m_clusterArenaBase[cluster];
+    }
+
+    /** Arena occupancy stats (bytes across the three attribute streams). */
+    arenaStats(): { capacityVertices: number; usedVertices: number } {
+        return { capacityVertices: this.m_arena.capacity, usedVertices: this.m_arena.usedVertices };
     }
 
     /**

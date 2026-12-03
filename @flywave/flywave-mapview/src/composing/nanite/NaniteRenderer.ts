@@ -890,8 +890,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
             }
             const range = resource.clusterRange(cluster);
             const slots = resource.clusterIndices(cluster);
+            const base = resource.clusterArenaBase(cluster);
             for (let i = 0; i < range[3]; i++) {
-                indices.push(range[0] + slots[i]);
+                indices.push(base + slots[i]);
             }
         }
         const geometry = new BufferGeometry();

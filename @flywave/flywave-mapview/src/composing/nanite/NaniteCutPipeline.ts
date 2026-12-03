@@ -249,7 +249,7 @@ export function buildGpuCutData(resource: NaniteResource): GpuCutData {
                 list = [];
                 byMaterial.set(mat, list);
             }
-            for (let k = 0; k < 3; k++) list.push(r[0] + slots[t * 3 + k]);
+            for (let k = 0; k < 3; k++) list.push(slots[t * 3 + k]);
         }
         const isLeaf = resource.clusterMisc(c)[0] === 0;
         runOffset[c] = runs.length / 3;
@@ -355,6 +355,7 @@ export class GpuCutPipeline {
     private readonly m_uAvail = 0;
     private readonly m_uGroupResident = 0;
     private readonly m_uGroupSpan = 0;
+    private readonly m_uArenaBase = 0;
     private readonly m_uintsAttr: StorageBufferAttribute;
     private readonly m_resource: NaniteResource;
     /** 层级遍历（UE HierarchyTraversal）：[groupChildOff G+1][groupChildren C][roots R] */
@@ -396,7 +397,7 @@ export class GpuCutPipeline {
     /** 压实任务队列（发射期登记描述符，拷贝期大规模并行）：
      *  每 run 4×u32 = [outStart, srcBase, count, instBits]；[0]=本帧 run 数 */
     private static readonly RUNS_MAX = 131072;
-    private readonly m_runQueueAttr = new StorageBufferAttribute(GpuCutPipeline.RUNS_MAX * 4, 1, Uint32Array);
+    private readonly m_runQueueAttr = new StorageBufferAttribute(GpuCutPipeline.RUNS_MAX * 5, 1, Uint32Array);
     private readonly m_runCountAttr = new StorageBufferAttribute(4, 1, Uint32Array);
     private readonly m_runQueue: StorageNode;
     private readonly m_runCount: StorageNode;
@@ -481,7 +482,8 @@ export class GpuCutPipeline {
         this.m_uAvail = this.m_uSrcIndexOff + data.srcIndex.length;
         this.m_uGroupResident = this.m_uAvail + n;
         this.m_uGroupSpan = this.m_uGroupResident + groups;
-        const uints = new Uint32Array(this.m_uGroupSpan + groups);
+        this.m_uArenaBase = this.m_uGroupSpan + groups;
+        const uints = new Uint32Array(this.m_uArenaBase + n);
         for (let c = 0; c < n; c++) {
             const gen = resource.clusterGeneratingGroup(c);
             const consumer = resource.clusterConsumerGroup(c);
@@ -585,7 +587,7 @@ export class GpuCutPipeline {
         );
         this.bounds = new Sphere(center, center.distanceTo(new Vector3(max[0], max[1], max[2])));
 
-        this.m_runQueue = storage(this.m_runQueueAttr, "uint", GpuCutPipeline.RUNS_MAX * 4);
+        this.m_runQueue = storage(this.m_runQueueAttr, "uint", GpuCutPipeline.RUNS_MAX * 5);
         this.m_runCount = storage(this.m_runCountAttr, "uint", 4).toAtomic();
         this.m_runCountRead = storage(this.m_runCountAttr, "uint", 4);
         this.m_hzbDebug = storage(this.hzbDebugAttr, "uint", 8).toAtomic();
@@ -665,6 +667,7 @@ export class GpuCutPipeline {
             if (consumer !== NONE) {
                 uints[uResident + consumer] += 1;
             }
+            uints[this.m_uArenaBase + c] = this.m_resource.clusterArenaBase(c);
         }
         this.m_uintsAttr.needsUpdate = true;
     }
@@ -972,11 +975,12 @@ export class GpuCutPipeline {
                 runId.lessThan(total).and(runId.lessThan(uint(GpuCutPipeline.RUNS_MAX))),
                 () => {
                     atomicAdd(dbg.element(uint(6)), uint(1));
-                    const qb = runId.mul(uint(4));
+                    const qb = runId.mul(uint(5));
                     const outStart = q.element(qb);
                     const srcBase = q.element(qb.add(uint(1)));
                     const count = q.element(qb.add(uint(2)));
                     const instBits = q.element(qb.add(uint(3)));
+                    const arenaBase = q.element(qb.add(uint(4)));
                     // lane 交错的步进循环：每轮 4 线程合计写连续 4 个索引（合并写）
                     // 必须显式 type:uint——Loop 参数默认 int，与 uint end 比较会生成
                     // 非法 WGSL（i32 与 u32 比较）→ pipeline 创建失败
@@ -991,7 +995,7 @@ export class GpuCutPipeline {
                             const k = lane.add(cp.mul(uint(4)));
                             If(k.lessThan(count), () => {
                                 out.element(outStart.add(k)).assign(
-                                    instBits.add(u.element(srcBase.add(k)))
+                                    instBits.add(arenaBase).add(u.element(srcBase.add(k)))
                                 );
                                 atomicAdd(dbg.element(uint(7)), uint(1));
                             });
@@ -1074,6 +1078,7 @@ export class GpuCutPipeline {
         const uAvail = this.m_uAvail;
         const uGroupResident = this.m_uGroupResident;
         const uGroupSpan = this.m_uGroupSpan;
+        const uArenaBase = this.m_uArenaBase;
         const uGroupChildOff = this.m_uGroupChildOff;
         const uGroupChildren = this.m_uGroupChildren;
         const uRoots = this.m_uRoots;
@@ -1170,7 +1175,7 @@ export class GpuCutPipeline {
                                         if (!g_skipCompact) {
                                             const runId = atomicAdd(this.m_runCount.element(uint(0)), uint(1));
                                             If(runId.lessThan(uint(GpuCutPipeline.RUNS_MAX)), () => {
-                                                const qb = runId.mul(uint(4));
+                                                const qb = runId.mul(uint(5));
                                                 const q = this.m_runQueue;
                                                 q.element(qb).assign(outStart);
                                                 q.element(qb.add(uint(1))).assign(
@@ -1178,6 +1183,8 @@ export class GpuCutPipeline {
                                                 );
                                                 q.element(qb.add(uint(2))).assign(count);
                                                 q.element(qb.add(uint(3))).assign(instBits);
+                                                // arena 基址：srcIndex 存的是簇内局部槽位
+                                                q.element(qb.add(uint(4))).assign(u.element(c.add(uint(uArenaBase))));
                                             });
                                         }
                                     }
@@ -1367,6 +1374,10 @@ export class GpuCutPipeline {
         occlusion: OcclusionSource | null = null
     ): void {
         const count = Math.min(models.length, this.maxInstances);
+        // 页可用性派生必须在视图指纹早退之前：页加载只改 pageBitmap、不改视图指纹，
+    // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
+    // 全关（实机：7/7 页后 drawn=0）。
+        this.refreshAvailability();
         // ---- 视图指纹（1/4096 精度；量化误差只会让缓存更早失效，不会漏更新）----
         let h = 2166136261 >>> 0;
         const mix = (v: number): void => {
@@ -1463,7 +1474,6 @@ export class GpuCutPipeline {
         }
         this.m_uInstances.value = count;
         this.m_instanceTableAttr.needsUpdate = true;
-        this.refreshAvailability();
         // 软光栅用：每实例 RTE 世界矩阵（列主序）
         for (let i = 0; i < count; i++) {
             this.m_modelsData.set(models[i].elements, i * 16);
@@ -1494,7 +1504,7 @@ export class GpuCutPipeline {
         renderer.compute(this.m_mainKernel, [Math.min(wgMain, 65535), mgy, 1]);
         // 压实拷贝：独立大规模并行内核（每 run 4 线程）
         if (!g_skipCompact) {
-            const wgCopy = Math.ceil((GpuCutPipeline.RUNS_MAX * 4) / 64);
+            const wgCopy = Math.ceil((GpuCutPipeline.RUNS_MAX * 5) / 64);
             const cgy = Math.ceil(wgCopy / 65535);
             renderer.compute(this.m_compactCopyKernel, [Math.min(wgCopy, 65535), cgy, 1]);
         }

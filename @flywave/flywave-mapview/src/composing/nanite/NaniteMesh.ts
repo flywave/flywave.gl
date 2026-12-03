@@ -69,12 +69,19 @@ export class NaniteMesh extends Mesh<BufferGeometry, Material | Material[]> {
             if (resource.clusterMisc(cluster)[0] !== 0) {
                 continue;
             }
+            // Arena indirection: cluster vertices live at the page's arena base
+            // (0 slot is legal for the first page — gate by the page bitmap,
+            // which also skips undecoded clusters' degenerate zero triangles).
+            if (!resource.isPageLoaded(resource.clusterPageOf(cluster))) {
+                continue;
+            }
+            const base = resource.clusterArenaBase(cluster);
             const range = resource.clusterRange(cluster);
             const slots = resource.clusterIndices(cluster);
             for (let i = 0; i < range[3]; i += 3) {
-                const ia = range[0] + slots[i];
-                const ib = range[0] + slots[i + 1];
-                const ic = range[0] + slots[i + 2];
+                const ia = base + slots[i];
+                const ib = base + slots[i + 1];
+                const ic = base + slots[i + 2];
                 a.set(positions[ia * 3], positions[ia * 3 + 1], positions[ia * 3 + 2]);
                 b.set(positions[ib * 3], positions[ib * 3 + 1], positions[ib * 3 + 2]);
                 c.set(positions[ic * 3], positions[ic * 3 + 1], positions[ic * 3 + 2]);
