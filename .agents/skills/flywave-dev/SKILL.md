@@ -95,6 +95,7 @@ flywave.gl 是基于 **three/webgpu**（`WebGPURenderer` + TSL 节点材质，�
 | 3D Tiles 样式 / batch 属性配色 / 动态高亮 | `references/3dtile-styling.md`（不走 styleSet 解码管线，是独立机制） |
 | 文字/POI 不显示 / 字体 / FontCatalog / 标注排障 | `references/text-rendering.md` |
 | 后处理 / bloom / 抗锯齿 / 描边 outline / 调色 LUT（内置预设清单）/ 大气云太阳 / 改 ViewRenderManager | `references/postprocessing-vrm.md` |
+| Nanite 软光栅（混合路由 + 硬件路由段）/ resolve / RTE 相机坑 / IAB 测试陷阱 / 构建链法线 / 与源 GLB 对拍验收 / 近距掉帧与帧时间归因 | `references/nanite-software-raster.md` |
 | 大气/云的上游（takram three-geospatial）对齐状态 / 已知 issue / 复查方法 | `references/atmosphere-clouds-upstream.md` |
 | 性能 / 卡顿 / 帧统计 / 缓存与 LOD 调参 | `references/performance-tuning.md` |
 | 地形开挖 / 刷高程 / 投影贴图 / 地层 / 笔刷 | `references/terrain-features.md` |

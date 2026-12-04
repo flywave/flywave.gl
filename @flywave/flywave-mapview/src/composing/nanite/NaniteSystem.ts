@@ -13,6 +13,7 @@
 import { Matrix4, Vector2, Vector3 } from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
+import { NaniteSoftwareRaster } from "./NaniteSoftwareRaster";
 import type { OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteAsset } from "./NaniteLoader";
@@ -30,6 +31,8 @@ export interface NaniteRenderBackend {
     setOcclusionSource?(source: OcclusionSource | null): void;
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer?: "hardware" | "software";
+    /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件） */
+    hardwareRasterEdgePx?: number;
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
     errorTargetPx?: number;
     dispose(): void;
@@ -109,6 +112,16 @@ export class NaniteSystem {
     set rasterizer(mode: "hardware" | "software") {
         if (this.m_backend) {
             this.m_backend.rasterizer = mode;
+        }
+    }
+
+    /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件），转发给 backend */
+    get hardwareRasterEdgePx(): number {
+        return this.m_backend?.hardwareRasterEdgePx ?? NaniteSoftwareRaster.DEFAULT_HW_EDGE_PX;
+    }
+    set hardwareRasterEdgePx(value: number) {
+        if (this.m_backend) {
+            this.m_backend.hardwareRasterEdgePx = value;
         }
     }
 
