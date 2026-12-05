@@ -3,7 +3,7 @@
 import { type Theme, MapEnv } from "@flywave/flywave-datasource-protocol";
 import { identityProjection, TileKey, TileKeyUtils } from "@flywave/flywave-geoutils";
 import { silenceLoggingAroundFunction } from "@flywave/flywave-test-utils";
-import { type FontCatalog, type TextCanvas } from "@flywave/flywave-text-canvas";
+import { FontCatalog, type TextCanvas } from "@flywave/flywave-text-canvas";
 import { assert, expect } from "chai";
 import * as sinon from "sinon";
 import * as THREE from "three/webgpu";
@@ -12,7 +12,6 @@ import { WebGPURenderer } from "three/webgpu";
 import { type PoiRenderer } from "../src/poi/PoiRenderer";
 import { ScreenCollisions } from "../src/ScreenCollisions";
 import { ScreenProjector } from "../src/ScreenProjector";
-import * as FontCatalogLoader from "../src/text/FontCatalogLoader";
 import { type TextCanvasFactory } from "../src/text/TextCanvasFactory";
 import { type TextElement } from "../src/text/TextElement";
 import { TextElementsRenderer } from "../src/text/TextElementsRenderer";
@@ -158,7 +157,9 @@ export class TestFixture {
             DEF_TEXT_WIDTH,
             DEF_TEXT_HEIGHT
         );
-        this.m_loadCatalogStub = this.sandbox.stub(FontCatalogLoader, "loadFontCatalog").resolves();
+        this.m_loadCatalogStub = this.sandbox
+            .stub(FontCatalog, "load")
+            .resolves(this.m_fontCatalog);
 
         this.m_textCanvasFactoryStub = stubTextCanvasFactory(this.sandbox, this.m_textCanvasStub);
         this.m_textRenderer = new TextElementsRenderer(
@@ -174,7 +175,9 @@ export class TestFixture {
             this.m_screenCollisions
         );
         this.m_textRenderer.updateTextStyles(this.m_theme.textStyles);
-        this.m_loadCatalogStub.yieldOn("onSuccess", "default", this.m_fontCatalog);
+        // The constructor kicked the default catalog load; waitLoaded() awaits
+        // the real loader promise, which resolves through the stubbed
+        // FontCatalog.load above.
         await this.m_textRenderer.waitLoaded();
     }
 
