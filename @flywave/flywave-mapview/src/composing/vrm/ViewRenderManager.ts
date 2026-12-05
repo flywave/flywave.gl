@@ -22,6 +22,7 @@ import {
     agxPunchyToneMapping,
     cloudRender,
     convertToTexture,
+    renderTarget as renderTargetRTT,
     depthToViewZ,
     dithering,
     heightFog,
@@ -73,6 +74,12 @@ import {
 } from "three/webgpu";
 
 import { bloom } from "./effects/bloom";
+import {
+    AutoExposureAdapter,
+    computeTargetExposure,
+    decodeHalfFloats,
+    type IAutoExposureParams
+} from "./effects/autoExposure";
 import {
     brightnessContrast,
     createColorGradingUniforms,
@@ -191,6 +198,18 @@ export class ViewRenderManager implements IViewRenderManager {
             lengthInWorldSpace: false,
             castingIntensity: 1,
             debug: 0
+        },
+        autoExposure: {
+            enabled: false,
+            key: 1,
+            lowPercent: 10,
+            highPercent: 90,
+            minBrightness: 0.03,
+            maxBrightness: 8,
+            speedUp: 3,
+            speedDown: 1,
+            histogramLogMin: -8,
+            histogramLogMax: 4
         },
         outline: {
             enabled: false,
@@ -446,6 +465,19 @@ export class ViewRenderManager implements IViewRenderManager {
     readonly screenSpaceShadowUniforms = createScreenSpaceShadowUniforms();
     /** Rendered-frame counter feeding the contact shadow's dither (UE `FrameIndex`). */
     private m_screenSpaceShadowFrame = 0;
+
+    // Auto exposure (UE histogram eye adaptation): the luminance tap RTT is
+    // unconditional in the graph (~16 texels); `enabled` gates the async
+    // readback (250 ms throttle) and the per-frame exposure adaptation.
+    private autoExposureLumNode: any = null;
+    private autoExposureRT: any = null;
+    autoExposureBase: number = 3;
+    private m_aeAdapter = new AutoExposureAdapter();
+    private m_aeTargetExposure: number | null = null;
+    private m_aeReadbackInFlight = false;
+    private m_aeLastReadbackAt = -Infinity;
+    private m_aeLastAdaptAt = -Infinity;
+    private m_aeWarned = false;
     /**
      * 1×1 white placeholder the factor node falls back to while SSAO has never
      * been enabled: every material's IBL multiply is then a no-op.
@@ -570,6 +602,70 @@ export class ViewRenderManager implements IViewRenderManager {
         // the ambient multiply is a no-op and the two apply modes never
         // double-darken.
         AoStandardMaterial.globalAoNode = this.ssaoFactorTextureNode.r;
+    }
+
+    /**
+     * Auto exposure (UE histogram eye adaptation): kick the async luminance
+     * readback on the 250 ms throttle and advance the per-frame adaptation,
+     * then drive the exposure uniform (base manual exposure × adapted scale).
+     * GPU → CPU transfer is async and throttled; the adaptation itself is
+     * O(1) per frame on the main thread.
+     */
+    private updateAutoExposure(): void {
+        const ae = this.config.autoExposure;
+        if (ae?.enabled !== true) return;
+
+        // Resolve the RT from the CURRENT tap node every call: VRM rebuilds
+        // recreate the node (and its render target), so a build-time captured
+        // handle would go stale.
+        const lumNode = this.autoExposureLumNode;
+        const rt = lumNode ? lumNode.renderTarget : null;
+        if (rt == null || typeof rt.width !== "number") return;
+
+        const now = performance.now();
+        const dtSeconds =
+            this.m_aeLastAdaptAt === -Infinity
+                ? 1 / 60
+                : Math.min(0.1, (now - this.m_aeLastAdaptAt) / 1000);
+        this.m_aeLastAdaptAt = now;
+
+        if (this.m_aeReadbackInFlight === false && now - this.m_aeLastReadbackAt > 250) {
+            this.m_aeLastReadbackAt = now;
+            this.m_aeReadbackInFlight = true;
+            void this.renderer
+                .readRenderTargetPixelsAsync(rt, 0, 0, rt.width, rt.height)
+                .then((pixels: Uint16Array) => {
+                    const luminances = decodeHalfFloats(pixels.subarray(0, rt.width * rt.height));
+                    const params: IAutoExposureParams = this.config.autoExposure;
+                    const target = computeTargetExposure(luminances, params);
+                    if (this.m_aeAdapter.hasFirstMeasurement === false) {
+                        this.m_aeAdapter.snap(target);
+                    }
+                    this.m_aeTargetExposure = target;
+                })
+                .catch((error: unknown) => {
+                    if (this.m_aeWarned === false) {
+                        this.m_aeWarned = true;
+                        // eslint-disable-next-line no-console
+                        console.warn(
+                            "ViewRenderManager: auto-exposure readback failed; exposure adaptation paused.",
+                            error
+                        );
+                    }
+                })
+                .finally(() => {
+                    this.m_aeReadbackInFlight = false;
+                });
+        }
+
+        if (this.m_aeTargetExposure != null) {
+            const params: IAutoExposureParams = this.config.autoExposure;
+            const smoothed = this.m_aeAdapter.adapt(this.m_aeTargetExposure, dtSeconds, params);
+            // Applied scale = key / smoothedExposure (UE: MiddleGreyExposureCompensation
+            // × SmoothedExposureScale), composed with the manual exposure.
+            const scale = (ae.key ?? 1) / Math.max(smoothed, 1e-4);
+            this.exposure.value = this.autoExposureBase * scale;
+        }
     }
 
     private buildNodeGraph(scene: THREE.Scene, camera: THREE.Camera): void {
@@ -1060,6 +1156,23 @@ export class ViewRenderManager implements IViewRenderManager {
             this.m_bloomNode = undefined;
         }
 
+        // Auto-exposure luminance tap: materialize the pre-tonemap chain's
+        // luminance into a tiny RTT (~16 texels) for the async CPU readback.
+        // The tap is referenced neutrally (adds back its own zero) so the
+        // visible chain is unchanged; the RT renders every frame and is read
+        // back on a 250 ms throttle in render().
+        this.autoExposureLumNode = renderTargetRTT(
+            Fn(() => {
+                const c = outputNode.rgb;
+                // UE CalculateEyeAdaptationLuminance: max(dot(color, weights), min)
+                const lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
+                return vec4(float(lum), float(lum), float(lum), float(1));
+            })(),
+            { name: "autoExposureLuminance", resolutionScale: 1 / 320 }
+        );
+        this.autoExposureRT = this.autoExposureLumNode.renderTarget;
+        outputNode = outputNode.add(this.autoExposureLumNode.getTextureNode().mul(0));
+
         let finalNode = this.applyToneMapping(outputNode);
 
         if (taaEnabled) {
@@ -1272,6 +1385,8 @@ export class ViewRenderManager implements IViewRenderManager {
         if (this.needsUpdate || this.pipeline == null) {
             this.buildNodeGraph(scene, camera);
         }
+
+        this.updateAutoExposure();
 
         // Screen-space shadow sun and up directions, world → view. Done per
         // frame on the CPU because cameraViewMatrix inside the final composite

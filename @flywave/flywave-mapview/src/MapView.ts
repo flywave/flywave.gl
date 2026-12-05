@@ -3747,6 +3747,18 @@ export class MapView extends EventDispatcher {
             castingIntensity: 1,
             debug: 0
         };
+        this.mapRenderingManager.autoExposure = {
+            enabled: false,
+            key: 1,
+            lowPercent: 10,
+            highPercent: 90,
+            minBrightness: 0.03,
+            maxBrightness: 8,
+            speedUp: 3,
+            speedDown: 1,
+            histogramLogMin: -8,
+            histogramLogMax: 4
+        };
 
         if (this.m_postEffects !== undefined) {
             if (this.m_postEffects.bloom !== undefined) {
@@ -3803,6 +3815,12 @@ export class MapView extends EventDispatcher {
                 Object.assign(
                     this.mapRenderingManager.screenSpaceShadow,
                     this.m_postEffects.screenSpaceShadow
+                );
+            }
+            if (this.m_postEffects.autoExposure !== undefined) {
+                Object.assign(
+                    this.mapRenderingManager.autoExposure,
+                    this.m_postEffects.autoExposure
                 );
             }
             if (this.m_postEffects.antialiasing !== undefined) {

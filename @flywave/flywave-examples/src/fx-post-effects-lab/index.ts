@@ -98,6 +98,16 @@ interface ILabState {
     brightnessContrast: { enabled: boolean; brightness: number; contrast: number };
     hueSaturation: { enabled: boolean; hue: number; saturation: number };
     sepia: { enabled: boolean; amount: number };
+    autoExposure: {
+        enabled: boolean;
+        key: number;
+        lowPercent: number;
+        highPercent: number;
+        minBrightness: number;
+        maxBrightness: number;
+        speedUp: number;
+        speedDown: number;
+    };
 }
 
 /** Build the inline theme: daylight atmosphere + neutral post effects. */
@@ -118,7 +128,17 @@ function buildTheme(): Theme {
             vignette: { ...GRADING_DEFAULTS.vignette },
             brightnessContrast: { ...GRADING_DEFAULTS.brightnessContrast },
             hueSaturation: { ...GRADING_DEFAULTS.hueSaturation },
-            sepia: { ...GRADING_DEFAULTS.sepia }
+            sepia: { ...GRADING_DEFAULTS.sepia },
+            autoExposure: {
+                enabled: false,
+                key: 1,
+                lowPercent: 10,
+                highPercent: 90,
+                minBrightness: 0.03,
+                maxBrightness: 8,
+                speedUp: 3,
+                speedDown: 1
+            }
         }
     };
 }
@@ -175,7 +195,8 @@ function applyLabState(mapView: MapView, state: ILabState): void {
             vignette: { ...state.vignette },
             brightnessContrast: { ...state.brightnessContrast },
             hueSaturation: { ...state.hueSaturation },
-            sepia: { ...state.sepia }
+            sepia: { ...state.sepia },
+            autoExposure: { ...state.autoExposure }
         }
     });
     mapView.update();
@@ -191,7 +212,17 @@ function setupLabGui(mapView: MapView): void {
         vignette: { ...GRADING_DEFAULTS.vignette },
         brightnessContrast: { ...GRADING_DEFAULTS.brightnessContrast },
         hueSaturation: { ...GRADING_DEFAULTS.hueSaturation },
-        sepia: { ...GRADING_DEFAULTS.sepia }
+        sepia: { ...GRADING_DEFAULTS.sepia },
+        autoExposure: {
+            enabled: false,
+            key: 1,
+            lowPercent: 10,
+            highPercent: 90,
+            minBrightness: 0.03,
+            maxBrightness: 8,
+            speedUp: 3,
+            speedDown: 1
+        }
     };
 
     const apply = (): void => applyLabState(mapView, state);
@@ -232,6 +263,38 @@ function setupLabGui(mapView: MapView): void {
     vignetteFolder.add(state.vignette, "offset", 0, 2, 0.05).name("offset").onChange(apply);
     vignetteFolder.add(state.vignette, "darkness", 0, 2, 0.05).name("darkness").onChange(apply);
     vignetteFolder.close();
+
+    const aeFolder = gui.addFolder("Auto exposure (eye adaptation)");
+    aeFolder.add(state.autoExposure, "enabled").name("enabled").onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "key", 0.25, 4, 0.05)
+        .name("compensation")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "lowPercent", 1, 60, 1)
+        .name("low percent")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "highPercent", 40, 99, 1)
+        .name("high percent")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "minBrightness", 0.001, 1, 0.001)
+        .name("min brightness")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "maxBrightness", 0.5, 32, 0.5)
+        .name("max brightness")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "speedUp", 0.5, 8, 0.1)
+        .name("speed up (ev/s)")
+        .onChange(apply);
+    aeFolder
+        .add(state.autoExposure, "speedDown", 0.2, 8, 0.1)
+        .name("speed down (ev/s)")
+        .onChange(apply);
+    aeFolder.close();
 
     const bcFolder = gui.addFolder("Brightness / Contrast");
     bcFolder.add(state.brightnessContrast, "enabled").onChange(apply);

@@ -124,6 +124,11 @@ export { StarsNode } from "./atmosphere/StarsNode";
 export { AtmosphereLight, type AtmosphereLightBody } from "./atmosphere/AtmosphereLight";
 export { AtmosphereLightNode } from "./atmosphere/AtmosphereLightNode";
 export { CascadedShadowMapsNode } from "./atmosphere/CascadedShadowMapsNode";
+export {
+    type IPcssShadowUniforms,
+    createPcssShadowUniforms,
+    pcssShadowFilter
+} from "./atmosphere/ShadowPCSS";
 
 // Shadow length
 export { ShadowLengthNode } from "./atmosphere/ShadowLengthNode";

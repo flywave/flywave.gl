@@ -13,7 +13,8 @@ import {
     type ISSREffect,
     type ISharpenEffect,
     type ITranslucentLayerConfig,
-    type IVignetteEffect
+    type IVignetteEffect,
+    type IAutoExposureEffect
 } from "@flywave/flywave-datasource-protocol";
 import { diffuseColor, mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
 import type { Renderer } from "three/webgpu";
@@ -127,6 +128,7 @@ export interface IMapRenderingManager extends IPassManager {
     sharpen: ISharpenConfig;
     /** Screen-space directional (sun) shadow config. */
     screenSpaceShadow: IScreenSpaceShadowConfig;
+    autoExposure: IAutoExposureEffect;
     /**
      * Tag an object subtree as reflective (screen-space reflections). The
      * engine patches each material's `ssrData` MRT output — the material's
@@ -339,6 +341,19 @@ export class MapRenderingManager implements IMapRenderingManager {
         castingIntensity: 1,
         debug: 0
     };
+    /** Auto exposure (eye adaptation) state; synced to the VRM (all live). */
+    autoExposure: IAutoExposureEffect = {
+        enabled: false,
+        key: 1,
+        lowPercent: 10,
+        highPercent: 90,
+        minBrightness: 0.03,
+        maxBrightness: 8,
+        speedUp: 3,
+        speedDown: 1,
+        histogramLogMin: -8,
+        histogramLogMax: 4
+    };
 
     private m_msaaEnabled: boolean = true;
     private m_width: number = 1;
@@ -500,6 +515,10 @@ export class MapRenderingManager implements IMapRenderingManager {
         Object.assign(vrm.config.sharpen, this.sharpen);
 
         Object.assign(vrm.config.screenSpaceShadow, this.screenSpaceShadow);
+
+        // Auto exposure is uniform-only: the luminance tap RTT always runs in
+        // the graph (~16 texels); `enabled` gates the readback + adaptation.
+        Object.assign(vrm.config.autoExposure, this.autoExposure);
 
         vrm.config.taa.enabled = this.taaEnabled;
         // Resolve the active AA mode: the explicit `antialiasing` field wins,

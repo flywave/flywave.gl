@@ -60,6 +60,19 @@ const SSH = {
     debug: 0
 };
 
+/**
+ * PCSS state (`atmosphere.sunShadowPCSS*`): UE `DirectionalPCSS` on the
+ * cascaded sun shadow — contact-hardening penumbrae that complement the
+ * pixel-level contact shadow above.
+ */
+const PCSS = {
+    enabled: true,
+    /** UE directional `Source Angle` (full degrees). */
+    sourceAngle: 0.5,
+    /** Max filter radius in shadow-map UV (`PCSSParameters.y`). */
+    maxFilterSize: 0.1
+};
+
 type SshState = typeof SSH;
 
 /** One theme section from the GUI state. */
@@ -93,6 +106,9 @@ function buildTheme(): Theme {
             sunTime: getLocalEpoch(CENTER.lng, SUN_HOUR),
             sunTimeTransitionDuration: 0,
             sunCastShadow: true,
+            sunShadowPCSS: PCSS.enabled,
+            sunShadowPCSSSourceAngle: PCSS.sourceAngle,
+            sunShadowPCSSMaxFilterSize: PCSS.maxFilterSize,
             // Single-purpose page: nothing else may darken the probe range.
             clouds: false
         },
@@ -153,6 +169,28 @@ function setupGui(mapView: MapView): void {
         .name("debug")
         .onChange(pushSsh);
     folder.open();
+
+    const pcssFolder = gui.addFolder("shadow pcss (UE)");
+    const pushPcss = (): void => {
+        mapView.patchTheme({
+            atmosphere: {
+                sunShadowPCSS: PCSS.enabled,
+                sunShadowPCSSSourceAngle: PCSS.sourceAngle,
+                sunShadowPCSSMaxFilterSize: PCSS.maxFilterSize
+            }
+        });
+        mapView.update();
+    };
+    pcssFolder.add(PCSS, "enabled").name("pcss enabled").onChange(pushPcss);
+    pcssFolder
+        .add(PCSS, "sourceAngle", 0.05, 5, 0.05)
+        .name("sun source angle (deg)")
+        .onChange(pushPcss);
+    pcssFolder
+        .add(PCSS, "maxFilterSize", 0.005, 0.5, 0.005)
+        .name("max filter size (uv)")
+        .onChange(pushPcss);
+    pcssFolder.open();
 
     const view = gui.addFolder("view");
     view.add(state, "hour", 6, 18, 0.1)

@@ -31,7 +31,7 @@ import { ViewRenderManager } from "../src/composing/vrm/ViewRenderManager";
  * `CastScreenSpaceShadowRay` — on three levels:
  *
  *  - the factor shader (one texel of the coarse grid) carries every line of
- *    the UE ray cast: the frame-advanced `InterleavedGradientNoise`, the
+ *    the UE ray cast: the frame-phased spatiotemporal blue noise dither, the
  *    clip-space start/end/step, the per-step compare tolerance measured along
  *    the view direction (UE view space is X right, Y up, Z FORWARD —
  *    `ViewRotationMatrix.GetColumn(2)` is ViewForward), the start-pixel
@@ -121,19 +121,23 @@ describe("Screen-space contact shadow (UE CastScreenSpaceShadowRay)", () => {
         assert.isAbove(compositeWgsl.length, 0);
     });
 
-    it("carries UE's InterleavedGradientNoise with the frame index", () => {
-        // RandomInterleavedGradientNoise.ush:
-        //   uv += FrameId * (float2(47, 17) * 0.695f);
-        //   return frac(52.9829189 * frac(dot(uv, float2(0.06711056, 0.00583715))));
-        for (const literal of [
-            "52.9829189",
-            "0.06711056",
-            "0.00583715",
-            "vec2<f32>( 47.0, 17.0 )",
-            "0.695"
-        ]) {
-            assert.include(factorWgsl, literal, `UE IGN literal ${literal}`);
-        }
+    it("dithers with UE's spatiotemporal blue noise, phased by the frame index", () => {
+        // UE's CastScreenSpaceShadowRay caller passes InterleavedGradientNoise;
+        // this engine swaps in UE's 128x128x64 spatiotemporal blue noise
+        // texture (the same STBN the clouds use): no low-frequency structure
+        // in screen space or time, so TAA resolves the ray without the IGN
+        // screen pattern. The z slice advances with StateFrameIndexMod8.
+        assert.include(factorWgsl, "128.0", "STBN screen dimension");
+        assert.include(factorWgsl, "64.0", "STBN frame dimension");
+        assert.include(factorWgsl, "tsl_mod_float(", "frame phase mod 64");
+        // The STBN texture node fetches texels explicitly (no implicit
+        // derivatives inside the factor pass): the 3D fetch compiles to a
+        // textureLoad with a u32 texel coordinate.
+        assert.match(
+            factorWgsl,
+            /textureLoad\( nodeUniform\d+, vec3<u32>/,
+            "explicit-level STBN texel fetch"
+        );
         // DispatchThreadId.xy + 0.5f: the coarse texel's fragment position.
         assert.include(factorWgsl, "fragCoord.xy", "fragment position");
     });
@@ -181,13 +185,26 @@ describe("Screen-space contact shadow (UE CastScreenSpaceShadowRay)", () => {
     });
 
     it("reads the depth buffer like LookupDeviceZ and emits float2(Result, SceneDepth)", () => {
+        const loadSample = factorWgsl
+            .split("\n")
+            .filter(l => l.includes("textureLoad"))
+            .slice(0, 3)
+            .map(l => l.trim().slice(0, 130));
         // One lookup for the coarse texel's own depth (CalcSceneDepth), one for
         // the ray start (StartDepth) and one per step: point-sampled fetches
         // (textureLoad), as UE's "exact comparison due to point sampling depth
         // buffer".
         // (Textual occurrences: the 8-step lookups share one loop body.)
+        // 3 depth texel fetches (own depth, ray start, per-step). The STBN
+        // blue-noise fetch compiles to a textureLoad as well — with a
+        // vec3<u32> coordinate, so it is excluded by the vec2<i32> shape.
+        // Depth texel fetches use the clamp-coordinate helper; the STBN
+        // blue-noise 3D fetch uses the repeat-3D helper instead.
         assert.equal(
-            count(/textureLoad\(/g, factorWgsl),
+            count(
+                /textureLoad\( \w+, vec2<u32>\( clamp\( floor\( tsl_coord_clampS_clampT_2d/g,
+                factorWgsl
+            ),
             3,
             "own-depth, start and per-step lookups"
         );

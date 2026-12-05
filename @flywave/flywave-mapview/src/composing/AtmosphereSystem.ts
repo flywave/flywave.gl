@@ -9,7 +9,10 @@ import {
     AtmosphereLightNode,
     AtmosphereLUTNode,
     AtmosphereParameters,
+    type IPcssShadowUniforms,
     type LocalFogVolumeInstance,
+    createPcssShadowUniforms,
+    pcssShadowFilter,
     registerAtmosphereContext,
     resolveResourceUrl,
     sky,
@@ -138,6 +141,17 @@ export class AtmosphereSystem {
     // `atmosphere.sunShadowNormalBiasScale`: multiplier on the adaptive
     // per-cascade receiver normal bias (see SunShadowNormalBias.ts).
     private m_sunShadowNormalBiasScale: number = 1;
+    // PCSS (theme: atmosphere.sunShadowPCSS*). The filter swap is structural
+    // (a graph rebuild); the source angle and the filter-size bound are
+    // uniform-only.
+    private m_sunShadowPCSS: boolean = false;
+    private m_sunShadowPCSSSourceAngle: number = 0.5;
+    private m_sunShadowPCSSMaxFilterSize: number = 0.1;
+    private m_pcssUniforms: IPcssShadowUniforms | null = null;
+    // Wiring state of the cascade shadows: `true`/`false` = filterNode set to
+    // the PCSS filter / cleared; `null` = pending (the CSM lights did not
+    // exist yet at the last attempt).
+    private m_pcssWired: boolean | null = null;
     // `atmosphere.heightFog` — analytic exponential height fog. These fields are
     // both the documented theme defaults and the live values; applyHeightFog()
     // mirrors them into the context uniforms (uniform-fed: no pipeline rebuild).
@@ -413,6 +427,9 @@ export class AtmosphereSystem {
             const canvas = renderer.domElement as HTMLCanvasElement;
             vrm.setSize(canvas.clientWidth || 1, canvas.clientHeight || 1);
             vrm.exposure.value = this.m_toneMappingExposure;
+            // The auto-exposure loop composes the adapted scale with this
+            // manual base when enabled (the VRM re-applies it per frame).
+            vrm.autoExposureBase = this.m_toneMappingExposure;
             renderer.toneMapping = THREE.NoToneMapping;
             // Async effect loads (e.g. LUT textures) request a frame through
             // this hook once their needsUpdate flag is set.
@@ -479,8 +496,66 @@ export class AtmosphereSystem {
         });
     }
 
+    /**
+     * Wire the PCSS filter onto the cascade shadows when the wanted state
+     * differs from what is wired. Retries once per `update()` until the CSM
+     * cascade lights exist (they are created on the first shadow render). A
+     * live filter swap rewires in place and asks the ViewRenderManager for a
+     * rebuild, because the shadow filter is baked into the sampling materials
+     * at build time.
+     */
+    private ensurePcssWired(): void {
+        if (this.m_pcssWired === this.m_sunShadowPCSS) return;
+        const csm = this.m_csmShadowNode;
+        if (csm == null || csm.lights.length === 0) return;
+
+        if (this.m_pcssUniforms == null) {
+            this.m_pcssUniforms = createPcssShadowUniforms();
+        }
+        this.m_pcssUniforms.tanLightSourceAngle.value = Math.tan(
+            ((this.m_sunShadowPCSSSourceAngle / 2) * Math.PI) / 180
+        );
+        this.m_pcssUniforms.maxKernelSize.value = this.m_sunShadowPCSSMaxFilterSize;
+
+        const filterNode = this.m_sunShadowPCSS ? pcssShadowFilter(this.m_pcssUniforms) : null;
+        for (const cascadeLight of csm.lights) {
+            cascadeLight.shadow.filterNode = filterNode;
+        }
+        const hadFilter = this.m_pcssWired === true;
+        this.m_pcssWired = this.m_sunShadowPCSS;
+
+        // The shadow filter is baked into each lit material's node graph at
+        // its first build (three reads `shadow.filterNode` in ShadowNode's
+        // setup), and three caches that sampling subgraph on the ShadowNode
+        // instance (`_node`) — it only rebuilds when `shadowMap.type` changes.
+        // Drop the cached subgraph so the next build re-runs setupShadow and
+        // picks up the new filterNode; flip the sun light's castShadow term of
+        // the lights cache key so the lit materials actually rebuild (no frame
+        // renders in between). The same recompile UnrealEngine does when its
+        // PCSS permutation flips. Tiles loaded later build with the wired
+        // filter directly.
+        for (const cascadeShadowNode of csm._shadowNodes) {
+            cascadeShadowNode._node = null;
+            cascadeShadowNode._currentShadowType = null;
+        }
+        const light = this.m_atmosphereLight;
+        if (light != null) {
+            const castShadow = light.castShadow;
+            light.castShadow = !castShadow;
+            light.castShadow = castShadow;
+        }
+        if (hadFilter !== this.m_sunShadowPCSS) {
+            // The post chain samples the cascades too (epipolar shadow
+            // length); rebuild it alongside.
+            const vrm = this.mapView.mapRenderingManager?.viewRenderManager;
+            if (vrm != null) vrm.needsUpdate = true;
+            this.mapView.update();
+        }
+    }
+
     update(date?: Date): void {
         this.ensureLutComputed();
+        this.ensurePcssWired();
         if (date !== undefined) {
             this.currentDate = date;
             this.targetDate = undefined;
@@ -756,12 +831,37 @@ export class AtmosphereSystem {
         const filterChanged = nextFilter !== this.m_shadowFilter;
         const maxDistanceChanged = nextMaxDistance !== this.m_shadowMaxDistance;
         const biasScaleChanged = nextNormalBiasScale !== this.m_sunShadowNormalBiasScale;
+
+        // PCSS knobs: the enable toggle is structural, the angle and the
+        // filter-size bound ride in uniforms (live on the next frame).
+        const nextPcssEnabled =
+            typeof options.sunShadowPCSS === "boolean"
+                ? options.sunShadowPCSS
+                : this.m_sunShadowPCSS;
+        const nextPcssAngle =
+            options.sunShadowPCSSSourceAngle !== undefined &&
+            Number.isFinite(options.sunShadowPCSSSourceAngle) &&
+            options.sunShadowPCSSSourceAngle > 0
+                ? options.sunShadowPCSSSourceAngle
+                : this.m_sunShadowPCSSSourceAngle;
+        const nextPcssMaxFilterSize =
+            options.sunShadowPCSSMaxFilterSize !== undefined &&
+            Number.isFinite(options.sunShadowPCSSMaxFilterSize) &&
+            options.sunShadowPCSSMaxFilterSize > 0
+                ? options.sunShadowPCSSMaxFilterSize
+                : this.m_sunShadowPCSSMaxFilterSize;
+        const pcssEnabledChanged = nextPcssEnabled !== this.m_sunShadowPCSS;
+        const pcssAngleChanged = nextPcssAngle !== this.m_sunShadowPCSSSourceAngle;
+        const pcssMaxChanged = nextPcssMaxFilterSize !== this.m_sunShadowPCSSMaxFilterSize;
+
+        const pcssChanged = pcssEnabledChanged || pcssAngleChanged || pcssMaxChanged;
         if (
             !cascadesChanged &&
             !mapSizeChanged &&
             !filterChanged &&
             !maxDistanceChanged &&
-            !biasScaleChanged
+            !biasScaleChanged &&
+            !pcssChanged
         ) {
             return;
         }
@@ -771,6 +871,22 @@ export class AtmosphereSystem {
         this.m_shadowFilter = nextFilter;
         this.m_shadowMaxDistance = nextMaxDistance;
         this.m_sunShadowNormalBiasScale = nextNormalBiasScale;
+
+        if (pcssChanged) {
+            this.m_sunShadowPCSS = nextPcssEnabled;
+            this.m_sunShadowPCSSSourceAngle = nextPcssAngle;
+            this.m_sunShadowPCSSMaxFilterSize = nextPcssMaxFilterSize;
+            if (this.m_pcssUniforms == null) {
+                this.m_pcssUniforms = createPcssShadowUniforms();
+            }
+            this.m_pcssUniforms.tanLightSourceAngle.value = Math.tan(
+                ((nextPcssAngle / 2) * Math.PI) / 180
+            );
+            this.m_pcssUniforms.maxKernelSize.value = nextPcssMaxFilterSize;
+            // The filter swap rewires the cascade shadows on the next update;
+            // a live filter swap needs the shadow materials rebuilt afterwards.
+            this.m_pcssWired = null;
+        }
 
         const light = this.m_atmosphereLight;
         if (light != null) {
@@ -812,6 +928,9 @@ export class AtmosphereSystem {
         csm.fade = false;
         light.shadow.shadowNode = csm;
         this.m_csmShadowNode = csm;
+        // The replacement's cascade shadows are fresh clones without the
+        // filter; the next update() rewires per the current intent.
+        this.m_pcssWired = null;
     }
 
     updateToneMapping(exposure?: number, mode?: ToneMappingMode): void {
@@ -822,6 +941,9 @@ export class AtmosphereSystem {
             const vrm = this.mapView.mapRenderingManager.viewRenderManager;
             if (vrm != null) {
                 vrm.exposure.value = this.m_toneMappingExposure;
+                // The auto-exposure loop composes the adapted scale with this
+                // manual base when enabled (the VRM re-applies it per frame).
+                vrm.autoExposureBase = this.m_toneMappingExposure;
             }
         }
         if (mode !== undefined) {
@@ -864,6 +986,9 @@ export class AtmosphereSystem {
         if (vrm != null) {
             vrm.config.toneMappingMode = mode;
             vrm.exposure.value = this.m_toneMappingExposure;
+            // The auto-exposure loop composes the adapted scale with this
+            // manual base when enabled (the VRM re-applies it per frame).
+            vrm.autoExposureBase = this.m_toneMappingExposure;
             vrm.needsUpdate = true;
         }
     }

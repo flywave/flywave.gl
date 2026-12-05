@@ -242,6 +242,38 @@ export interface ISSAOConfig {
     fadeEnd: number;
 }
 
+/**
+ * Automatic exposure (eye adaptation) config — UnrealEngine's histogram eye
+ * adaptation (Lens → Exposure). Every field is uniform/live: toggling or
+ * retuning does not rebuild the graph.
+ */
+export interface IAutoExposureConfig {
+    /**
+     * Enable the adaptation loop: a small luminance tap of the pre-tonemap
+     * chain is read back asynchronously (250 ms throttle) and the exposure
+     * adapts per frame.
+     */
+    enabled: boolean;
+    /** Exposure compensation multiplier on the adapted exposure. Defaults to 1. */
+    key: number;
+    /** Histogram percentile where the low-luminance outlier trim stops (%). Defaults to 10. */
+    lowPercent: number;
+    /** Histogram percentile where the high-luminance outlier trim starts (%). Defaults to 90. */
+    highPercent: number;
+    /** Lowest adapted scene luminance (linear units). Defaults to 0.03. */
+    minBrightness: number;
+    /** Highest adapted scene luminance (linear units). Defaults to 8. */
+    maxBrightness: number;
+    /** Adaptation speed when the scene brightens (EV/s, log2 domain). Defaults to 3. */
+    speedUp: number;
+    /** Adaptation speed when the scene darkens (EV/s, log2 domain). Defaults to 1. */
+    speedDown: number;
+    /** Histogram low bound in log2 luminance. Defaults to -8. */
+    histogramLogMin: number;
+    /** Histogram high bound in log2 luminance. Defaults to 4. */
+    histogramLogMax: number;
+}
+
 export interface IViewRenderConfig {
     aerialPerspective: IAerialPerspectiveConfig;
     bloom: IBloomConfig;
@@ -255,6 +287,7 @@ export interface IViewRenderConfig {
     ssao: ISSAOConfig;
     sharpen: ISharpenConfig;
     screenSpaceShadow: IScreenSpaceShadowConfig;
+    autoExposure: IAutoExposureConfig;
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;

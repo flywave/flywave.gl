@@ -8,7 +8,6 @@ import {
     dot,
     float,
     Fn,
-    fract,
     getViewPosition,
     If,
     int,
@@ -19,9 +18,11 @@ import {
     select,
     uniform,
     vec2,
+    vec3,
     vec4
 } from "three/tsl";
 import { convertToTexture } from "@flywave/flywave-atmosphere";
+import { stbnTexture } from "@flywave/flywave-atmosphere";
 import { type Camera, Vector2, Vector3 } from "three/webgpu";
 
 /**
@@ -133,28 +134,10 @@ export function updateScreenSpaceShadowFrame(
 }
 
 /**
- * UnrealEngine's `InterleavedGradientNoise` (RandomInterleavedGradientNoise.ush):
- *
- *     uv += FrameId * (float2(47, 17) * 0.695f);
- *     const float3 magic = float3(0.06711056f, 0.00583715f, 52.9829189f);
- *     return frac(magic.z * frac(dot(uv, magic.xy)));
- *
- * @param uv pixel position (UE passes the integer pixel position; the compute
- *   path adds `0.5f`, which is the fragment position of a texel centre).
- * @param frameId UE `View.StateFrameIndexMod8`.
- */
-/**
  * A texture size node is a `uvec2`; `.toFloat()` would keep only `.x`. Convert
  * both components explicitly.
  */
 const sizeToFloat = (sizeNode: any): any => vec2(float(sizeNode.x), float(sizeNode.y));
-
-const interleavedGradientNoise = (uv: any, frameId: any): any => {
-    const magic = vec2(0.06711056, 0.00583715);
-    return fract(
-        float(52.9829189).mul(fract(dot(uv.add(frameId.mul(vec2(47, 17)).mul(0.695)), magic)))
-    );
-};
 
 /**
  * `CastScreenSpaceShadowRay` (ScreenSpaceShadowRayCast.ush, the non-Substrate
@@ -365,7 +348,19 @@ export const screenSpaceShadowFactors = (
                 )
             )
             .toVar();
-        const dither = interleavedGradientNoise(screenCoordinate, uniforms.frameIndexMod8).toVar();
+        // UE's CastScreenSpaceShadowRay caller passes an InterleavedGradientNoise
+        // dither; this engine swaps in UE's spatiotemporal blue noise texture
+        // (the same 128x128x64 STBN the clouds use): no low-frequency structure
+        // in screen space or time, so TAA resolves the 8-step ray without the
+        // characteristic IGN screen pattern. The z phase advances with the
+        // same per-frame counter the UE dither uses (StateFrameIndexMod8).
+        const dither = stbnTexture
+            .sample(
+                vec3(screenCoordinate.xy, uniforms.frameIndexMod8.toFloat().mod(64)).div(
+                    vec3(128, 128, 64)
+                )
+            )
+            .r.toVar();
 
         const trace = castScreenSpaceShadowRay(
             depthNode,

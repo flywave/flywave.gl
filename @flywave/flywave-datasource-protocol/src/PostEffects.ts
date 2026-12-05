@@ -28,6 +28,13 @@ export interface PostEffects {
      */
     screenSpaceShadow?: IScreenSpaceShadowEffect;
     /**
+     * Automatic exposure (eye adaptation) — UnrealEngine's histogram eye
+     * adaptation: the scene luminance distribution is measured into a log2
+     * histogram, outlier percentiles are trimmed, and the exposure adapts
+     * with separate up/down speeds (fast brightening, slower darkening).
+     */
+    autoExposure?: IAutoExposureEffect;
+    /**
      * Anti-aliasing strategy selector (mutually exclusive). Replaces the
      * legacy `taa?: boolean` field; `taa: true` is still accepted as a
      * deprecated alias for `antialiasing: "taa"`.
@@ -35,6 +42,99 @@ export interface PostEffects {
     antialiasing?: AntialiasingMode;
     /** @deprecated Use `antialiasing: "taa"` instead. */
     taa?: boolean;
+}
+
+/**
+ * Automatic exposure (eye adaptation) configuration — UnrealEngine's
+ * histogram eye adaptation (Lens → Exposure).
+ */
+export interface IAutoExposureEffect {
+    /**
+     * Enable the adaptation loop: a small luminance RTT is read back
+     * asynchronously (250 ms throttle) and the exposure adapts per frame.
+     * Toggling does not rebuild the graph.
+     *
+     * @default false
+     */
+    enabled?: boolean;
+    /**
+     * Exposure compensation multiplier applied on top of the adapted
+     * exposure (UnrealEngine's "Exposure Compensation").
+     *
+     * @default 1
+     */
+    key?: number;
+    /**
+     * Histogram percentile where the low-luminance outlier trim stops
+     * (UnrealEngine "Low Percent"). Above this fraction of the total
+     * histogram weight the bins count toward the average.
+     *
+     * Range: `[1, 99]` (%). Values within 0.0001 of `highPercent` disable
+     * adaptation (UE's legacy-project special case).
+     *
+     * @default 10
+     */
+    lowPercent?: number;
+    /**
+     * Histogram percentile where the high-luminance outlier trim starts
+     * (UnrealEngine "High Percent").
+     *
+     * Range: `[1, 99]` (%).
+     *
+     * @default 90
+     */
+    highPercent?: number;
+    /**
+     * Lowest adapted scene luminance in linear units — the exposure stops
+     * brightening below this average (UnrealEngine "Min Brightness").
+     *
+     * @default 0.03
+     */
+    minBrightness?: number;
+    /**
+     * Highest adapted scene luminance in linear units — the exposure stops
+     * darkening above this average (UnrealEngine "Max Brightness").
+     *
+     * @default 8
+     */
+    maxBrightness?: number;
+    /**
+     * Adaptation speed when the scene brightens (EV/s in log2 domain,
+     * UnrealEngine "Speed Up").
+     *
+     * @default 3
+     */
+    speedUp?: number;
+    /**
+     * Adaptation speed when the scene darkens (EV/s in log2 domain,
+     * UnrealEngine "Speed Down"). Slow-on-dark mimics the human eye.
+     *
+     * @default 1
+     */
+    speedDown?: number;
+    /**
+     * Histogram low bound in log2 scene luminance
+     * (UnrealEngine "Histogram Log White Min" in the extended range).
+     *
+     * @default -8
+     */
+    histogramLogMin?: number;
+    /**
+     * Histogram high bound in log2 scene luminance
+     * (UnrealEngine "Histogram Log White Max" in the extended range).
+     *
+     * @default 4
+     */
+    histogramLogMax?: number;
+    /**
+     * Log2-exposure jump size where the adaptation switches from the smooth
+     * exponential curve to a constant-rate linear sweep (UE
+     * `EyeAdaptation_StartDistance`; the UE C++ default binding is not part of
+     * the reference checkout — exposed as a knob).
+     *
+     * @default 1
+     */
+    exponentialTransitionDistance?: number;
 }
 
 export interface IOutlineEffect {

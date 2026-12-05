@@ -795,6 +795,48 @@ export interface AtmosphereThemeConfig {
     sunShadowNormalBiasScale?: number;
 
     /**
+     * Enable percentage-closer soft shadows (PCSS) on the sun shadow —
+     * UnrealEngine's `DirectionalPCSS` (`r.Shadow.CSM` PCSS path).
+     *
+     * A 16-sample Sobol blocker search estimates the average occluder depth
+     * per pixel; the penumbra widens with the occluder-to-receiver distance
+     * (`tan(source angle) × distance`, clamped to `sunShadowPCSSMaxFilterSize`),
+     * and a 32-sample covariance-elliptical PCF produces contact-hardening
+     * shadows that are sharp at contact points and soften with caster
+     * distance. The Sobol sampling advances per frame and needs the temporal
+     * antialiasing (`postEffects.antialiasing: "taa"`) to resolve into smooth
+     * shadows.
+     *
+     * Toggling this rebuilds the render graph; the angle and filter-size knobs
+     * below apply live.
+     *
+     * @default false
+     */
+    sunShadowPCSS?: boolean;
+
+    /**
+     * Full angular size (degrees) of the sun's light source, driving the PCSS
+     * penumbra width — UnrealEngine's directional `Source Angle` (0.5° = the
+     * UE default `PCSSParameters.x`). Larger angles soften shadows faster with
+     * caster distance.
+     *
+     * Range: `[0.05, 5]`.
+     *
+     * @default 0.5
+     */
+    sunShadowPCSSSourceAngle?: number;
+
+    /**
+     * Maximum PCSS filter radius in shadow-map UV (bounds both the penumbra
+     * and the blocker-search radius) — `PCSSParameters.y`.
+     *
+     * Range: `[0.005, 0.5]`.
+     *
+     * @default 0.1
+     */
+    sunShadowPCSSMaxFilterSize?: number;
+
+    /**
      * Cloud rendering configuration.
      *
      * - `true` — enable clouds with default settings.
