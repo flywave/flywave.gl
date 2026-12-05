@@ -6,9 +6,11 @@
 #   metis/       verbatim UE-packaged METIS 5.2.1 (+ upstream GKlib, UE build
 #                config: asserts off via -DNDEBUG)
 #   shim/        minimal UE Core shim (same include names, no algorithm edits)
-#   nanite_build.{h,cpp}, nanite_dag.cpp
+#   nanite_build.{h,cpp}, nanite_dag.cpp, nanite_encode.{h,cpp}
 #                FCluster/FClusterDAG triangle-path subset (line-referenced
-#                excerpts, curves/voxels/assembly branches removed)
+#                excerpts, curves/voxels/assembly branches removed);
+#                Encode-stage cluster constraints (RemoveDegenerateTriangles,
+#                BuildMaterialRanges, ConstrainClusters, Verify)
 #   nanite_dag_cli.cpp  binary IO + main
 # Requires clang (C++17 + C99).
 set -e
@@ -24,7 +26,7 @@ clang++ -std=c++17 -O2 -Wno-c++11-narrowing -w \
     -I shim -I ue -I metis/include \
     ue/MeshSimplify.cpp ue/Quadric.cpp ue/Containers/HashTable.cpp \
     ue/GraphPartitioner.cpp \
-    nanite_build.cpp nanite_dag.cpp nanite_dag_cli.cpp \
+    nanite_build.cpp nanite_dag.cpp nanite_encode.cpp nanite_dag_cli.cpp \
     metis/libmetis/*.o metis/GKlib/src/*.o \
     -o bin/nanite-dag
 

@@ -147,7 +147,9 @@ public:
                 FVector2f* UVs = GetUVs(VertexIndex);
                 for (uint32 UVIndex = 0; UVIndex < Format.NumTexCoords; UVIndex++)
                 {
-                    //（UV Sanitize 段：Cluster.cpp:2459-2465）
+                    //（Cluster.cpp:2459-2465；此前是空占位——漏抄，2026-12-05 补）
+                    SanitizeFloat(UVs[UVIndex].X, -FltThreshold, FltThreshold, 0.0f);
+                    SanitizeFloat(UVs[UVIndex].Y, -FltThreshold, FltThreshold, 0.0f);
                 }
             }
         }
@@ -247,6 +249,14 @@ struct FClusterRef
     bool IsInstance() const { return InstanceIndex != MAX_uint32; }
 };
 
+/* ---------- FMaterialRange（Cluster.h:238-243；三角形子集） ---------- */
+struct FMaterialRange
+{
+    uint32 RangeStart;
+    uint32 RangeLength;
+    uint32 MaterialIndex;
+};
+
 /* ---------- FCluster（三角形子集；字段对齐 Cluster.h:272-328） ---------- */
 class FCluster
 {
@@ -281,6 +291,7 @@ public:
     FAdjacency BuildAdjacency() const; // Cluster.cpp:1245-1270
     void Split(FGraphPartitioner& Partitioner, const FAdjacency& Adjacency) const; // Cluster.cpp:1177-1243
     void Bound(); // Cluster.cpp:1400-1460（曲线段裁剪）
+    void BuildMaterialRanges(); // Cluster.cpp:2245-2340（三角形分支；实现见 nanite_encode.cpp）
 
     FORCEINLINE bool IsVoxel() const { return NumTris == 0; }
 
@@ -313,6 +324,8 @@ public:
     uint32 GeneratingGroupIndex = MAX_uint32;
     uint32 PageIndex = MAX_uint32;
     uint32 SectionIndex = 0; // 叶簇来源段（flynrt 编排层用；UE 无此字段——磁盘格式的材质表归属）
+
+    TArray<FMaterialRange> MaterialRanges; // Cluster.h:328（Encode 阶段 BuildMaterialRanges 填）
 
 };
 

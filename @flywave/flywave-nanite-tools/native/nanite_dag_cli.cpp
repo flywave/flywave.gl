@@ -56,6 +56,7 @@
  */
 
 #include "nanite_build.h"
+#include "nanite_encode.h"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -167,6 +168,23 @@ int main(int argc, char** argv)
     DAG.Settings.MaxEdgeLengthFactor = MaxEdgeLengthFactor;
 
     DAG.Build();
+
+    /* ---- UE NaniteEncode.cpp:1425-1458 的 Encode 前处理（此前缺失，2026-12-05 补）----
+     * 顺序与 UE 一致：Sanitize 顶点数据 → 剔除退化三角形 → 按材质区间重排 →
+     * ConstrainClusters（FIFO 尾随窗口 32 的三角形重排 / 顶点重编号与复制；> 256 顶点的簇一分为二）
+     * → VerifyClusterConstraints。光栅器的簇内顶点缓存依赖 Constrain 的尾随窗口性质。 */
+    flynrt::SanitizeVertexData(DAG.Clusters);
+    {
+        uint32 Before = 0;
+        for (const flynrt::FCluster& C : DAG.Clusters) Before += C.NumTris;
+        flynrt::RemoveDegenerateTriangles(DAG.Clusters);
+        uint32 After = 0;
+        for (const flynrt::FCluster& C : DAG.Clusters) After += C.NumTris;
+        fprintf(stderr, "[nanite-encode] RemoveDegenerateTriangles: %u -> %u triangles (-%u)\n", Before, After, Before - After);
+    }
+    flynrt::BuildMaterialRanges(DAG.Clusters);
+    flynrt::ConstrainClusters(DAG.Groups, DAG.Clusters);
+    flynrt::VerifyClusterConstraints(DAG.Clusters);
 
     /* ---- 输出 ---- */
     Out.U32((uint32)DAG.Clusters.size());

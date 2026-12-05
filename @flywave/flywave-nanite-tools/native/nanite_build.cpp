@@ -179,7 +179,11 @@ FCluster::FCluster(
     NumExternalEdges = 0;
 
     std::map<uint32, uint32> OldToNewIndex;
-    OldToNewIndex.emplace(0, 0);
+    //（禁止预插 0→0：UE 原文 TMap 初始为空（Cluster.cpp:292-307），首遇 OldIndex 时才
+    //  Verts.Add 拷贝源顶点。若预插 {0→0}，凡引用 SrcCluster 顶点 0 的角标被直接映射到
+    //  新簇顶点 0，而顶点 0 的数据从未被拷贝——新 0 号位上是首个真正 Add 的无关顶点，
+    //  该范围内三角形顶点被静默错接（拆分后父簇边界顶点"消失"、与邻居层级边界失配
+    //  → 混合 LOD 剖切裂缝，tree 实测 c201 丢 Q）
 
     for (uint32 i = Begin; i < End; i++)
     {
@@ -193,17 +197,11 @@ FCluster::FCluster(
 
             if (NewIndex == ~0u)
             {
-                NewIndex = Verts.AddUninitialized();
+                // Cluster.cpp:308：整顶点拷贝。GetUVs 返回的是 FVector2f*（指向第 0 套 UV），
+                // 此前把它当 float* 写 [0]/[1] 等于写了【两套 UV】——格式只有 1 套（步长 8 float），
+                // 每个顶点向后多写 8 字节，最后一个顶点越过堆块末尾（堆损坏的根因，2026-12-05 修）。
+                NewIndex = Verts.Add(&SrcCluster.Verts.GetPosition(OldIndex));
                 OldToNewIndex.emplace(OldIndex, NewIndex);
-                //（原文 Add( &SrcCluster.Verts.GetPosition( OldIndex ) ) —— Cluster.cpp:308：
-                //  拆分侧直接整顶点拷贝，等价实现如下）
-                Verts.GetPosition(NewIndex) = SrcCluster.Verts.GetPosition(OldIndex);
-                Verts.GetNormal(NewIndex) = SrcCluster.Verts.GetNormal(OldIndex);
-                if (Verts.Format.NumTexCoords > 0)
-                {
-                    Verts.GetUVs(NewIndex)[0] = SrcCluster.Verts.GetUVs(OldIndex)[0];
-                    Verts.GetUVs(NewIndex)[1] = SrcCluster.Verts.GetUVs(OldIndex)[1];
-                }
             }
 
             Indexes.push_back(NewIndex);

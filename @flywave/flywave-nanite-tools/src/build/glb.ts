@@ -706,6 +706,11 @@ function applyMatrixToPositions(
 /**
  * 法线经余因子矩阵（= det × 逆转置）变换后归一化；镜像时再取反。
  * 余因子矩阵对缩放自动给出正确方向，无需单独归一化行列式。
+ *
+ * 注意余因子的行列下标：n'_i = Σ_j C[i][j]·n_j。此前 c_ij 实际算的是
+ * C[j][i]（转置）——法线被逆旋转：卡车节点绕 Y 转 90°，位置正转、法线反转，
+ * 两者差 180°，竖直面法线全部与几何反向（软件/硬件路径着色都错，源 GLB
+ * 自身 100% 一致）。
  */
 function applyCofactorToNormals(
     m: Matrix4,
@@ -713,15 +718,15 @@ function applyCofactorToNormals(
     out: Float32Array,
     mirror: boolean
 ): void {
-    // 行 0..2 的余因子（列主序源矩阵）
+    // 真余因子 C[i][j] = (-1)^(i+j) × 划去第 i 行第 j 列的余子式（源矩阵列主序）
     const c00 = m[5] * m[10] - m[6] * m[9];
-    const c01 = m[6] * m[8] - m[4] * m[10];
-    const c02 = m[4] * m[9] - m[5] * m[8];
-    const c10 = m[2] * m[9] - m[1] * m[10];
+    const c01 = m[2] * m[9] - m[1] * m[10];
+    const c02 = m[1] * m[6] - m[2] * m[5];
+    const c10 = m[6] * m[8] - m[4] * m[10];
     const c11 = m[0] * m[10] - m[2] * m[8];
-    const c12 = m[1] * m[8] - m[0] * m[9];
-    const c20 = m[1] * m[6] - m[2] * m[5];
-    const c21 = m[2] * m[4] - m[0] * m[6];
+    const c12 = m[2] * m[4] - m[0] * m[6];
+    const c20 = m[4] * m[9] - m[5] * m[8];
+    const c21 = m[1] * m[8] - m[0] * m[9];
     const c22 = m[0] * m[5] - m[1] * m[4];
     const sign = mirror ? -1 : 1;
     const count = src.length / 3;
