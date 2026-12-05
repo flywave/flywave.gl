@@ -321,6 +321,19 @@ export class AtmosphereContext extends AtmosphereContextBase {
         .setName("heightFogDirectional");
 
     /**
+     * Second height-fog line integral (UE `FogData[1]` / `SecondFogData` of
+     * the same ExponentialHeightFog, `ExponentialFogParameters2`): a second
+     * density/falloff pair whose line integral is added to the first one's.
+     * Same convention as `heightFogParams`: (density [1/m], falloff [1/m],
+     * fog height [m — already `FogHeight + FogHeightOffset`, as
+     * `FExponentialHeightFogSceneInfo` resolves it], unused). Zero density
+     * contributes nothing.
+     */
+    heightFogSecondParams: any = uniform("vec4")
+        .setGroup(renderGroup)
+        .setName("heightFogSecondParams");
+
+    /**
      * Live local fog volumes (theme `atmosphere.localFogVolumes`), prepared by
      * AtmosphereSystem in ECEF meters. Empty keeps the pass out of the graph.
      */

@@ -190,25 +190,19 @@ export interface ISharpenConfig {
 }
 
 /**
- * Screen-space directional (sun) shadow config. Requires the atmosphere sun
- * (wired when the CSM node exists); `enabled` is the only graph-structural
- * field.
+ * Screen-space contact shadow config (UE `CastScreenSpaceShadowRay` port).
+ * Requires the atmosphere sun (wired when the CSM node exists); `enabled` is
+ * the only graph-structural field, the rest are uniform-fed.
  */
 export interface IScreenSpaceShadowConfig {
     enabled: boolean;
-    /** March reach along the sun ray, meters. Defaults to 120. */
-    maxRayDistance: number;
-    /** View-space thickness shell for hit acceptance, meters. Defaults to 1.5. */
-    thickness: number;
-    /** March step count (8–24; cost scales linearly). Defaults to 12. */
-    samples: number;
-    /** Shadow strength 0-1. Defaults to 0.8. */
-    intensity: number;
-    /** Distance fade start (meters). Defaults to 2000. */
-    fadeStart: number;
-    /** Distance fade end (meters). Defaults to 6000. */
-    fadeEnd: number;
-    /** Debug visualization selector (0 off; 1 depth, 2 dir, 3 center, 4 occ, 5 vis). */
+    /** UE `ContactShadowLength`: screen-height fraction, or meters with `lengthInWorldSpace`. Defaults to 0.1. */
+    length: number;
+    /** UE `bContactShadowLengthInWS`. Defaults to false. */
+    lengthInWorldSpace: boolean;
+    /** UE `ContactShadowCastingIntensity` [0, 1]. Defaults to 1. */
+    castingIntensity: number;
+    /** Debug visualization selector (0 off; 1 depth, 2 dir, 3 center, 4 occ, 5 vis, 6 hit). */
     debug: number;
 }
 

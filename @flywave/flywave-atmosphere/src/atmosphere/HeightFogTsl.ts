@@ -63,6 +63,14 @@ export const HEIGHT_FOG_SHADOW_TAPS = 8;
 const HEIGHT_FOG_MAX_OBSERVER_HEIGHT = 655.36;
 
 /**
+ * UE `FLT_MAX` (`FMath::FLT_MAX`, 3.402823466e+38): the value
+ * `MaxObserverHeight` starts from in `InitFogConstants`, so a fog that has no
+ * density never clamps the observer ("Only limit the observer height to fog if
+ * it has any density").
+ */
+const FLT_MAX = 3.4028234663852886e38;
+
+/**
  * Jitter each tap inside its stratum with interleaved gradient noise: turns
  * the N-level banding of shaft edges into per-pixel grain.
  */
@@ -109,6 +117,13 @@ interface CsmShadowSource {
  *    the sun illuminance, so the fog takes the sky's hue and level instead of
  *    a flat tint (a grey wall at the horizon otherwise).
  *
+ * The density field is the sum of TWO exponential height fogs (UE
+ * `FExponentialHeightFogSceneInfo::FogData[2]`, `PERMUTATION_SUPPORT_FOG_SECOND_TERM`):
+ * `heightFogParams` is the first, `heightFogSecondParams` the second, and the
+ * line integrals of both are added before they multiply the ray length — the
+ * observer-height clamp takes the lower of the two caps. A second fog without
+ * density leaves every result bit-identical to the single-fog form.
+ *
  * Screen-space, zero render targets: reconstructs the surface position from
  * the scene depth exactly like AerialPerspectiveNode / fogLight (backend-aware
  * depth read + `depthToViewZ` + `screenToPositionView`). All math runs in the
@@ -117,7 +132,8 @@ interface CsmShadowSource {
  *
  * Parameters and colors live on the shared {@link AtmosphereContext} uniforms
  * (`heightFogParams`, `heightFogParams2`, `heightFogParams3`,
- * `heightFogInscattering`, `heightFogDirectional`) — see the field docs there.
+ * `heightFogSecondParams`, `heightFogInscattering`, `heightFogDirectional`) —
+ * see the field docs there.
  * `enabled` is a structural chain decision made by the ViewRenderManager (the
  * node is simply absent from the graph when off), so nothing in this file
  * forces shader rebuilds.
@@ -160,6 +176,7 @@ export class HeightFogNode extends TempNode {
             heightFogParams,
             heightFogParams2,
             heightFogParams3,
+            heightFogSecondParams,
             heightFogInscattering,
             heightFogDirectional
         } = atmosphereContext;
@@ -312,8 +329,49 @@ export class HeightFogNode extends TempNode {
             // (FogRendering.cpp): "clamping the observer height to avoid
             // numerical precision issues in the height fog equation".
             const fogHeight = heightFogParams.z;
+            // Second fog (UE `FogData[1]`, theme `secondFog`): its own density
+            // and falloff, at the height AtmosphereSystem resolved as
+            // `FogData[0].Height + SecondFogData.FogHeightOffset` (SceneCore.cpp).
+            const secondDensity = heightFogSecondParams.x.toVar();
+            const secondFalloff = heightFogSecondParams.y.toVar();
+            const firstHasDensity = heightFogParams.x.greaterThan(0.0).toVar();
+            const secondHasDensity = secondDensity.greaterThan(0.0).toVar();
             const camHFog = cameraHeight.sub(fogHeight).toVar();
-            const observerHFog = camHFog.min(HEIGHT_FOG_MAX_OBSERVER_HEIGHT).toVar();
+            const camHSecond = cameraHeight.sub(heightFogSecondParams.z).toVar();
+            // UE `FSceneRenderer::InitFogConstants` (FogRendering.cpp):
+            //   MaxObserverHeight = FLT_MAX;
+            //   for each fog: if (Density > 0) MaxObserverHeight = min(MaxObserverHeight, Height + MaxObserverHeightDifference);
+            //   ObserverHeight = min(ViewOrigin.Z, MaxObserverHeight);
+            // — "Only limit the observer height to fog if it has any density",
+            // so the observer sits at the LOWEST cap among the fogs that have
+            // density. Each layer reads that height above its own fog plane;
+            // a fog without density leaves the cap it does not own at FLT_MAX.
+            const observerHFog = camHFog
+                .min(select(firstHasDensity, float(HEIGHT_FOG_MAX_OBSERVER_HEIGHT), float(FLT_MAX)))
+                .min(
+                    select(
+                        secondHasDensity,
+                        float(HEIGHT_FOG_MAX_OBSERVER_HEIGHT)
+                            .add(heightFogSecondParams.z)
+                            .sub(fogHeight),
+                        float(FLT_MAX)
+                    )
+                )
+                .toVar();
+            const observerHSecond = camHSecond
+                .min(
+                    select(secondHasDensity, float(HEIGHT_FOG_MAX_OBSERVER_HEIGHT), float(FLT_MAX))
+                )
+                .min(
+                    select(
+                        firstHasDensity,
+                        float(HEIGHT_FOG_MAX_OBSERVER_HEIGHT)
+                            .add(fogHeight)
+                            .sub(heightFogSecondParams.z),
+                        float(FLT_MAX)
+                    )
+                )
+                .toVar();
             const receiverHFog = clampedDir.dot(up).mul(clampedLen).add(camHFog).toVar();
             const rayDirZTrue = receiverHFog.sub(camHFog).toVar();
             const rayDirZEff = receiverHFog.sub(observerHFog).toVar();
@@ -346,7 +404,39 @@ export class HeightFogNode extends TempNode {
                 float(1.0).sub(exp2(falloff.negate())).div(falloff),
                 float(LN2).sub(float(0.5 * LN2 * LN2).mul(falloff))
             ).toVar();
-            const integral = rayOriginTerms.mul(lineIntegralShared).mul(effLen).toVar();
+
+            // Second fog term (UE `PERMUTATION_SUPPORT_FOG_SECOND_TERM`,
+            // HeightFogCommon.ush):
+            //   float RayOriginTermsSecond = FogData.ExponentialFogParameters2.x;
+            //   if (ExcludeDistance > 0) {
+            //       float ExponentSecond = max(-127.0f, FogData.ExponentialFogParameters2.y * (ExclusionIntersectionZ - FogData.ExponentialFogParameters2.w));
+            //       RayOriginTermsSecond = FogData.ExponentialFogParameters2.z * exp2(-ExponentSecond);
+            //   }
+            // The exclusion point is one world height shared by both fogs, read
+            // here above the second fog's plane; its density at the observer is
+            // collapsed the same way as the first fog's (UE does it on the CPU
+            // with the same observer clamp).
+            const zAtStartSecond = observerHSecond.add(t0.mul(rayDirZEff)).toVar();
+            const rayOriginTermsSecond = secondDensity
+                .mul(exp2(secondFalloff.mul(zAtStartSecond).negate().clamp(-125.0, 126.0)))
+                .toVar("fogRayOriginTermsSecond");
+            const falloffSecond = secondFalloff.mul(rayDirZ).max(-127.0);
+            const falloffAbsSecond = falloffSecond.abs().toVar();
+            const lineIntegralSecond = select(
+                falloffAbsSecond.greaterThan(FALLOFF_EPSILON2),
+                float(1.0).sub(exp2(falloffSecond.negate())).div(falloffSecond),
+                float(LN2).sub(float(0.5 * LN2 * LN2).mul(falloffSecond))
+            ).toVar();
+
+            // float ExponentialHeightLineIntegralShared = CalculateLineIntegralShared(FogData.ExponentialFogParameters.y, RayDirectionZ, RayOriginTerms);
+            // ExponentialHeightLineIntegralShared += CalculateLineIntegralShared(FogData.ExponentialFogParameters2.y, RayDirectionZ, RayOriginTermsSecond);
+            // float ExponentialHeightLineIntegral = ExponentialHeightLineIntegralShared * RayLength;
+            // — the two line integrals are added before the ray length.
+            const lineIntegralSharedTotal = lineIntegralShared
+                .mul(rayOriginTerms)
+                .add(lineIntegralSecond.mul(rayOriginTermsSecond))
+                .toVar();
+            const integral = lineIntegralSharedTotal.mul(effLen).toVar();
 
             // Transmittance clamped from below by (1 − maxOpacity) — maxOpacity
             // bounds how opaque the fog may get (1 = unbounded).
@@ -377,7 +467,9 @@ export class HeightFogNode extends TempNode {
             // same per-unit average density as the fog integral.
             const dirStart = float(0.0);
             const dirLen = effLen.sub(dirStart).max(0.0).toVar();
-            let dirIntegral = rayOriginTerms.mul(lineIntegralShared).mul(dirLen);
+            // float DirExponentialHeightLineIntegral = ExponentialHeightLineIntegralShared * max(RayLength - DirectionalInscatteringStartDistance, 0.0f);
+            // — the directional term runs on the SHARED integral, both fogs summed.
+            let dirIntegral = lineIntegralSharedTotal.mul(dirLen);
             if (shadowDepthNodes != null) {
                 // Shadow carve over [dirStart, min(effLen, cascade range)]; the
                 // stretch beyond the shadow maps stays lit. The carve range is
@@ -392,61 +484,85 @@ export class HeightFogNode extends TempNode {
                     .toVar();
                 const carveLen = min(effLen, shadowRange).sub(dirStart).max(0.0).toVar();
                 const heightDelta = receiverHFog.sub(zAtStart).toVar();
-                // F = ln2 · falloff · Δz over the carve range (clamped like
-                // UE's exponent guards: beyond ±80 the profile is entirely
-                // one end); x(q) below is the fraction of the range holding a
-                // fraction q of its fog.
-                const carveFalloff = heightFogParams.y
-                    .mul(heightDelta.mul(carveLen.div(effLen)))
-                    .mul(LN2)
-                    .clamp(-80.0, 80.0)
-                    .toVar();
-                const densify = float(1.0).sub(exp(carveFalloff.negate())).toVar();
 
-                const litSum = float(0).toVar();
-                for (let j = 0; j < HEIGHT_FOG_SHADOW_TAPS; ++j) {
-                    // Tap offset inside stratum j: midpoint, or jittered.
-                    const stratum = HEIGHT_FOG_SHADOW_TAP_JITTER
-                        ? screenCoordinate.xy
-                              .dot(vec2(0.06711056, 0.00583715))
-                              .fract()
-                              .mul(52.9829189)
-                              .fract()
-                              .toVar()
-                        : float(0.5);
-                    const q = float(j).add(stratum).div(HEIGHT_FOG_SHADOW_TAPS);
-                    // x = −ln(1 − q·(1 − e^(−F))) / F, with the first-order
-                    // Taylor line for F ≈ 0 (horizontal rays).
-                    const quantile = select(
-                        carveFalloff.abs().greaterThan(1e-4),
-                        log(float(1.0).sub(q.mul(densify)))
-                            .negate()
-                            .div(carveFalloff),
-                        q.mul(float(1.0).sub(q.oneMinus().mul(carveFalloff).mul(0.5)))
+                // Lit fraction of one fog's integral, its taps stratified on
+                // ITS OWN density profile (the profile is linear along the
+                // ray, so its CDF inverts in closed form).
+                const carveLitFraction = (falloffParam: any): any => {
+                    // F = ln2 · falloff · Δz over the carve range (clamped like
+                    // UE's exponent guards: beyond ±80 the profile is entirely
+                    // one end); x(q) below is the fraction of the range holding
+                    // a fraction q of its fog.
+                    const carveFalloff = falloffParam
+                        .mul(heightDelta.mul(carveLen.div(effLen)))
+                        .mul(LN2)
+                        .clamp(-80.0, 80.0)
+                        .toVar();
+                    const densify = float(1.0).sub(exp(carveFalloff.negate())).toVar();
+
+                    const litSum = float(0).toVar();
+                    for (let j = 0; j < HEIGHT_FOG_SHADOW_TAPS; ++j) {
+                        // Tap offset inside stratum j: midpoint, or jittered.
+                        const stratum = HEIGHT_FOG_SHADOW_TAP_JITTER
+                            ? screenCoordinate.xy
+                                  .dot(vec2(0.06711056, 0.00583715))
+                                  .fract()
+                                  .mul(52.9829189)
+                                  .fract()
+                                  .toVar()
+                            : float(0.5);
+                        const q = float(j).add(stratum).div(HEIGHT_FOG_SHADOW_TAPS);
+                        // x = −ln(1 − q·(1 − e^(−F))) / F, with the first-order
+                        // Taylor line for F ≈ 0 (horizontal rays).
+                        const quantile = select(
+                            carveFalloff.abs().greaterThan(1e-4),
+                            log(float(1.0).sub(q.mul(densify)))
+                                .negate()
+                                .div(carveFalloff),
+                            q.mul(float(1.0).sub(q.oneMinus().mul(carveFalloff).mul(0.5)))
+                        ).toVar();
+                        // Fraction of the (clamped) ray the tap sits at, measured
+                        // from the camera; the ray is straight, so the view depth
+                        // and the height are linear in it — sky pixels included.
+                        const tapFrac = t0.add(dirStart.add(quantile.mul(carveLen)).div(rayLenEff));
+                        const tapUnit = cameraPositionECEF
+                            .add(relClamped.mul(tapFrac))
+                            .mul(worldToUnit);
+                        const tapViewDepthUnit = tapFrac
+                            .mul(clampedLen)
+                            .mul(pixelViewDir.z.negate())
+                            .mul(worldToUnit);
+                        litSum.addAssign(sampleFogShadow(tapUnit, tapViewDepthUnit));
+                    }
+                    // No casters in the scene: every cascade is empty and each
+                    // tap would read shadowed — nothing to carve.
+                    return select(
+                        csm.hasCastersNode != null ? csm.hasCastersNode.greaterThan(0) : float(1),
+                        litSum.div(HEIGHT_FOG_SHADOW_TAPS),
+                        float(1.0)
                     ).toVar();
-                    // Fraction of the (clamped) ray the tap sits at, measured
-                    // from the camera; the ray is straight, so the view depth
-                    // and the height are linear in it — sky pixels included.
-                    const tapFrac = t0.add(dirStart.add(quantile.mul(carveLen)).div(rayLenEff));
-                    const tapUnit = cameraPositionECEF
-                        .add(relClamped.mul(tapFrac))
-                        .mul(worldToUnit);
-                    const tapViewDepthUnit = tapFrac
-                        .mul(clampedLen)
-                        .mul(pixelViewDir.z.negate())
-                        .mul(worldToUnit);
-                    litSum.addAssign(sampleFogShadow(tapUnit, tapViewDepthUnit));
-                }
-                // No casters in the scene: every cascade is empty and each tap
-                // would read shadowed — nothing to carve.
-                const litFraction = select(
-                    csm.hasCastersNode != null ? csm.hasCastersNode.greaterThan(0) : float(1),
-                    litSum.div(HEIGHT_FOG_SHADOW_TAPS),
-                    float(1.0)
-                ).toVar();
-                dirIntegral = rayOriginTerms
-                    .mul(lineIntegralShared)
-                    .mul(carveLen.mul(litFraction).add(dirLen.sub(carveLen)));
+                };
+
+                // Each fog's line integral is carved by the visibility of its
+                // own taps; the second fog only traces when it has density.
+                // The gate reads the uniform DIRECTLY in the condition (not a
+                // shader variable): compare sampling is only legal in control
+                // flow the uniformity analysis can prove uniform, and a
+                // uniform-buffer comparison is, while a private variable is not.
+                const litFraction = carveLitFraction(heightFogParams.y);
+                const litFractionSecond = float(1.0).toVar();
+                If(heightFogSecondParams.x.greaterThan(0.0), () => {
+                    litFractionSecond.assign(carveLitFraction(secondFalloff));
+                });
+                const litLen = carveLen.mul(litFraction).add(dirLen.sub(carveLen)).toVar();
+                const litLenSecond = carveLen
+                    .mul(litFractionSecond)
+                    .add(dirLen.sub(carveLen))
+                    .toVar();
+                dirIntegral = lineIntegralShared
+                    .mul(rayOriginTerms)
+                    .mul(litLen)
+                    .add(lineIntegralSecond.mul(rayOriginTermsSecond).mul(litLenSecond));
             }
             // Sky-lit colours (UE `SkyLightCaptureAffectsHeightFogStrength` /
             // `SkyAtmosphereAffectsHeightFogStrength`): `skyLightInfluence`

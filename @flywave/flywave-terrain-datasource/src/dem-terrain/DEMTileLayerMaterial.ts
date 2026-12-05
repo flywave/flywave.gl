@@ -23,7 +23,6 @@ import {
 import * as THREE from "three/webgpu";
 import { MeshBasicNodeMaterial, MeshStandardNodeMaterial } from "three/webgpu";
 
-
 function dummyTex(alpha: number = 255): THREE.DataTexture {
     const t = new THREE.DataTexture(
         new Uint8Array([255, 255, 255, alpha]),
@@ -467,9 +466,10 @@ const s_baseNodes = (() => {
 // node could only hold one of them per draw.
 
 /**
- * Lit base terrain material — exactly one per tile. Owns depth writing,
- * lighting, shadow receiving and picking. Renders the first available
- * imagery texture as albedo, or a solid fallback color.
+ * Lit base terrain material — one shared instance for every tile (see
+ * {@link defaultDEMTileBaseMaterial}). Owns depth writing, lighting, shadow
+ * receiving and picking. Renders the first available imagery texture as
+ * albedo, or a solid fallback color.
  *
  * All TSL graphs are SHARED module-level singletons; per-tile state
  * (imagery texture, uvTransform, hasImagery, geometry uniforms) is resolved
@@ -480,16 +480,51 @@ const s_baseNodes = (() => {
  * graph build per tile, which drops frames while tiles stream in.
  */
 export class DEMTileBaseMaterial extends MeshStandardNodeMaterial {
+    private _isSharedSingleton?: boolean;
+
     constructor(parameters?: THREE.MeshStandardMaterialParameters) {
         super({ wireframe: false, transparent: false, blending: THREE.NoBlending, ...parameters });
         this.positionNode = s_sharedNodes.positionNode;
         this.colorNode = s_baseNodes.colorNode;
     }
 
+    /**
+     * Marks this instance as the process-wide base material: tile meshes
+     * dispose their material when they unload (TerrainLayerMesh.dispose),
+     * which must not destroy the shared instance.
+     */
+    markSharedSingleton(): this {
+        this._isSharedSingleton = true;
+        return this;
+    }
+
+    dispose() {
+        if (this._isSharedSingleton) return;
+        super.dispose();
+    }
+
     public setupNormal(builder: unknown) {
         const defaultNormal = super.setupNormal(builder);
         return select(_packCol0.w.greaterThan(0), s_sharedNodes.vTerrainNormal, defaultNormal);
     }
+}
+
+/**
+ * The single base material shared by every DEM terrain tile.
+ *
+ * A material instance per tile is not just extra memory: three's shadow pass
+ * derives per-material shadow nodes (`Renderer._getShadowNodes`, cached per
+ * material + version) and hashes them into the material cache key, so every
+ * tile got its own `ShadowMaterial` graph — one full TSL graph build (~5 ms)
+ * inside the shadow pass for every terrain tile streamed in while the camera
+ * moves. Sharing the instance derives that graph once and lets
+ * `NodeManager.nodeBuilderCache` serve every tile.
+ */
+export const defaultDEMTileBaseMaterial = new DEMTileBaseMaterial().markSharedSingleton();
+
+/** Returns the base material for a DEM terrain tile (always the shared one). */
+export function acquireDEMTileBaseMaterial(): DEMTileBaseMaterial {
+    return defaultDEMTileBaseMaterial;
 }
 
 /**

@@ -3742,12 +3742,9 @@ export class MapView extends EventDispatcher {
         };
         this.mapRenderingManager.screenSpaceShadow = {
             enabled: false,
-            maxRayDistance: 120,
-            thickness: 1.5,
-            samples: 12,
-            intensity: 0.8,
-            fadeStart: 2000,
-            fadeEnd: 6000,
+            length: 0.1,
+            lengthInWorldSpace: false,
+            castingIntensity: 1,
             debug: 0
         };
 

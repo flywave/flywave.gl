@@ -106,7 +106,8 @@ describe("post-effects rebuild fingerprint", function () {
         mrm.ssao.radius = 12.5;
         mrm.ssao.samples = 24;
         mrm.sharpen.amount = 0.55;
-        mrm.screenSpaceShadow.maxRayDistance = 150;
+        mrm.screenSpaceShadow.length = 0.37;
+        mrm.screenSpaceShadow.castingIntensity = 0.6;
         mrm.syncPostEffectsToVRM();
 
         assert.equal(vrm.config.bloom.intensity, 3.25);
@@ -126,7 +127,8 @@ describe("post-effects rebuild fingerprint", function () {
         assert.equal(vrm.config.ssao.radius, 12.5);
         assert.equal(vrm.config.ssao.samples, 24);
         assert.equal(vrm.config.sharpen.amount, 0.55);
-        assert.equal(vrm.config.screenSpaceShadow.maxRayDistance, 150);
+        assert.equal(vrm.config.screenSpaceShadow.length, 0.37);
+        assert.equal(vrm.config.screenSpaceShadow.castingIntensity, 0.6);
     });
 
     // Table-driven on purpose: adding a new field to one of these sections must
@@ -148,12 +150,18 @@ describe("post-effects rebuild fingerprint", function () {
                 if (section === "colorGradingLUT" && key === "url") continue;
 
                 const previous = target[key];
-                assert.strictEqual(
-                    typeof previous,
-                    "number",
-                    `${section}.${key} should be numeric`
-                );
-                target[key] = (previous as number) + 0.37;
+                if (typeof previous === "boolean") {
+                    // Uniform-fed boolean selector (screenSpaceShadow.lengthInWorldSpace
+                    // is a 0/1 uniform): toggling it must not rebuild either.
+                    target[key] = !previous;
+                } else {
+                    assert.strictEqual(
+                        typeof previous,
+                        "number",
+                        `${section}.${key} should be numeric`
+                    );
+                    target[key] = (previous as number) + 0.37;
+                }
 
                 mrm.syncPostEffectsToVRM();
 

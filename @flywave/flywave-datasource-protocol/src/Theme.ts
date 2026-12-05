@@ -438,6 +438,61 @@ export interface HeightFogConfig {
      * @default 1
      */
     skyLightInfluence?: number;
+
+    /**
+     * Second height-fog layer (UnrealEngine `SecondFogData`): a second
+     * density/falloff pair whose line integral is added to the first fog's,
+     * giving two stacked falloffs — a dense ground layer under a thinner,
+     * higher haze. See {@link SecondHeightFogConfig}.
+     *
+     * Omit it for a single fog. With both layers present the observer-height
+     * clamp keeps the lower of the two layers' caps (UE `InitFogConstants`).
+     *
+     * @default undefined (single fog)
+     */
+    secondFog?: SecondHeightFogConfig;
+}
+
+/**
+ * Second height-fog layer — UnrealEngine's `SecondFogData`
+ * (`FExponentialHeightFogData`, the data "which is not shared between fogs
+ * when multiple fogs are set up on a single UExponentialHeightFogComponent").
+ *
+ * Units follow {@link HeightFogConfig}: per meter, base-2 exponential
+ * `density · exp2(−falloff · Δheight)`. (UnrealEngine edits these ×10 smaller
+ * in its UI: `FogDensity 0.02` / `FogHeightFalloff 0.2` there are 0.002 /m and
+ * 0.02 /m here.)
+ */
+export interface SecondHeightFogConfig {
+    /**
+     * Density at this layer's height, per meter. `0` keeps the layer out of
+     * the fog optically, and leaves the single-fog picture bit-identical.
+     *
+     * Clamped to `[0, 1]` — UnrealEngine's `ClampToValidRanges` ("This might
+     * be different from the UI clamp": `FogDensity` 0..10 in its UI units).
+     *
+     * @default 0
+     */
+    density?: number;
+
+    /**
+     * Height falloff, per meter: how quickly this layer thins above its base.
+     *
+     * Clamped to `[0, 0.2]` — UnrealEngine's `ClampToValidRanges`
+     * (`FogHeightFalloff` 0..2 in its UI units).
+     *
+     * @default 0.02
+     */
+    falloff?: number;
+
+    /**
+     * Base height of this layer, in meters relative to the first fog's
+     * `height` (UE `FogData[1].Height = FogData[0].Height + FogHeightOffset`,
+     * SceneCore.cpp).
+     *
+     * @default 0
+     */
+    heightOffset?: number;
 }
 
 /**

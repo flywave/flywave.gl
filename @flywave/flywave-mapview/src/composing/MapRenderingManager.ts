@@ -327,19 +327,16 @@ export class MapRenderingManager implements IMapRenderingManager {
     };
 
     /**
-     * Screen-space directional (sun) shadow — the resolution floor under the
-     * cascaded shadow map (bias gaps, small/off-map casters). Requires the
-     * atmosphere sun; enabling without it is a no-op. Only `enabled` is
-     * graph-structural.
+     * Screen-space contact shadow (UE `CastScreenSpaceShadowRay` port) — the
+     * resolution floor under the cascaded shadow map (bias gaps, small or
+     * off-map casters). Requires the atmosphere sun; enabling without it is a
+     * no-op. Only `enabled` is graph-structural.
      */
     screenSpaceShadow: IScreenSpaceShadowConfig = {
         enabled: false,
-        maxRayDistance: 120,
-        thickness: 1.5,
-        samples: 12,
-        intensity: 0.8,
-        fadeStart: 2000,
-        fadeEnd: 6000,
+        length: 0.1,
+        lengthInWorldSpace: false,
+        castingIntensity: 1,
         debug: 0
     };
 

@@ -10,7 +10,7 @@ import { type TerrainResourceTile } from "../TerrainSource";
 import { type DEMTerrainSource } from "./DEMTerrainSource";
 import {
     type DEMLayerKind,
-    DEMTileBaseMaterial,
+    acquireDEMTileBaseMaterial,
     DEMTileOverlayMaterial
 } from "./DEMTileLayerMaterial";
 import { type DemTileResource } from "./DEMTileProvider";
@@ -50,9 +50,12 @@ interface TargetLayer {
  *
  * Renders one tile as a stack of layer meshes sharing the tile's geometry and
  * uniform state: a single lit base mesh (first imagery tile or solid color)
- * plus one unlit decal mesh per additional imagery tile. Layer materials are
- * never shared between tiles; meshes are cached per (tile, layerKey) and only
- * recreated when the layer set itself changes.
+ * plus one unlit decal mesh per additional imagery tile. The base material is
+ * one shared instance for all tiles (see `defaultDEMTileBaseMaterial` — a
+ * per-tile instance makes three derive a per-tile shadow graph and rebuild
+ * its TSL program in the shadow pass); decal materials stay per tile because
+ * they carry a per-layer texture. Meshes are cached per (tile, layerKey) and
+ * only recreated when the layer set itself changes.
  */
 export class HeightMapTileLoader extends TerrainTileLoader<DemTileResource, DEMTerrainSource> {
     /**
@@ -296,7 +299,7 @@ export class HeightMapTileLoader extends TerrainTileLoader<DemTileResource, DEMT
 
     private createLayerMesh(state: TerrainTileState, target: TargetLayer): TerrainLayerMesh {
         if (target.kind === "base") {
-            const material = new DEMTileBaseMaterial();
+            const material = acquireDEMTileBaseMaterial();
             const mesh = new TerrainLayerMesh(
                 state.geometryRef,
                 material,

@@ -37,6 +37,7 @@ interface Harness {
     params: Vector4;
     params2: Vector4;
     params3: Vector4;
+    secondParams: Vector4;
     inscattering: Vector3;
     directional: Vector3;
     vrmConfig: FakeVrmConfig;
@@ -59,6 +60,7 @@ function createHarness(atmosphereEffective: boolean): Harness {
     const params = new Vector4();
     const params2 = new Vector4(0, 1, 0.5, 1000);
     const params3 = new Vector4(50000, 0, 0, 0);
+    const secondParams = new Vector4();
     const inscattering = new Vector3();
     const directional = new Vector3();
 
@@ -78,11 +80,15 @@ function createHarness(atmosphereEffective: boolean): Harness {
         m_heightFogDirectionalStartDistance: 1000,
         m_heightFogSkyDistance: 50000,
         m_heightFogShadows: true,
+        m_heightFogSecondDensity: 0,
+        m_heightFogSecondFalloff: 0.02,
+        m_heightFogSecondHeightOffset: 0,
         m_localFogVolumeInstances: [],
         m_atmosphereContext: {
             heightFogParams: { value: params },
             heightFogParams2: { value: params2 },
             heightFogParams3: { value: params3 },
+            heightFogSecondParams: { value: secondParams },
             heightFogInscattering: { value: inscattering },
             heightFogDirectional: { value: directional }
         },
@@ -106,6 +112,7 @@ function createHarness(atmosphereEffective: boolean): Harness {
         params,
         params2,
         params3,
+        secondParams,
         inscattering,
         directional,
         vrmConfig,
@@ -219,6 +226,66 @@ describe("Atmosphere height fog", () => {
 
             apply({ density: 0.01, shadows: false });
             assert.equal(harness.vrm.needsUpdate, false, "density stays uniform-only");
+        });
+    });
+
+    describe("second fog layer (UE SecondFogData)", () => {
+        /** Call the private `updateHeightFog` with the given section. */
+        function applyHeightFog(harness: Harness, fog: unknown): void {
+            (harness.system as never as { updateHeightFog(fog: unknown): void }).updateHeightFog(
+                fog
+            );
+        }
+
+        it("stays out of the fog until a secondFog section configures it", () => {
+            const harness = createHarness(true);
+            applyHeightFog(harness, { enabled: true, density: 0.01 });
+            assert.deepEqual(
+                [harness.secondParams.x, harness.secondParams.y, harness.secondParams.z],
+                [0, 0.02, 20],
+                "density 0 (off), UE falloff default, base at the first fog's height"
+            );
+        });
+
+        it("resolves the layer height as first height + FogHeightOffset (SceneCore.cpp)", () => {
+            const harness = createHarness(true);
+            applyHeightFog(harness, {
+                height: 35,
+                secondFog: { density: 0.0003, falloff: 0.004, heightOffset: 150 }
+            });
+            assert.deepEqual(
+                [harness.secondParams.x, harness.secondParams.y, harness.secondParams.z],
+                [0.0003, 0.004, 185]
+            );
+        });
+
+        it("applies UE ClampToValidRanges: density 0..1, falloff 0..0.2 (per meter)", () => {
+            const harness = createHarness(true);
+            applyHeightFog(harness, { secondFog: { density: 5, falloff: 3 } });
+            assert.equal(harness.secondParams.x, 1, "FogDensity clamped to 10 UI units = 1/m");
+            assert.equal(harness.secondParams.y, 0.2, "FogHeightFalloff clamped to 2 UI units");
+            applyHeightFog(harness, { secondFog: { density: -1, falloff: -0.5 } });
+            assert.equal(harness.secondParams.x, 0);
+            assert.equal(harness.secondParams.y, 0);
+        });
+
+        it("keeps the previous value on non-finite input and never rebuilds", () => {
+            const harness = createHarness(true);
+            harness.vrm.needsUpdate = false;
+            applyHeightFog(harness, { secondFog: { density: 0.001, falloff: 0.01 } });
+            applyHeightFog(harness, {
+                secondFog: {
+                    density: Number.NaN,
+                    falloff: Number.POSITIVE_INFINITY,
+                    heightOffset: "x" as never
+                }
+            });
+            assert.deepEqual(
+                [harness.secondParams.x, harness.secondParams.y, harness.secondParams.z],
+                [0.001, 0.01, 20]
+            );
+            assert.equal(harness.vrm.needsUpdate, false, "second fog is uniform-only");
+            assert.equal(harness.updates(), 0);
         });
     });
 

@@ -48,8 +48,13 @@ export class HeightMapShader extends NodeMaterial {
             const color = vec4(r, g, b, float(255.0)).div(255.0);
 
             if (vertexShaderType === "stratum") {
-                const vDiscard = faceType.notEqual(float(FaceTypes.TopGroundFace));
-                return vDiscard.select(Discard(), color);
+                // Statement form: `Discard()` is void and must not sit in a
+                // select() value branch (`vDiscard.select(Discard(), color)`
+                // breaks the vec4 colour build with
+                // `TSL: Invalid generated code, expected a "vec4"`; guarded in
+                // test/shaders/QuantizedTerrainDiscard.test.ts).
+                Discard(faceType.notEqual(float(FaceTypes.TopGroundFace)));
+                return color;
             }
             return color;
         })();

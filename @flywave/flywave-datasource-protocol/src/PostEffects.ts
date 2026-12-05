@@ -218,32 +218,56 @@ export interface ISharpenEffect {
 }
 
 /**
- * Screen-space directional shadow (UE5 `ScreenSpaceShadowRayCast.ush`
- * family). From each pixel the sun ray is marched in screen space and scene
- * depth is tested along the way, producing the tight dark lines at contact
- * points that the cascaded shadow map's bias/resolution leaves open. Runs
- * inline in the composite; cost scales with `samples`.
+ * Screen-space shadow — UnrealEngine's contact shadows
+ * (`ScreenSpaceShadowRayCast.ush` / `CastScreenSpaceShadowRay`). From each
+ * pixel one ray of `length` is traced toward the sun in screen space and the
+ * scene depth is read at 8 dithered points along it; a sample that has
+ * slipped behind the stored surface shadows the pixel. It produces the tight
+ * dark lines at contact points that the cascaded shadow map's bias and texel
+ * size leave open. Runs inline in the composite.
+ *
+ * UnrealEngine multiplies the contact shadow into the light's direct term;
+ * this engine renders forward (the scene depth exists only once the scene
+ * pass is done), so the factor multiplies the frame color — the same
+ * limitation as SSAO's "post" mode.
+ *
+ * The dither advances with the frame index exactly as in UnrealEngine
+ * (`InterleavedGradientNoise(pixel, StateFrameIndexMod8)`), which resolves
+ * under temporal antialiasing; with other antialiasing modes shadow edges
+ * show the 8-step dither grain.
  */
 export interface IScreenSpaceShadowEffect {
     /** Toggling rebuilds the render pipeline once. */
     enabled: boolean;
-    /** March reach along the sun ray in meters. Defaults to 120. */
-    maxRayDistance?: number;
-    /** View-space thickness shell for hit acceptance, meters. Defaults to 1.5. */
-    thickness?: number;
-    /** March step count (8–24). Defaults to 12. */
-    samples?: number;
-    /** Shadow strength 0-1. Defaults to 0.8. */
-    intensity?: number;
     /**
-     * Distance fade (UE-style): view distance in meters where the shadow
-     * starts fading toward neutral (default 2000) and where it is fully gone
-     * (default 6000). Suppresses false-occlusion banding on far, grazing
-     * terrain.
+     * UE `ContactShadowLength`: the reach of the ray traced from every pixel
+     * toward the sun. A fraction of the screen height at the pixel's depth
+     * (`0.1` = a tenth of the screen height), or meters when
+     * `lengthInWorldSpace` is set.
+     *
+     * @default 0.1
      */
-    fadeStart?: number;
-    fadeEnd?: number;
-    /** Debug visualization selector (0 off; 1 depth, 2 dir, 3 center, 4 occ, 5 vis). */
+    length?: number;
+    /**
+     * UE `bContactShadowLengthInWS`: read `length` as a world-space distance
+     * in meters instead of a fraction of the screen height.
+     *
+     * @default false
+     */
+    lengthInWorldSpace?: boolean;
+    /**
+     * UE `ContactShadowCastingIntensity`: how dark a hit shadows the pixel,
+     * `0` = none, `1` = fully.
+     *
+     * Range: `[0, 1]`.
+     *
+     * @default 1
+     */
+    castingIntensity?: number;
+    /**
+     * Debug visualization selector (0 off; 1 depth, 2 sun dir, 3 center
+     * distance, 4 occlusion, 5 visibility, 6 hit distance).
+     */
     debug?: number;
 }
 

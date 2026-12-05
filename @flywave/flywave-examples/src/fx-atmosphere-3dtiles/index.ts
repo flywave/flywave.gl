@@ -224,6 +224,11 @@ function setupGui(mapView: MapView, longitude: number): void {
         fogSkyLight: 1,
         fogColor: "#a8b8c8",
         fogSunColor: "#fff0dd",
+        // Second height-fog line integral (UE SecondFogData). Density 0 keeps
+        // it out; raise it to stack a second, independent falloff on the fog.
+        fog2Density: 0,
+        fog2Falloff: 0.004,
+        fog2Offset: 0,
         // Local fog volume (UE ALocalFogVolume port): one bounded mist sphere
         // at the story target. Off until enabled — the height fog bank is the
         // baseline look, the volume demonstrates the analytic local medium.
@@ -333,6 +338,25 @@ function setupGui(mapView: MapView, longitude: number): void {
         .onChange(directionalInscatteringColor => {
             patchFog({ directionalInscatteringColor });
         });
+    // UE SecondFogData: the three fields are one section, patched together.
+    const patchSecondFog = (): void => {
+        patchFog({
+            secondFog: {
+                density: state.fog2Density,
+                falloff: state.fog2Falloff,
+                heightOffset: state.fog2Offset
+            }
+        });
+    };
+    fog.add(state, "fog2Density", 0, 0.005, 0.00005)
+        .name("2nd density (1/m)")
+        .onChange(patchSecondFog);
+    fog.add(state, "fog2Falloff", 0, 0.1, 0.0005)
+        .name("2nd falloff (1/m)")
+        .onChange(patchSecondFog);
+    fog.add(state, "fog2Offset", -300, 2000, 5)
+        .name("2nd height offset (m)")
+        .onChange(patchSecondFog);
     fog.open();
 
     // Sliders only patch on change, so without this the panel shows its local
@@ -350,7 +374,12 @@ function setupGui(mapView: MapView, longitude: number): void {
         phaseG: state.fogPhaseG,
         skyLightInfluence: state.fogSkyLight,
         inscatteringColor: state.fogColor,
-        directionalInscatteringColor: state.fogSunColor
+        directionalInscatteringColor: state.fogSunColor,
+        secondFog: {
+            density: state.fog2Density,
+            falloff: state.fog2Falloff,
+            heightOffset: state.fog2Offset
+        }
     });
 
     const localFog = gui.addFolder("local fog volume");

@@ -23,6 +23,7 @@ import {
     type CloudConfig,
     type HeightFogConfig,
     type LocalFogVolumeConfig,
+    type SecondHeightFogConfig,
     type ToneMappingMode
 } from "@flywave/flywave-datasource-protocol";
 import { ProjectionType } from "@flywave/flywave-geoutils";
@@ -155,6 +156,11 @@ export class AtmosphereSystem {
     private m_heightFogDirectionalStartDistance: number = 1000;
     private m_heightFogSkyDistance: number = 50000;
     private m_heightFogSkyLightInfluence: number = 1;
+    // `atmosphere.heightFog.secondFog` — UE `SecondFogData` (the second line
+    // integral of the same ExponentialHeightFog). Density 0 keeps it out.
+    private m_heightFogSecondDensity: number = 0;
+    private m_heightFogSecondFalloff: number = 0.02;
+    private m_heightFogSecondHeightOffset: number = 0;
     // Shadows carved into the fog (CSM compare sample at the ray midpoint,
     // modulating the directional inscattering). Toggling it rewires the fog
     // node's inputs, so it is structural: updateHeightFog forces a rebuild.
@@ -164,6 +170,9 @@ export class AtmosphereSystem {
     // stored on the context; the pass itself is uniform-fed. Empty ↔ non-empty
     // is the structural switch, reconciled by applyAtmosphereEnabled.
     private m_localFogVolumeInstances: LocalFogVolumeInstance[] = [];
+    // The constructor-time context cannot compute its LUTs (the renderer does
+    // not exist yet); `update()` computes them once on the first ready frame.
+    private m_lutBootstrapDone: boolean = false;
     private readonly m_atmosphereOverrides: {
         rayleighScale: number;
         mieScale: number;
@@ -439,7 +448,39 @@ export class AtmosphereSystem {
         return this.targetDate !== undefined;
     }
 
+    /**
+     * One-shot LUT bootstrap for the constructor-time context. The first
+     * context is created before the renderer exists, so `rebuildAtmosphere`'s
+     * initialize + refreshTextures sequence never ran for it: the tables stay
+     * empty and every fresh page load renders the atmosphere-dependent post
+     * chain black until an unrelated parameter change rebuilds the context.
+     * Called from `update()` — outside any frame render, the same context as
+     * `rebuildAtmosphere`'s `finalize`, where the compute is known to work.
+     */
+    private ensureLutComputed(): void {
+        if (this.m_lutBootstrapDone) return;
+        const renderer = this.mapView.renderer as Renderer & {
+            _initialized?: boolean;
+        };
+        if (renderer == null || renderer._initialized === false) return;
+        const context = this.m_atmosphereContext;
+        if (context == null) return;
+        try {
+            context.lutNode.initialize(renderer);
+        } catch (error) {
+            // eslint-disable-next-line no-console
+            console.error("AtmosphereSystem: failed to initialize the LUT textures", error);
+            return;
+        }
+        this.m_lutBootstrapDone = true;
+        void context.lutNode.refreshTextures(renderer).catch((error: unknown) => {
+            // eslint-disable-next-line no-console
+            console.error("AtmosphereSystem: failed to rebuild the LUT textures", error);
+        });
+    }
+
     update(date?: Date): void {
+        this.ensureLutComputed();
         if (date !== undefined) {
             this.currentDate = date;
             this.targetDate = undefined;
@@ -1243,6 +1284,9 @@ export class AtmosphereSystem {
             0,
             1
         );
+        if (fog.secondFog !== undefined) {
+            this.updateHeightFogSecond(fog.secondFog);
+        }
         if (fog.shadows !== undefined && fog.shadows !== this.m_heightFogShadows) {
             this.m_heightFogShadows = fog.shadows;
             // Structural: the fog node's CSM input is wired at graph build
@@ -1273,6 +1317,32 @@ export class AtmosphereSystem {
         this.applyHeightFogTo(this.m_atmosphereContext);
     }
 
+    /**
+     * Second height-fog line integral (UE `SecondFogData`), uniform-only.
+     * The ranges are UE's `FExponentialHeightFogData::ClampToValidRanges` —
+     * "This might be different from the UI clamp": `FogDensity` 0..10 and
+     * `FogHeightFalloff` 0..2 in its UI units, which are this theme's
+     * per-meter values ×10. Fields left out keep their live value.
+     */
+    private updateHeightFogSecond(second: SecondHeightFogConfig): void {
+        const num = (v: number | undefined, fallback: number): number =>
+            typeof v === "number" && Number.isFinite(v) ? v : fallback;
+        this.m_heightFogSecondDensity = THREE.MathUtils.clamp(
+            num(second.density, this.m_heightFogSecondDensity),
+            0,
+            1
+        );
+        this.m_heightFogSecondFalloff = THREE.MathUtils.clamp(
+            num(second.falloff, this.m_heightFogSecondFalloff),
+            0,
+            0.2
+        );
+        this.m_heightFogSecondHeightOffset = num(
+            second.heightOffset,
+            this.m_heightFogSecondHeightOffset
+        );
+    }
+
     /** Mirror the current height-fog values into a context's uniforms. */
     private applyHeightFogTo(context: AtmosphereContext | undefined): void {
         if (context == null) return;
@@ -1292,6 +1362,13 @@ export class AtmosphereSystem {
             this.m_heightFogSkyDistance,
             this.m_heightFogSkyLightInfluence,
             0,
+            0
+        );
+        // UE SceneCore.cpp: FogData[1].Height = FogData[0].Height + SecondFogData.FogHeightOffset
+        context.heightFogSecondParams.value.set(
+            this.m_heightFogSecondDensity,
+            this.m_heightFogSecondFalloff,
+            this.m_heightFogHeight + this.m_heightFogSecondHeightOffset,
             0
         );
         // uniform("vec3") values are Vector3s; Color carries r/g/b (no x/y/z),

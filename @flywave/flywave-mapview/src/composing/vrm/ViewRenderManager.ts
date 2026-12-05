@@ -89,7 +89,8 @@ import {
 import { outline } from "./effects/outline";
 import {
     createScreenSpaceShadowUniforms,
-    screenSpaceShadowEffect
+    screenSpaceShadowEffect,
+    updateScreenSpaceShadowFrame
 } from "./effects/screenSpaceShadow";
 import { type SSAONode, ssao } from "./effects/ssao";
 import { type SSRNode, ssr } from "./effects/ssr";
@@ -186,10 +187,9 @@ export class ViewRenderManager implements IViewRenderManager {
         },
         screenSpaceShadow: {
             enabled: false,
-            maxRayDistance: 120,
-            thickness: 1.5,
-            samples: 12,
-            intensity: 0.8,
+            length: 0.1,
+            lengthInWorldSpace: false,
+            castingIntensity: 1,
             debug: 0
         },
         outline: {
@@ -439,10 +439,13 @@ export class ViewRenderManager implements IViewRenderManager {
     private readonly m_sharpenUniforms = createSharpenUniforms();
     /**
      * Screen-space shadow slots. `sunDirection` is written per frame by
-     * AtmosphereSystem (the atmosphere context's ECEF sun direction); the
-     * rest mirror `config.screenSpaceShadow`.
+     * AtmosphereSystem (the atmosphere context's ECEF sun direction);
+     * `screenRayLengthMultiplier` and `frameIndexMod8` per rendered frame by
+     * `render`; the rest mirror `config.screenSpaceShadow`.
      */
     readonly screenSpaceShadowUniforms = createScreenSpaceShadowUniforms();
+    /** Rendered-frame counter feeding the contact shadow's dither (UE `FrameIndex`). */
+    private m_screenSpaceShadowFrame = 0;
     /**
      * 1×1 white placeholder the factor node falls back to while SSAO has never
      * been enabled: every material's IBL multiply is then a no-op.
@@ -902,12 +905,13 @@ export class ViewRenderManager implements IViewRenderManager {
             this.parkSSAONode(previousNode);
         }
 
-        // Screen-space directional (sun) shadow — the resolution floor under
-        // the cascaded shadow map (bias gaps, small/off-map casters).
-        // Omnidirectional SSAO above and this directional term together are
-        // the near-field grounding pair. Requires the atmosphere sun (the CSM
-        // node's presence is the proxy); its per-frame sun direction arrives
-        // through AtmosphereSystem writing `screenSpaceShadowUniforms`.
+        // Screen-space contact shadow (UE CastScreenSpaceShadowRay port) —
+        // the resolution floor under the cascaded shadow map (bias gaps,
+        // small/off-map casters). Omnidirectional SSAO above and this
+        // directional term together are the near-field grounding pair.
+        // Requires the atmosphere sun (the CSM node's presence is the proxy);
+        // its per-frame sun direction arrives through AtmosphereSystem writing
+        // `screenSpaceShadowUniforms`.
         const sshEnabled = this.config.screenSpaceShadow.enabled && this.csmShadowNode != null;
         if (sshEnabled) {
             const shadow = screenSpaceShadowEffect(
@@ -915,7 +919,24 @@ export class ViewRenderManager implements IViewRenderManager {
                 camera,
                 this.screenSpaceShadowUniforms
             );
-            outputNode = outputNode.mul(shadow);
+            // A debug view replaces the frame with its greyscale readout (a
+            // readout multiplied into the scene color is no readout: it goes
+            // through the tone mapping with it); the normal mode multiplies
+            // the contact-shadow factor into the frame.
+            outputNode = select(
+                this.screenSpaceShadowUniforms.debug.greaterThan(0),
+                shadow,
+                outputNode.mul(shadow)
+            );
+            // Materialize the composite into its own RTT (same convention as
+            // the lens flare below). The effect samples the scene depth and
+            // its own factor grid through RTT nodes; inline in the downstream
+            // materials the factor texture did not refresh against the frame
+            // (fresh page loads rendered without the shadow until another
+            // structural rebuild happened), while a dedicated pass keeps the
+            // factor update → composite sample ordering explicit on every
+            // frame.
+            outputNode = convertToTexture(outputNode);
         }
 
         // Clouds first (matches reference EffectComposer order: Clouds before
@@ -1252,13 +1273,21 @@ export class ViewRenderManager implements IViewRenderManager {
             this.buildNodeGraph(scene, camera);
         }
 
-        // Screen-space shadow sun direction, world → view. Done per frame on
-        // the CPU because cameraViewMatrix inside the final composite resolves
-        // against the output quad camera, not the scene camera.
+        // Screen-space shadow sun and up directions, world → view. Done per
+        // frame on the CPU because cameraViewMatrix inside the final composite
+        // resolves against the output quad camera, not the scene camera.
         if (this.config.screenSpaceShadow.enabled) {
-            this.screenSpaceShadowUniforms.sunDirectionView.value
-                .copy(this.screenSpaceShadowUniforms.sunDirection.value)
+            const shadowUniforms = this.screenSpaceShadowUniforms;
+            shadowUniforms.sunDirectionView.value
+                .copy(shadowUniforms.sunDirection.value)
                 .transformDirection(camera.matrixWorldInverse);
+            // UE view state the ray cast reads: the perspective half-FOV
+            // tangents and the frame index its dither advances with.
+            updateScreenSpaceShadowFrame(
+                shadowUniforms,
+                camera as THREE.PerspectiveCamera,
+                this.m_screenSpaceShadowFrame++
+            );
         }
 
         // Update sun direction for building color override material
@@ -1569,12 +1598,9 @@ export class ViewRenderManager implements IViewRenderManager {
         {
             const u = this.config.screenSpaceShadow;
             const su = this.screenSpaceShadowUniforms;
-            su.maxRayDistance.value = u.maxRayDistance;
-            su.thickness.value = u.thickness;
-            su.samples.value = u.samples;
-            su.intensity.value = u.intensity;
-            su.fadeStart.value = u.fadeStart;
-            su.fadeEnd.value = u.fadeEnd;
+            su.length.value = u.length;
+            su.lengthInWorldSpace.value = u.lengthInWorldSpace ? 1 : 0;
+            su.castingIntensity.value = u.castingIntensity;
             su.debug.value = u.debug;
         }
     }

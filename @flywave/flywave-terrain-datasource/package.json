@@ -25,6 +25,7 @@
   "scripts": {
     "build": "cross-env tsc --build $EXTRA_TSC_ARGS",
     "test": "cross-env mocha --require source-map-support/register $EXTRA_MOCHA_ARGS ./test/*.js",
+    "test:shaders": "webpack --config scripts/webpack.test.cjs && node test-dist/run.cjs",
     "prepare": "cross-env tsc --build $EXTRA_TSC_ARGS --force"
   },
   "repository": {

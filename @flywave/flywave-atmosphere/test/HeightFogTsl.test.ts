@@ -169,15 +169,30 @@ describe("Height fog shader", () => {
             assert.include(wgsl, "655.36");
             assert.include(wgsl, "125.0");
             assert.include(wgsl, "fogRayOriginTerms");
-            // exp2 uses: ray-origin density, the line-integral factor
-            // `exp2(-Falloff)`, the fog transmittance and the directional
-            // attenuation — UE's split form.
-            assert.equal(count(/\bexp2\(/g, wgsl), 4, "UE split-form exp2 stages");
+            // Second fog term (UE PERMUTATION_SUPPORT_FOG_SECOND_TERM): the
+            // same UE guards once more for `FogData[1]` — the ray-origin
+            // exponent clamp, the line-integral floor — under its own name.
+            assert.include(wgsl, "fogRayOriginTermsSecond");
+            // UE InitFogConstants: "Only limit the observer height to fog if
+            // it has any density" — MaxObserverHeight starts at FLT_MAX, the
+            // sentinel a fog without density leaves behind (first fog's own
+            // cap, the second fog's cap seen from the first fog's plane, and
+            // the mirrored pair for the second fog).
+            assert.isAtLeast(
+                count(/3\.4028234663852886e38/g, wgsl),
+                4,
+                "FLT_MAX observer-cap sentinels"
+            );
+            // exp2 uses: ray-origin density and the line-integral factor
+            // `exp2(-Falloff)` of EACH fog (4), the fog transmittance and the
+            // directional attenuation — UE's split form.
+            assert.equal(count(/\bexp2\(/g, wgsl), 6, "UE split-form exp2 stages, both fogs");
             // Named context uniforms reached the shader.
             for (const name of [
                 "heightFogParams",
                 "heightFogParams2",
                 "heightFogParams3",
+                "heightFogSecondParams",
                 "heightFogInscattering",
                 "heightFogDirectional",
                 "cameraHeight",
@@ -204,11 +219,13 @@ describe("Height fog shader", () => {
         const csm = makeFakeCsm();
         const wgsl = compileFogShader(false, csm);
         // One compare sample per (tap, cascade): every cascade is sampled in
-        // uniform flow and the depth band selects the result.
+        // uniform flow and the depth band selects the result — once for the
+        // first fog's taps and once for the second fog's (its taps sit behind
+        // a uniform gate, but they are compiled in either way).
         assert.equal(
             count(/textureSampleCompare/g, wgsl),
-            HEIGHT_FOG_SHADOW_TAPS * csm.cascades,
-            "tap × cascade compare samples"
+            HEIGHT_FOG_SHADOW_TAPS * csm.cascades * 2,
+            "tap × cascade compare samples, both fogs"
         );
         // The caster gate (a uniform in production) reaches the shader: without
         // it every tap of a no-caster frame would read shadowed.

@@ -6,6 +6,7 @@ import {
     Discard,
     float,
     Fn,
+    If,
     mix as tslMix,
     select,
     texture,
@@ -116,7 +117,6 @@ const _clipUvRect = uniform(DEFAULT_CLIP_UV_RECT.clone()).onObjectUpdate(
 );
 const _clipEnabled = uniform(0.0).onObjectUpdate(({ object }) => object.clipEnabled ?? 0);
 
-
 const _clipUvTransform = uniform(new THREE.Vector3(1, 0, 0)).onObjectUpdate(
     ({ object }) => object.clipUvTransform
 );
@@ -126,7 +126,33 @@ function buildNodes() {
     const webMercatorY = attribute("webMercatorY", "float");
     const mapUv = vec2(texUv.x, webMercatorY);
 
+    // Discard everything outside the per-tile clip window. Disabled (0) for
+    // regular tiles, enabled only when an ancestor mesh is drawn for a tile
+    // that has no exact resource yet.
+    const clipped = _clipEnabled
+        .greaterThan(0.5)
+        .and(
+            mapUv.x
+                .lessThan(_clipUvRect.x)
+                .or(mapUv.x.greaterThan(_clipUvRect.z))
+                .or(mapUv.y.lessThan(_clipUvRect.y))
+                .or(mapUv.y.greaterThan(_clipUvRect.w))
+        );
+
+    // The clip discard must be a flow statement (`if (clipped) { discard; }`).
+    // `Discard()` is a void expression, so placing it in a select() VALUE
+    // branch (`clipped.select(Discard(), color)`) breaks the vec4 colour
+    // build: three emits `TSL: Invalid generated code, expected a "vec4"`
+    // and silently falls back to a constant, dropping the discard entirely
+    // (regression guarded in test/shaders/QuantizedTerrainDiscard.test.ts).
+    // The Fn lives at module scope so every material instance references the
+    // same node graph and compiles to one shared pipeline — per-instance Fn
+    // colour nodes would recompile per tile (see QuantizedDecalMaterial).
     const colorNode = Fn(() => {
+        If(clipped, () => {
+            Discard();
+        });
+
         const color = vec4(0.0).toVar();
 
         for (let i = 0; i < 5; i++) {
@@ -146,19 +172,6 @@ function buildNodes() {
         return tslMix(color, vec4(1.0), float(0.1));
     })();
 
-    // Discard everything outside the per-tile clip window. Disabled (0) for
-    // regular tiles, enabled only when an ancestor mesh is drawn for a tile
-    // that has no exact resource yet.
-    const clipped = _clipEnabled
-        .greaterThan(0.5)
-        .and(
-            mapUv.x
-                .lessThan(_clipUvRect.x)
-                .or(mapUv.x.greaterThan(_clipUvRect.z))
-                .or(mapUv.y.lessThan(_clipUvRect.y))
-                .or(mapUv.y.greaterThan(_clipUvRect.w))
-        );
-
     return { colorNode, clipped };
 }
 
@@ -177,9 +190,10 @@ export class QuantizedMeshMaterial extends MeshStandardNodeMaterial {
 
     constructor(parameters?: THREE.MeshStandardMaterialParameters) {
         super(parameters);
-        // Discard fragments outside the tile's clip window. `clipEnabled` is
-        // zero for regular tiles, so the branch is a no-op for them.
-        this.colorNode = s_nodes.clipped.select(Discard(), s_nodes.colorNode);
+        // Shared module-scope graph: discards fragments outside the tile's
+        // clip window (`clipEnabled` is zero for regular tiles, so the branch
+        // is a no-op for them), then blends the imagery layers on top.
+        this.colorNode = s_nodes.colorNode;
     }
 
     dispose() {

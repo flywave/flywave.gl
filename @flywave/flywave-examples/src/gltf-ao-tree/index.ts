@@ -46,7 +46,7 @@ const logger = LoggerManager.instance.create("flywave-examples/gltf-ao-tree");
 // ground raycast then lifts the camera onto the mountain slope. ~130 km east
 // of the peninsula tip the ground is the 0 m ellipsoid and the imagery is
 // plain water. alt 2 keeps the slab just above the surface.
-const ANCHOR = { lat: 37.40, lng: 123.80, alt: 2 };
+const ANCHOR = { lat: 37.4, lng: 123.8, alt: 2 };
 
 /** Bench model: defaults to the Xbot clay bench; `?model=<file-or-url>` loads
  * any other self-contained GLB with its NATIVE materials (tree foliage etc.),
@@ -55,7 +55,8 @@ const ANCHOR = { lat: 37.40, lng: 123.80, alt: 2 };
 const pageParams = new URLSearchParams(window.location.search);
 const MODEL_URL = pageParams.get("model") ?? "/Xbot.glb";
 /** Auto-fit target for the model's longest dimension (m). */
-const MODEL_TARGET_SIZE = Number(pageParams.get("size")) || (pageParams.get("model") != null ? 16 : 6);
+const MODEL_TARGET_SIZE =
+    Number(pageParams.get("size")) || (pageParams.get("model") != null ? 16 : 6);
 /** Clay override only for the default bench: arbitrary models keep their own
  * materials (cutout foliage textures are the point of a tree test). */
 const CLAY_OVERRIDE = pageParams.get("model") == null;
@@ -206,14 +207,12 @@ function buildTheme(): Theme {
                 radius: GUI_STATE.radius,
                 intensity: GUI_STATE.intensity
             },
+            // UE contact shadow: a 60 m world-space ray toward the sun.
             screenSpaceShadow: {
                 enabled: true,
-                maxRayDistance: 60,
-                thickness: 1.2,
-                samples: 12,
-                intensity: 0.7,
-                fadeStart: 1200,
-                fadeEnd: 3000
+                length: 60,
+                lengthInWorldSpace: true,
+                castingIntensity: 0.7
             }
         }
     };
@@ -233,7 +232,12 @@ function pushState(mapView: MapView): void {
     mapView.patchTheme({
         atmosphere: { sunTime },
         postEffects: {
-            ssao: { enabled: GUI_STATE.ssao, applyMode: GUI_STATE.applyMode, radius: GUI_STATE.radius, intensity: GUI_STATE.intensity },
+            ssao: {
+                enabled: GUI_STATE.ssao,
+                applyMode: GUI_STATE.applyMode,
+                radius: GUI_STATE.radius,
+                intensity: GUI_STATE.intensity
+            },
             screenSpaceShadow: { enabled: GUI_STATE.sunShadow }
         }
     });
