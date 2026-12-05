@@ -24,7 +24,9 @@ import {
     convertToTexture,
     depthToViewZ,
     dithering,
+    heightFog,
     lensFlare,
+    localFogVolumes,
     shadowLength,
     smaaWrapped,
     temporalAntialias
@@ -199,6 +201,8 @@ export class ViewRenderManager implements IViewRenderManager {
         },
         taa: { enabled: false },
         clouds: { enabled: false },
+        heightFog: { enabled: false },
+        localFogVolumes: { enabled: false },
         antialiasing: "taa",
         lensFlare: {
             enabled: true,
@@ -355,6 +359,8 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     private aerialNode?: AerialPerspectiveNode;
+    private heightFogNode?: ReturnType<typeof heightFog>;
+    private localFogVolumesNode?: ReturnType<typeof localFogVolumes>;
     private m_cloudNode?: CloudRenderNode;
     private readonly pendingCloudConfig?: Record<string, unknown>;
     /**
@@ -605,7 +611,12 @@ export class ViewRenderManager implements IViewRenderManager {
             (this.renderer as { backend?: { isWebGPUBackend?: boolean } } | undefined)?.backend
                 ?.isWebGPUBackend !== true;
         const hasGodRays = hasCSM && !webglBackend && hasCsmCascades;
-        this.m_waitingForCsmCascades = hasCSM && !webglBackend && aerialEnabled && !hasCsmCascades;
+        // The height-fog shadow carve consumes the cascade maps the same way
+        // the god-ray chain does — hold its node back until they have rendered.
+        const heightFogWantsCascades =
+            this.config.heightFog?.enabled === true && this.config.heightFog?.shadows !== false;
+        this.m_waitingForCsmCascades =
+            hasCSM && !webglBackend && (aerialEnabled || heightFogWantsCascades) && !hasCsmCascades;
 
         const WORLD_TO_UNIT = 0.001;
 
@@ -946,6 +957,41 @@ export class ViewRenderManager implements IViewRenderManager {
                 };
             }
             outputNode = this.aerialNode;
+        }
+
+        // Height fog sits after the far-field atmosphere (aerial perspective)
+        // and before the camera artifacts (lens flare, bloom), so those see the
+        // fogged scene. Uniform-fed: toggling `enabled`/`shadows` is structural
+        // (the reconcilers force the rebuild); every visual parameter rides the
+        // atmosphere context uniforms. The shadow carve needs rendered cascade
+        // maps, so the CSM input only wires once `hasCsmCascades` (the same
+        // wait-and-rebuild the god-ray chain uses, extended below).
+        if (this.config.heightFog?.enabled) {
+            const fogShadows = this.config.heightFog.shadows !== false;
+            this.heightFogNode = heightFog(
+                outputNode,
+                depthNode,
+                webglBackend,
+                fogShadows && hasCsmCascades ? this.csmShadowNode : null
+            );
+            outputNode = this.heightFogNode;
+        } else if (this.heightFogNode != null) {
+            this.heightFogNode.dispose();
+            this.heightFogNode = undefined;
+        }
+
+        // Local fog volumes (theme `atmosphere.localFogVolumes`, UE
+        // ALocalFogVolume port) sit after the global height fog: both are
+        // media composited over the surface, and UE splats local volumes after
+        // its fog pass. Uniform-fed — only the empty ↔ non-empty transition is
+        // structural (reconciled by AtmosphereSystem), every parameter edit
+        // rides the context uniform arrays.
+        if (this.config.localFogVolumes?.enabled) {
+            this.localFogVolumesNode = localFogVolumes(outputNode, depthNode, webglBackend);
+            outputNode = this.localFogVolumesNode;
+        } else if (this.localFogVolumesNode != null) {
+            this.localFogVolumesNode.dispose();
+            this.localFogVolumesNode = undefined;
         }
 
         if (this.config.lensFlare.enabled) {

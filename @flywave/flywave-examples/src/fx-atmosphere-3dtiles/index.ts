@@ -208,7 +208,38 @@ function showTokenHint(): void {
 function setupGui(mapView: MapView, longitude: number): void {
     const state = {
         hour: STORY_TIME_OF_DAY,
-        exposure: STORY_EXPOSURE
+        exposure: STORY_EXPOSURE,
+        // Initial look tuned by hand on the real picture (street-level sunset):
+        // a shallow dense fog bank with capped opacity, so the sun shafts stay
+        // in the mid-tones instead of saturating.
+        fogEnabled: false,
+        fogShadows: true,
+        fogDensity: 0.005,
+        fogHeight: 9,
+        fogFalloff: 0.03,
+        fogMaxOpacity: 0.62,
+        fogEndDistance: 0,
+        fogSkyDistance: 50000,
+        fogPhaseG: 0.7,
+        fogSkyLight: 1,
+        fogColor: "#a8b8c8",
+        fogSunColor: "#fff0dd",
+        // Local fog volume (UE ALocalFogVolume port): one bounded mist sphere
+        // at the story target. Off until enabled — the height fog bank is the
+        // baseline look, the volume demonstrates the analytic local medium.
+        localFogEnabled: false,
+        localFogRadius: 600,
+        localFogAltitude: 30,
+        // Both density terms must be non-zero: UE combines them by opacity
+        // product (LocalFogVolumeCommon.ush), so one term alone renders
+        // nothing. Calibrated on the live scene, not guessed.
+        localFogDensity: 0.012,
+        localFogHeightDensity: 0.012,
+        localFogFalloff: 500,
+        localFogOffset: 0,
+        localFogPhaseG: 0.2,
+        localFogPriority: 0,
+        localFogAlbedo: "#cfd8e3"
     };
 
     const gui = createExampleGui();
@@ -235,6 +266,150 @@ function setupGui(mapView: MapView, longitude: number): void {
             mapView.update();
         });
     story.open();
+
+    const fog = gui.addFolder("height fog");
+    // Every knob except `enabled` / `shadow carve` is a live uniform write.
+    const patchFog = (patch: Record<string, unknown>): void => {
+        mapView.patchTheme({ atmosphere: { heightFog: patch } });
+        mapView.update();
+    };
+    fog.add(state, "fogEnabled")
+        .name("enabled")
+        .onChange(enabled => {
+            patchFog({ enabled });
+        });
+    fog.add(state, "fogShadows")
+        .name("shadow carve")
+        .onChange(shadows => {
+            patchFog({ shadows });
+        });
+    fog.add(state, "fogDensity", 0, 0.005, 0.00005)
+        .name("density (1/m)")
+        .onChange(density => {
+            patchFog({ density });
+        });
+    fog.add(state, "fogHeight", 0, 300, 1)
+        .name("height (m)")
+        .onChange(height => {
+            patchFog({ height });
+        });
+    fog.add(state, "fogFalloff", 0, 0.1, 0.0005)
+        .name("falloff (1/m)")
+        .onChange(falloff => {
+            patchFog({ falloff });
+        });
+    fog.add(state, "fogMaxOpacity", 0.2, 1, 0.01)
+        .name("max opacity")
+        .onChange(maxOpacity => {
+            patchFog({ maxOpacity });
+        });
+    fog.add(state, "fogEndDistance", 0, 20000, 50)
+        .name("end distance (m, 0=off)")
+        .onChange(endDistance => {
+            patchFog({ endDistance });
+        });
+    fog.add(state, "fogSkyDistance", 1000, 80000, 500)
+        .name("sky distance (m)")
+        .onChange(skyDistance => {
+            patchFog({ skyDistance });
+        });
+    fog.add(state, "fogPhaseG", 0, 0.95, 0.01)
+        .name("phase g (0..0.95)")
+        .onChange(phaseG => {
+            patchFog({ phaseG });
+        });
+    fog.add(state, "fogSkyLight", 0, 1, 0.01)
+        .name("sky light mix")
+        .onChange(skyLightInfluence => {
+            patchFog({ skyLightInfluence });
+        });
+    fog.addColor(state, "fogColor")
+        .name("ambient color")
+        .onChange(inscatteringColor => {
+            patchFog({ inscatteringColor });
+        });
+    fog.addColor(state, "fogSunColor")
+        .name("sun color")
+        .onChange(directionalInscatteringColor => {
+            patchFog({ directionalInscatteringColor });
+        });
+    fog.open();
+
+    // Sliders only patch on change, so without this the panel shows its local
+    // defaults while the engine runs the theme defaults — seed the theme once
+    // so what the panel displays is what renders.
+    patchFog({
+        enabled: state.fogEnabled,
+        shadows: state.fogShadows,
+        density: state.fogDensity,
+        height: state.fogHeight,
+        falloff: state.fogFalloff,
+        maxOpacity: state.fogMaxOpacity,
+        endDistance: state.fogEndDistance,
+        skyDistance: state.fogSkyDistance,
+        phaseG: state.fogPhaseG,
+        skyLightInfluence: state.fogSkyLight,
+        inscatteringColor: state.fogColor,
+        directionalInscatteringColor: state.fogSunColor
+    });
+
+    const localFog = gui.addFolder("local fog volume");
+    // One volume at the story target; the array is rebuilt on every edit (the
+    // theme replaces arrays wholesale) but the engine treats value changes as
+    // uniform writes — no pipeline rebuild.
+    const patchLocalFog = (): void => {
+        mapView.patchTheme({
+            atmosphere: {
+                localFogVolumes: state.localFogEnabled
+                    ? [
+                          {
+                              center: {
+                                  longitude: STORY_TARGET.lng,
+                                  latitude: STORY_TARGET.lat,
+                                  altitude: state.localFogAltitude
+                              },
+                              radius: state.localFogRadius,
+                              radialFogDensity: state.localFogDensity,
+                              heightFogDensity: state.localFogHeightDensity,
+                              heightFogFalloff: state.localFogFalloff,
+                              heightFogOffset: state.localFogOffset,
+                              phaseG: state.localFogPhaseG,
+                              sortPriority: state.localFogPriority,
+                              fogAlbedo: state.localFogAlbedo
+                          }
+                      ]
+                    : []
+            }
+        });
+        mapView.update();
+    };
+    localFog.add(state, "localFogEnabled").name("enabled").onChange(patchLocalFog);
+    localFog.add(state, "localFogRadius", 50, 3000, 10).name("radius (m)").onChange(patchLocalFog);
+    localFog.add(state, "localFogAltitude", 0, 300, 1).name("altitude (m)").onChange(patchLocalFog);
+    localFog
+        .add(state, "localFogDensity", 0, 0.02, 0.0001)
+        .name("radial density (1/m)")
+        .onChange(patchLocalFog);
+    localFog
+        .add(state, "localFogHeightDensity", 0, 0.01, 0.0001)
+        .name("height density (1/m)")
+        .onChange(patchLocalFog);
+    localFog
+        .add(state, "localFogFalloff", 0, 3000, 10)
+        .name("height falloff")
+        .onChange(patchLocalFog);
+    localFog
+        .add(state, "localFogOffset", -0.5, 0.5, 0.01)
+        .name("height offset")
+        .onChange(patchLocalFog);
+    localFog.add(state, "localFogPhaseG", 0, 0.95, 0.01).name("phase g").onChange(patchLocalFog);
+    localFog
+        .add(state, "localFogPriority", -127, 127, 1)
+        .name("sort priority")
+        .onChange(patchLocalFog);
+    localFog.addColor(state, "localFogAlbedo").name("albedo").onChange(patchLocalFog);
+    localFog.open();
+    patchLocalFog();
 }
 
 /**

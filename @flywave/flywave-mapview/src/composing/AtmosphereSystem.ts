@@ -9,6 +9,7 @@ import {
     AtmosphereLightNode,
     AtmosphereLUTNode,
     AtmosphereParameters,
+    type LocalFogVolumeInstance,
     registerAtmosphereContext,
     resolveResourceUrl,
     sky,
@@ -21,6 +22,7 @@ import {
     type AtmosphereThemeConfig,
     type CloudConfig,
     type HeightFogConfig,
+    type LocalFogVolumeConfig,
     type ToneMappingMode
 } from "@flywave/flywave-datasource-protocol";
 import { ProjectionType } from "@flywave/flywave-geoutils";
@@ -69,6 +71,14 @@ function parseThemeColor(value: string, fallback: THREE.Color): THREE.Color {
         return fallback;
     }
     return new THREE.Color(value.trim());
+}
+
+/** Clamp a theme numeric value to a finite number, optionally with a floor. */
+function finiteOr(value: number | undefined, fallback: number, clampMin?: number): number {
+    if (typeof value !== "number" || !Number.isFinite(value)) {
+        return fallback;
+    }
+    return clampMin !== undefined ? Math.max(value, clampMin) : value;
 }
 
 export class AtmosphereSystem {
@@ -141,8 +151,19 @@ export class AtmosphereSystem {
     private m_heightFogMaxOpacity: number = 1;
     private m_heightFogInscatteringColor: THREE.Color = new THREE.Color(0xa8b8c8);
     private m_heightFogDirectionalColor: THREE.Color = new THREE.Color(0xfff0dd);
-    private m_heightFogDirectionalExponent: number = 6;
+    private m_heightFogPhaseG: number = 0.7;
     private m_heightFogDirectionalStartDistance: number = 1000;
+    private m_heightFogSkyDistance: number = 50000;
+    private m_heightFogSkyLightInfluence: number = 1;
+    // Shadows carved into the fog (CSM compare sample at the ray midpoint,
+    // modulating the directional inscattering). Toggling it rewires the fog
+    // node's inputs, so it is structural: updateHeightFog forces a rebuild.
+    private m_heightFogShadows: boolean = true;
+    // `atmosphere.localFogVolumes` — UE LocalFogVolumeComponent port. The
+    // instances are prepared here (ECEF transforms, UE's packing guards) and
+    // stored on the context; the pass itself is uniform-fed. Empty ↔ non-empty
+    // is the structural switch, reconciled by applyAtmosphereEnabled.
+    private m_localFogVolumeInstances: LocalFogVolumeInstance[] = [];
     private readonly m_atmosphereOverrides: {
         rayleighScale: number;
         mieScale: number;
@@ -216,7 +237,11 @@ export class AtmosphereSystem {
         context.correctAltitude = this.m_correctAltitude;
         context.constrainCamera = this.m_constrainCamera;
         context.sunIntensity = this.m_sunIntensity;
+        // The sky-lit height fog reads the sun light's direct intensity; the
+        // light is created after the first context, so init2() re-hooks it.
+        context.sunDirectIntensity = this.m_atmosphereLight?.directIntensity ?? null;
         this.applyHeightFogTo(context);
+        context.localFogVolumeInstances = this.m_localFogVolumeInstances;
         return context;
     }
 
@@ -323,6 +348,9 @@ export class AtmosphereSystem {
         this.m_csmShadowNode.maxFar = 1e5;
         this.m_csmShadowNode.fade = false;
         this.m_atmosphereLight.shadow.shadowNode = this.m_csmShadowNode;
+        if (this.m_atmosphereContext != null) {
+            this.m_atmosphereContext.sunDirectIntensity = this.m_atmosphereLight.directIntensity;
+        }
 
         this.mapView.ready.then(() => {
             const renderer = this.mapView.renderer as Renderer & {
@@ -518,6 +546,7 @@ export class AtmosphereSystem {
             }
         }
         this.updateHeightFog(options?.heightFog);
+        this.updateLocalFogVolumes(options?.localFogVolumes);
         if (
             options?.aerialPerspective !== undefined &&
             typeof options.aerialPerspective === "object"
@@ -1084,13 +1113,16 @@ export class AtmosphereSystem {
         const desiredAerial = effective;
         const desiredClouds = effective && this.m_cloudsEnabled;
         const desiredHeightFog = effective && this.m_heightFogEnabled;
+        const desiredLocalFogVolumes = effective && this.m_localFogVolumeInstances.length > 0;
 
         const vrmChanged =
             vrm == null ||
             vrm.config.lensFlare.enabled !== desiredLensFlare ||
             vrm.config.aerialPerspective.enabled !== desiredAerial ||
             (vrm.config.clouds != null && vrm.config.clouds.enabled !== desiredClouds) ||
-            (vrm.config.heightFog != null && vrm.config.heightFog.enabled !== desiredHeightFog);
+            (vrm.config.heightFog != null && vrm.config.heightFog.enabled !== desiredHeightFog) ||
+            (vrm.config.localFogVolumes != null &&
+                vrm.config.localFogVolumes.enabled !== desiredLocalFogVolumes);
 
         const lightNeedsUpdate =
             this.m_atmosphereLight != null &&
@@ -1154,7 +1186,16 @@ export class AtmosphereSystem {
             if (vrm.config.heightFog != null) {
                 vrm.config.heightFog.enabled = desiredHeightFog;
             }
+            if (vrm.config.localFogVolumes != null) {
+                vrm.config.localFogVolumes.enabled = desiredLocalFogVolumes;
+            }
             vrm.needsUpdate = true;
+            // The structural flip rewires the render graph. On the on-demand
+            // render loop nothing else asks for the frame that rebuilds it, so
+            // a theme that enables a pass at load time (e.g. static
+            // `atmosphere.localFogVolumes`) would stay node-less until the
+            // next user interaction. Wake exactly one frame.
+            this.mapView.update();
         }
     }
 
@@ -1183,16 +1224,40 @@ export class AtmosphereSystem {
             0,
             1
         );
-        this.m_heightFogDirectionalExponent = num(
-            fog.directionalInscatteringExponent,
-            this.m_heightFogDirectionalExponent,
-            1e-3
+        this.m_heightFogPhaseG = THREE.MathUtils.clamp(
+            num(fog.phaseG, this.m_heightFogPhaseG, 0),
+            0,
+            0.99
         );
         this.m_heightFogDirectionalStartDistance = num(
             fog.directionalInscatteringStartDistance,
             this.m_heightFogDirectionalStartDistance,
             0
         );
+        this.m_heightFogSkyDistance = Math.max(
+            num(fog.skyDistance, this.m_heightFogSkyDistance, 0),
+            1000
+        );
+        this.m_heightFogSkyLightInfluence = THREE.MathUtils.clamp(
+            num(fog.skyLightInfluence, this.m_heightFogSkyLightInfluence, 0),
+            0,
+            1
+        );
+        if (fog.shadows !== undefined && fog.shadows !== this.m_heightFogShadows) {
+            this.m_heightFogShadows = fog.shadows;
+            // Structural: the fog node's CSM input is wired at graph build
+            // time, and the ViewRenderManager reads the flag off its own
+            // config when it rebuilds the chain — mirror it there first, or
+            // the rebuild reproduces the same node.
+            const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
+            if (vrm != null) {
+                if (vrm.config.heightFog == null) {
+                    vrm.config.heightFog = { enabled: false };
+                }
+                vrm.config.heightFog.shadows = fog.shadows;
+                vrm.needsUpdate = true;
+            }
+        }
         if (typeof fog.inscatteringColor === "string") {
             this.m_heightFogInscatteringColor = parseThemeColor(
                 fog.inscatteringColor,
@@ -1220,8 +1285,14 @@ export class AtmosphereSystem {
         context.heightFogParams2.value.set(
             this.m_heightFogEndDistance,
             this.m_heightFogMaxOpacity,
-            this.m_heightFogDirectionalExponent,
+            this.m_heightFogPhaseG,
             this.m_heightFogDirectionalStartDistance
+        );
+        context.heightFogParams3.value.set(
+            this.m_heightFogSkyDistance,
+            this.m_heightFogSkyLightInfluence,
+            0,
+            0
         );
         // uniform("vec3") values are Vector3s; Color carries r/g/b (no x/y/z),
         // so copy() would poison the uniform with NaN — write by components.
@@ -1235,5 +1306,118 @@ export class AtmosphereSystem {
             this.m_heightFogDirectionalColor.g,
             this.m_heightFogDirectionalColor.b
         );
+    }
+
+    /**
+     * Rebuild the CPU-side local fog volume instances from the theme
+     * (`atmosphere.localFogVolumes`) — the port of UE's
+     * `GetLocalFogVolumeViewSortingData` preparation: drop volumes whose
+     * extinctions are both non-positive, apply UE's packing guards
+     * (`SafeFallOff = max(falloff, 1) × 0.01`, radius, phase clamp) and build
+     * the ECEF → unit-sphere transform. Downstream everything is a uniform
+     * write; the empty ↔ non-empty transition is the only structural change
+     * (reconciled by {@link applyAtmosphereEnabled}).
+     */
+    private updateLocalFogVolumes(volumes?: LocalFogVolumeConfig[]): void {
+        if (volumes === undefined) return;
+        const instances: LocalFogVolumeInstance[] = [];
+        const projection = this.mapView?.projection;
+        if (projection != null && projection.type === ProjectionType.Spherical) {
+            const albedoFallback = new THREE.Color(0xffffff);
+            const emissiveFallback = new THREE.Color(0x000000);
+            for (const volume of volumes) {
+                if (volume == null || volume.center == null) continue;
+                const { longitude, latitude, altitude } = volume.center;
+                if (!Number.isFinite(longitude) || !Number.isFinite(latitude)) continue;
+
+                // UE: "this volume will never be visible".
+                const radialFogDensity = finiteOr(volume.radialFogDensity, 0.002, 0);
+                const heightFogDensity = finiteOr(volume.heightFogDensity, 0.001, 0);
+                if (radialFogDensity <= 0 && heightFogDensity <= 0) continue;
+
+                // UE's uniform scale is never allowed to collapse.
+                const radius = Math.max(finiteOr(volume.radius, 100), 1e-3);
+                const center = projection.projectPoint(
+                    {
+                        longitude,
+                        latitude,
+                        altitude: Number.isFinite(altitude) ? (altitude as number) : 0
+                    },
+                    new THREE.Vector3()
+                ) as THREE.Vector3;
+
+                // Local ENU frame: the volume's local Z is the height-fog
+                // "up", so the default orientation gives a level fog layer on
+                // any point of the globe (not one aligned with the ECEF Z).
+                const normal = projection.surfaceNormal(center);
+                const up = new THREE.Vector3(normal.x, normal.y, normal.z);
+                if (up.lengthSq() < 1e-12) {
+                    up.copy(center);
+                }
+                up.normalize();
+                const east = new THREE.Vector3(0, 0, 1).cross(up);
+                if (east.lengthSq() < 1e-12) {
+                    // Poles: any east works; pick the component of +X.
+                    east.set(1, 0, 0).addScaledVector(up, -up.x);
+                }
+                east.normalize();
+                const north = new THREE.Vector3().crossVectors(up, east).normalize();
+
+                // Optional [heading, pitch, roll] rotation (degrees), applied
+                // in that order to the local ENU basis.
+                const rotationValues = Array.isArray(volume.rotation) ? volume.rotation : [0, 0, 0];
+                const heading = THREE.MathUtils.degToRad(finiteOr(rotationValues[0], 0));
+                const pitch = THREE.MathUtils.degToRad(finiteOr(rotationValues[1], 0));
+                const roll = THREE.MathUtils.degToRad(finiteOr(rotationValues[2], 0));
+                const rotation = new THREE.Quaternion();
+                if (heading !== 0 || pitch !== 0 || roll !== 0) {
+                    rotation
+                        .setFromAxisAngle(up, -heading)
+                        .multiply(new THREE.Quaternion().setFromAxisAngle(east, pitch))
+                        .multiply(new THREE.Quaternion().setFromAxisAngle(north, roll));
+                }
+
+                // UE `PreTranslatedInvTransform` = inverse(RotationScale):
+                // columns are the local axes scaled by the sphere radius.
+                const xAxis = east.clone().applyQuaternion(rotation).multiplyScalar(radius);
+                const yAxis = north.clone().applyQuaternion(rotation).multiplyScalar(radius);
+                const zAxis = up.clone().applyQuaternion(rotation).multiplyScalar(radius);
+                const invTransform = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis).invert();
+
+                const albedoColor =
+                    typeof volume.fogAlbedo === "string"
+                        ? parseThemeColor(volume.fogAlbedo, albedoFallback)
+                        : albedoFallback;
+                const emissiveColor =
+                    typeof volume.fogEmissive === "string"
+                        ? parseThemeColor(volume.fogEmissive, emissiveFallback)
+                        : emissiveFallback;
+
+                instances.push({
+                    centerECEF: center,
+                    invTransform,
+                    radialFogDensity,
+                    heightFogDensity,
+                    // UE's packing guard, "to avoid artifact when the camera is
+                    // looking toward the horizon at the level of the offset".
+                    safeFalloff: Math.max(finiteOr(volume.heightFogFalloff, 1000), 1) * 0.01,
+                    heightFogOffset: finiteOr(volume.heightFogOffset, 0),
+                    startDistance: finiteOr(volume.startDistance, 0, 0),
+                    radius,
+                    phaseG: THREE.MathUtils.clamp(finiteOr(volume.phaseG, 0.2), 0, 0.99),
+                    sortPriority: THREE.MathUtils.clamp(
+                        Math.round(finiteOr(volume.sortPriority, 0)),
+                        -127,
+                        127
+                    ),
+                    albedo: new THREE.Vector3(albedoColor.r, albedoColor.g, albedoColor.b),
+                    emissive: new THREE.Vector3(emissiveColor.r, emissiveColor.g, emissiveColor.b)
+                });
+            }
+        }
+        this.m_localFogVolumeInstances = instances;
+        if (this.m_atmosphereContext != null) {
+            this.m_atmosphereContext.localFogVolumeInstances = instances;
+        }
     }
 }

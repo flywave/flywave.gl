@@ -775,7 +775,12 @@ export interface MapViewOptions extends TextElementsRendererOptions, Partial<Loo
     minGeometryHeight?: number;
 
     /**
-     * Options for the atmosphere system
+     * Options for the atmosphere system (including `heightFog`).
+     *
+     * Applied as the base layer under the theme's `atmosphere` section: the
+     * theme overrides these values per key (recursively for nested sections
+     * such as `heightFog`), matching the convention that the theme is
+     * authoritative over constructor options.
      */
     atmosphereOptions?: AtmosphereThemeConfig;
 

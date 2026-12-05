@@ -296,6 +296,308 @@ export interface StylePriority {
 }
 
 /**
+ * Analytic exponential height fog (`HeightFogConfig`), ported from
+ * UnrealEngine's ExponentialHeightFog: a density field
+ * `density · exp(−falloff · (height − fogHeight))` integrated analytically
+ * along the view ray, plus a directional inscattering lobe around the sun.
+ * Distances are meters; the fog lives over tens-of-km scales at most.
+ *
+ * Every parameter is uniform-fed — slider edits apply on the next frame
+ * without a pipeline rebuild. Toggling `enabled` is structural (one
+ * pipeline rebuild).
+ */
+export interface HeightFogConfig {
+    /**
+     * Enable the height fog pass. It renders after the aerial perspective
+     * and before lens flare / bloom.
+     *
+     * @default false
+     */
+    enabled?: boolean;
+
+    /**
+     * Fog density at `height`, per meter along the view ray. 0 disables the
+     * fog optically even when `enabled`.
+     *
+     * Range: `[0, 1]`. As a reference point, `0.0006` gives roughly 50%
+     * transmittance over ~1 km of horizontal ray at the fog height.
+     *
+     * @default 0.0006
+     */
+    density?: number;
+
+    /**
+     * Height (m above the ellipsoid surface) where the density equals
+     * `density`. The engine evaluates heights radially from the surface point
+     * below the camera, which is exact enough for the ranges fog lives over.
+     *
+     * @default 20
+     */
+    height?: number;
+
+    /**
+     * Height falloff, per meter: how quickly density thins above `height`
+     * (`0.02` ≈ scale height of 50 m).
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0.02
+     */
+    falloff?: number;
+
+    /**
+     * Distance (m) where the fog starts. `0` fogs from the camera.
+     *
+     * @default 0
+     */
+    startDistance?: number;
+
+    /**
+     * Maximum fog opacity, `1` = fully opaque fog allowed, `0.7` caps the
+     * fog at 70% coverage (scene keeps 30% visibility).
+     *
+     * Range: `[0, 1]`.
+     *
+     * @default 1
+     */
+    maxOpacity?: number;
+
+    /**
+     * Fog inscattering color, `"#rgb"`, `"#rgba"`, `"#rrggbb"` or
+     * `"#rrggbbaa"`. Converted into the renderer's linear working space.
+     *
+     * @default "#a8b8c8"
+     */
+    inscatteringColor?: string;
+
+    /**
+     * Directional inscattering color — the sun-facing glow inside the fog.
+     * Multiplied by a HenyeyGreenstein phase lobe around the sun direction.
+     *
+     * @default "#fff0dd"
+     */
+    directionalInscatteringColor?: string;
+
+    /**
+     * HenyeyGreenstein anisotropy of the directional inscattering lobe: `0` is
+     * uniform, values approaching `1` concentrate the glow into the sun
+     * direction (forward scattering — the "fog lit from behind" look). The
+     * default matches UnrealEngine's volumetric fog phase (`0.7`), which its
+     * matching-exponential-fog mode shares.
+     *
+     * Range: `[0, 1)`.
+     *
+     * @default 0.7
+     */
+    phaseG?: number;
+
+    /**
+     * Distance (m) where the directional inscattering starts accumulating.
+     *
+     * Unused: the directional lobe uses UE's `PROJECT_EXPFOG_MATCHES_VFOG`
+     * path (`HenyeyGreensteinPhase`), which forces the directional start
+     * distance to 0 (`DirectionalInscatteringStartDistance = 0.0` in
+     * HeightFogCommon.ush). Kept for theme compatibility.
+     *
+     * @default 1000
+     */
+    directionalInscatteringStartDistance?: number;
+
+    /**
+     * Shadow-carved fog: shadow-map samples along the view ray (stratified by
+     * fog density) darken the directional inscattering where buildings and
+     * trees block the sun — light shafts through the fog. With nothing in
+     * shadow the result equals the closed-form integral. Toggling it rebuilds
+     * the pipeline once.
+     *
+     * @default true
+     */
+    shadows?: boolean;
+
+    /**
+     * Distance (m) sky pixels integrate the fog over, blending the horizon
+     * into the fog layer. Shorter distances leave more sky visible through
+     * the fog; the exponential falloff keeps tall sky angles clear either way.
+     *
+     * Range: `[1000, +∞)`.
+     *
+     * @default 50000
+     */
+    skyDistance?: number;
+
+    /**
+     * How much the sky and the sun light the fog's colors, `0..1`. At `1` the
+     * inscattering colors act as scattering albedos: the ambient term takes
+     * the sky radiance behind the receiver (warm toward a setting sun, cool
+     * away from it, dark at night) and the directional term takes the sun
+     * illuminance (the sun's transmitted color, fading below the horizon). At
+     * `0` the colors are used as they are.
+     *
+     * Range: `[0, 1]`.
+     *
+     * @default 1
+     */
+    skyLightInfluence?: number;
+}
+
+/**
+ * A local fog volume — the port of UnrealEngine's `ALocalFogVolume` /
+ * `ULocalFogVolumeComponent` (`LocalFogVolumeCommon.ush`). A sphere placed in
+ * the world carries its own fog: a radial density `D · (1 − d²/r²)` and a
+ * local exponential height layer `D · exp(−falloff · z)` on top, both
+ * integrated analytically along the view ray (no raymarching, no render
+ * target). Unlike the global height fog this is a bounded medium: fog banks
+ * in valleys, mist around a lake, smoke plumes.
+ *
+ * Units follow the UE shader as ported: extinctions are per meter of the
+ * volume (UE's `Transmittance = exp(-OpticalDepth × UniformScale ×
+ * CENTIMETER_TO_METER)` reduces to the physical meter path), `radius` is the
+ * uniform scale of the (initially unit) sphere.
+ *
+ * All parameters are uniform-fed: editing any field applies on the next frame
+ * without a pipeline rebuild. Adding the first volume or removing the last
+ * one is structural (one pipeline rebuild).
+ */
+export interface LocalFogVolumeConfig {
+    /**
+     * Geographic center of the volume. `altitude` is the ellipsoidal height in
+     * meters (the engine's geographic convention).
+     */
+    center: {
+        longitude: number;
+        latitude: number;
+        altitude?: number;
+    };
+
+    /**
+     * Radius (m) of the spherical volume — UE's uniform scale. The volume is
+     * a unit sphere scaled uniformly; non-uniform scaling is unsupported
+     * (same restriction as the UE component).
+     *
+     * @default 100
+     */
+    radius?: number;
+
+    /**
+     * Orientation of the volume as `[heading, pitch, roll]` degrees. The
+     * volume's local Z axis is the height-fog "up"; the default (all zeros)
+     * aligns it with the local ENU frame (east, north, up) at `center`, so a
+     * sphere on a hillside gets a level fog layer rather than one aligned
+     * with the ECEF axis. Rotating it tilts the height gradient (fog hugging
+     * a slope).
+     *
+     * Range: heading/pitch/roll in degrees, any value.
+     *
+     * @default [0, 0, 0]
+     */
+    rotation?: [number, number, number];
+
+    /**
+     * Radial fog extinction at the sphere center, per meter (UE
+     * `RadialFogExtinction`). The density falls off as `1 − d²/r²` toward the
+     * sphere edge, which gives the volume its soft boundary.
+     *
+     * UE combines the two density terms by their opacity product
+     * (`T = 1 − (1−TR)(1−TH)`, LocalFogVolumeCommon.ush), so a non-zero height
+     * density needs a non-zero radial density to be visible, and vice versa —
+     * a volume with only one of the two terms renders nothing. Both defaults
+     * are therefore non-zero.
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0.002
+     */
+    radialFogDensity?: number;
+
+    /**
+     * Height-fog extinction at the volume's local `heightFogOffset`, per
+     * meter (UE `HeightFogExtinction`). This layer is multiplied with the
+     * radial coverage (see {@link radialFogDensity}): it shapes the fog body
+     * inside the sphere, it cannot produce a volume on its own.
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0.001
+     */
+    heightFogDensity?: number;
+
+    /**
+     * Height falloff of the local layer (UE `HeightFogFalloff` UI value).
+     * The shader works in unit-sphere space: the effective falloff is
+     * `max(value, 1) × 0.01`, UE's own guard ("avoid artifact when the camera
+     * is looking toward the horizon at the level of the offset"). UI values of
+     * 500–2500 (unit-space 5–25) are the documented working range.
+     *
+     * Range: `[1, +∞)` effectively; smaller values behave as `1`.
+     *
+     * @default 1000
+     */
+    heightFogFalloff?: number;
+
+    /**
+     * Offset of the height layer's reference plane from the sphere center,
+     * in unit-sphere coordinates (UE `HeightFogOffset`; the UE documentation
+     * uses values around -0.12 … 0.12). Positive values raise the layer.
+     *
+     * Range: `[-1, 1]` in practice.
+     *
+     * @default 0
+     */
+    heightFogOffset?: number;
+
+    /**
+     * Distance (m) from the camera where the volume starts being visible
+     * (UE `FogStartDistance`). The engine keeps UE's global floor: the value
+     * is raised to `max(10, startDistance)` (the default of
+     * `r.LocalFogVolume.GlobalStartDistance`, 1000 cm).
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0
+     */
+    startDistance?: number;
+
+    /**
+     * Scattering albedo of the medium, `"#rgb"`, `"#rgba"`, `"#rrggbb"` or
+     * `"#rrggbbaa"`. Multiplies the lit inscattering (sun + sky), so the
+     * volume takes the light's color and level.
+     *
+     * @default "#ffffff"
+     */
+    fogAlbedo?: string;
+
+    /**
+     * Emissive color of the medium. Added after the albedo term and scaled by
+     * the volume's coverage, so it follows the density variation (UE
+     * `FogEmissive`).
+     *
+     * @default "#000000"
+     */
+    fogEmissive?: string;
+
+    /**
+     * HenyeyGreenstein anisotropy of the inscattering: `0` is uniform, values
+     * approaching `1` concentrate the glow toward the light (a fog bank
+     * backlit by the sun). The UE component's default is `0.2`.
+     *
+     * Range: `[0, 1)`.
+     *
+     * @default 0.2
+     */
+    phaseG?: number;
+
+    /**
+     * Blend priority (UE `FogSortPriority`, `[-127, 127]`). Volumes are
+     * composited back to front: lower values sort farther away, so a volume
+     * with a lower priority sits behind one with a higher priority regardless
+     * of distance.
+     *
+     * @default 0
+     */
+    sortPriority?: number;
+}
+
+/**
  * Atmosphere, clouds, and celestial body configuration.
  *
  * @remarks
@@ -423,6 +725,21 @@ export interface AtmosphereThemeConfig {
     sunShadowMaxDistance?: number;
 
     /**
+     * Multiplier on the adaptive per-cascade receiver normal bias of the sun
+     * shadows.
+     *
+     * The engine derives the bias every frame from each cascade's shadow texel
+     * size and the sun elevation (`texelWorldSize / tan(elevation)`, clamped
+     * to `[0.02, 15]` m), following the two scaling dimensions UnrealEngine
+     * applies to its CSM depth bias. This field scales the derived value,
+     * e.g. `2` doubles it to trade tighter shadow contact for acne headroom.
+     * Values `<= 0` are ignored.
+     *
+     * @default 1
+     */
+    sunShadowNormalBiasScale?: number;
+
+    /**
      * Cloud rendering configuration.
      *
      * - `true` — enable clouds with default settings.
@@ -452,6 +769,29 @@ export interface AtmosphereThemeConfig {
      * Only takes effect when `enabled` is `true`.
      */
     aerialPerspective?: boolean | AerialPerspectiveConfig;
+
+    /**
+     * Analytic exponential height fog: a ground-level density layer integrated
+     * analytically along the view ray, with a sun-facing inscattering glow.
+     * Rendered after the aerial perspective and before lens flare / bloom;
+     * see the `HeightFogConfig` fields below for every knob.
+     *
+     * @default false (off until enabled)
+     */
+    heightFog?: HeightFogConfig;
+
+    /**
+     * Local fog volumes: bounded spherical fog volumes placed in the world,
+     * each with its own radial and local height density (UE `ALocalFogVolume`
+     * port, see {@link LocalFogVolumeConfig}). Rendered after the height fog
+     * and before lens flare / bloom, composited back to front.
+     *
+     * The array replaces the previous one wholesale (same merge rule as other
+     * array theme fields). An empty/omitted array turns the pass off.
+     *
+     * @default [] (off)
+     */
+    localFogVolumes?: LocalFogVolumeConfig[];
 
     /**
      * Whether to render the ground/atmosphere intersection band (the horizon

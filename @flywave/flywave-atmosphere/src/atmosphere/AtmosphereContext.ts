@@ -8,6 +8,7 @@ import {
     type RenderTarget,
     type Texture,
     Matrix4,
+    type Node,
     NodeBuilder,
     Vector2,
     Vector3
@@ -20,6 +21,43 @@ import { AtmosphereLUTNode } from "./AtmosphereLUTNode";
 import { AtmosphereParameters } from "./AtmosphereParameters";
 
 const vectorScratch = /*#__PURE__*/ new Vector3();
+
+/**
+ * One local fog volume, prepared by AtmosphereSystem from
+ * `atmosphere.localFogVolumes` — the CPU-side counterpart of UE's
+ * `FLocalFogVolumeGPUInstanceData` (`LocalFogVolumeCommon.ush`). All positions
+ * are ECEF meters; the shader moves the view ray into the volume's unit-sphere
+ * space with `invTransform` around `centerECEF`.
+ */
+export interface LocalFogVolumeInstance {
+    /** Volume center, ECEF meters. */
+    centerECEF: Vector3;
+    /**
+     * Inverse of the rotation × uniform-scale matrix (translation-free), the
+     * port of UE's `PreTranslatedInvTransform`.
+     */
+    invTransform: Matrix4;
+    /** Extinction at the center, per meter (UE `RadialFogExtinction`). */
+    radialFogDensity: number;
+    /** Local height-layer extinction, per meter (UE `HeightFogExtinction`). */
+    heightFogDensity: number;
+    /** UE `SafeFallOff`: `max(heightFogFalloff, 1) × 0.01`, unit-sphere space. */
+    safeFalloff: number;
+    /** Height-layer reference plane, unit-sphere coordinates. */
+    heightFogOffset: number;
+    /** Near exclusion distance, meters (combined with UE's 10 m global floor). */
+    startDistance: number;
+    /** Sphere radius, meters (UE `UniformScale`). */
+    radius: number;
+    /** HenyeyGreenstein phase G. */
+    phaseG: number;
+    /** UE `FogSortPriority` (int8 range). */
+    sortPriority: number;
+    /** Scene-linear scattering albedo. */
+    albedo: Vector3;
+    /** Scene-linear emissive color. */
+    emissive: Vector3;
+}
 
 export class AtmosphereContext extends AtmosphereContextBase {
     lutNode: AtmosphereLUTNode;
@@ -255,6 +293,46 @@ export class AtmosphereContext extends AtmosphereContextBase {
     showGround = true;
     accurateShadowScattering = true;
     raymarchScattering = true;
+
+    // Analytic exponential height fog (UE `HeightFogCommon` port). Distances in
+    // meters, evaluated in the ECEF frame; colors are in the pre-tonemap
+    // working space of the node graph. `heightFogParams` = (density [1/m],
+    // falloff [1/m], fog height [m above the ellipsoid surface at the camera
+    // sub-point], start distance [m, 0 = from the camera]); `heightFogParams2`
+    // = (end distance [m, 0 = off], max opacity [0..1], HenyeyGreenstein phase
+    // g [0..1), directional start distance [m]); `heightFogParams3` = (sky
+    // distance [m] — the range sky pixels integrate the fog over, so the
+    // horizon fades into the fog instead of shearing against it —, sky light
+    // influence [0..1] — 1: the fog colors are scattering albedos over the sky
+    // radiance and the sun illuminance, 0: raw colors). Zero density keeps
+    // every term inert, so the uniforms can sit in the context unused.
+    heightFogParams: any = uniform("vec4").setGroup(renderGroup).setName("heightFogParams");
+
+    heightFogParams2: any = uniform("vec4").setGroup(renderGroup).setName("heightFogParams2");
+
+    heightFogParams3: any = uniform("vec4").setGroup(renderGroup).setName("heightFogParams3");
+
+    heightFogInscattering: any = uniform("vec3")
+        .setGroup(renderGroup)
+        .setName("heightFogInscattering");
+
+    heightFogDirectional: any = uniform("vec3")
+        .setGroup(renderGroup)
+        .setName("heightFogDirectional");
+
+    /**
+     * Live local fog volumes (theme `atmosphere.localFogVolumes`), prepared by
+     * AtmosphereSystem in ECEF meters. Empty keeps the pass out of the graph.
+     */
+    localFogVolumeInstances: LocalFogVolumeInstance[] = [];
+
+    /**
+     * The sun light's `directIntensity` uniform, set by whoever creates the
+     * light: the sky-lit fog multiplies its sun shafts by it, so
+     * `atmosphere.sunIntensity` moves the scene and the fog together. `null`
+     * means physical (1).
+     */
+    sunDirectIntensity: Node<"float"> | null = null;
 
     // Cloud shadow state. Populated by CloudRenderNode.updateBefore() each frame.
     // Consumed by AtmosphereLightNode.setupDirect() to attenuate direct sun light.

@@ -111,6 +111,31 @@ export interface ICloudsConfig {
     enabled: boolean;
 }
 
+/**
+ * Analytic exponential height fog (theme `atmosphere.heightFog`). The
+ * `enabled` flag is the only required structural knob — the node is absent
+ * from the graph when off. Every visual parameter (density, falloff, fog
+ * height, inscattering colors…) lives in per-context uniforms fed by
+ * `AtmosphereSystem` from the theme, so slider edits never rebuild the
+ * pipeline; `shadows` rewires the node's CSM input, so toggling it rebuilds.
+ */
+export interface IHeightFogConfig {
+    enabled: boolean;
+    /** Shadow-carved fog (CSM sample at the ray midpoint). @default true */
+    shadows?: boolean;
+}
+
+/**
+ * Local fog volumes (theme `atmosphere.localFogVolumes`, UE
+ * `ALocalFogVolume` port). `enabled` is the only structural knob — the node
+ * is absent from the graph when off. The instance data (transforms, densities,
+ * colors) lives in per-context uniforms fed by `AtmosphereSystem`, so every
+ * parameter edit applies on the next frame without a rebuild.
+ */
+export interface ILocalFogVolumesConfig {
+    enabled: boolean;
+}
+
 export type ToneMappingMode =
     | "none"
     | "linear"
@@ -239,6 +264,8 @@ export interface IViewRenderConfig {
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;
+    heightFog: IHeightFogConfig;
+    localFogVolumes: ILocalFogVolumesConfig;
     lensFlare: ILensFlareConfig;
     toneMappingMode: ToneMappingMode;
     antialiasing: AntialiasingMode;

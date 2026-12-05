@@ -62,6 +62,7 @@ export {
 export {
     AtmosphereContext,
     getAtmosphereContext,
+    type LocalFogVolumeInstance,
     registerAtmosphereContext,
     type AtmosphereContextNode
 } from "./atmosphere/AtmosphereContext";
@@ -107,6 +108,14 @@ export {
     aerialPerspective,
     aerialPerspectiveBackdrop
 } from "./atmosphere/AerialPerspectiveNode";
+export { HeightFogNode, heightFog } from "./atmosphere/HeightFogTsl";
+export {
+    LocalFogVolumesNode,
+    localFogVolumes,
+    LOCAL_FOG_VOLUME_MAX,
+    orderLocalFogVolumes,
+    refreshLocalFogVolumeUniforms
+} from "./atmosphere/LocalFogVolumesTsl";
 export { SunNode } from "./atmosphere/SunNode";
 export { MoonNode } from "./atmosphere/MoonNode";
 export { StarsNode } from "./atmosphere/StarsNode";

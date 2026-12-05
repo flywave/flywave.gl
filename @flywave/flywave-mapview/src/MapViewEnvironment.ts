@@ -41,6 +41,44 @@ export type MapViewEnvironmentOptions = Pick<
     MapViewOptions,
     "addBackgroundDatasource" | "backgroundTilingScheme" | "atmosphereOptions"
 >;
+
+const isPlainObject = (value: unknown): value is Record<string, unknown> =>
+    typeof value === "object" && value !== null && !Array.isArray(value);
+
+/**
+ * Layers `MapViewOptions.atmosphereOptions` under the theme's `atmosphere`
+ * section: the constructor options are the base, the theme overrides them per
+ * key (recursively for nested sections such as `heightFog`), matching the
+ * convention that the theme is authoritative over constructor options.
+ * `undefined` override values keep the base; arrays and primitives replace.
+ */
+export function mergeAtmosphereThemeConfig(
+    base?: AtmosphereThemeConfig,
+    override?: AtmosphereThemeConfig
+): AtmosphereThemeConfig | undefined {
+    if (base == null) {
+        return override;
+    }
+    if (override == null) {
+        return base;
+    }
+    const merged: Record<string, unknown> = { ...base };
+    for (const key of Object.keys(override)) {
+        const overrideValue = (override as Record<string, unknown>)[key];
+        if (overrideValue === undefined) {
+            continue;
+        }
+        const baseValue = (base as Record<string, unknown>)[key];
+        merged[key] =
+            isPlainObject(baseValue) && isPlainObject(overrideValue)
+                ? mergeAtmosphereThemeConfig(
+                      baseValue as AtmosphereThemeConfig,
+                      overrideValue as AtmosphereThemeConfig
+                  )
+                : overrideValue;
+    }
+    return merged as AtmosphereThemeConfig;
+}
 /**
  * Class handling the Scene Environment, like fog, sky, background datasource, clearColor etc
  *  for MapView
@@ -52,8 +90,11 @@ export class MapViewEnvironment {
     private m_createdLights?: THREE.Light[];
     private m_overlayCreatedLights?: THREE.Light[];
     private readonly m_backgroundDataSource?: BackgroundDataSource;
+    /** `MapViewOptions.atmosphereOptions`, the base layer under the theme. */
+    private readonly m_atmosphereOptions?: AtmosphereThemeConfig;
 
     constructor(private readonly m_mapView: MapView, options: MapViewEnvironmentOptions) {
+        this.m_atmosphereOptions = options.atmosphereOptions;
         this.m_fog = new MapViewFog(this.m_mapView.scene);
         this.m_atmosphere = new AtmosphereSystem(this.m_mapView);
         if (options.addBackgroundDatasource !== false) {
@@ -132,7 +173,9 @@ export class MapViewEnvironment {
     }
 
     updateAtmosphere(options?: AtmosphereThemeConfig) {
-        this.m_atmosphere?.updateOptions(options);
+        this.m_atmosphere?.updateOptions(
+            mergeAtmosphereThemeConfig(this.m_atmosphereOptions, options)
+        );
     }
 
     updateToneMapping(exposure?: number, mode?: ToneMappingMode) {
