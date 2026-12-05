@@ -29,6 +29,20 @@ export class NaniteMesh extends Mesh<BufferGeometry, Material | Material[]> {
     /** Shared decoded resource; never owned by the instance. */
     readonly asset: NaniteAsset;
 
+    /**
+     * UE PRIMITIVE_SCENE_DATA_FLAG_EVALUATE_WORLD_POSITION_OFFSET：本实例是否对资产上挂的 WPO 材质图
+     * 求值（资产没有 WPO 时无意义）。默认关闭。开启时实例包围球按 MaxWPOExtent 外扩（UE 实例的
+     * LocalBoundsExtent 在 CPU 侧已含 WPO 范围）。
+     */
+    worldPositionOffset = false;
+
+    /**
+     * UE InstanceWPODisableDistance（米）：实例包围盒中心到剔除视图原点（主相机）的距离超过它的实例
+     * 不再求值 WPO（PRIMITIVE_SCENE_DATA_FLAG_WPO_DISABLE_DISTANCE，NaniteCullingCommon.ush:501-503）；
+     * 0 = 不按距离关闭。
+     */
+    worldPositionOffsetDisableDistance = 0;
+
     constructor(asset: NaniteAsset) {
         super(new BufferGeometry(), []);
         this.asset = asset;

@@ -10,13 +10,15 @@
  * adding/removing an anchor is the only lifecycle operation needed.
  */
 
-import { Matrix4, Vector2, Vector3 } from "three/webgpu";
+import { type Camera, type Frustum, type Object3D, type WebGPURenderer, Vector2, Vector3 } from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
+import { mirrorClusterDecision, type MirrorView } from "./NaniteCullingRules";
 import { NaniteSoftwareRaster } from "./NaniteSoftwareRaster";
-import type { OcclusionSource } from "./NaniteCutPipeline";
+import type { GpuCutPipeline, OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteAsset } from "./NaniteLoader";
+import type { NaniteWpoDefinition } from "./NaniteWorldPositionOffset";
 
 export interface NaniteFrameState {
     renderer: WebGPURenderer;
@@ -35,6 +37,14 @@ export interface NaniteRenderBackend {
     hardwareRasterEdgePx?: number;
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
     errorTargetPx?: number;
+    /** r.Shadow.NaniteLODBias（默认 1.0）：阴影视图的目标屏幕误差 = 主视图目标 × 2^bias */
+    shadowLodBias?: number;
+    /** 全部割管线（CPU 镜像割从这里取与 GPU 割同一份实例表输入） */
+    readonly pipelines?: readonly GpuCutPipeline[];
+    /** 阴影视图的割管线（UE 阴影 pass 同样产生流式请求：CullingConfig.bUpdateStreaming） */
+    readonly shadowPipelines?: readonly GpuCutPipeline[];
+    /** 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset）；实例级开关在 NaniteMesh 上 */
+    setWorldPositionOffset?(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void;
     dispose(): void;
 }
 
@@ -63,8 +73,6 @@ export class NaniteSystem {
     /** CPU 镜像割的运行间隔（帧）与页陈旧阈值。 */
     private static readonly MIRROR_INTERVAL = 30;
     private static readonly PAGE_STALE_FRAMES = 90;
-    private readonly m_scratchMat = new Matrix4();
-    private readonly m_scratchCam = new Vector3();
     private readonly m_scratchSize = new Vector2();
     /** 预算超限告警的边沿标记：越界时告警一次，回到界内复位（不逐帧刷屏） */
     private m_budgetBreached = false;
@@ -137,12 +145,30 @@ export class NaniteSystem {
     }
     private m_errorTargetPx = 1;
 
+    /** r.Shadow.NaniteLODBias（转发给 backend；默认 1.0） */
+    get shadowLodBias(): number {
+        return this.m_backend?.shadowLodBias ?? 1;
+    }
+    set shadowLodBias(value: number) {
+        if (this.m_backend) {
+            this.m_backend.shadowLodBias = value;
+        }
+    }
+
     attachBackend(backend: NaniteRenderBackend): void {
         if (this.m_backend && this.m_backend !== backend) {
             this.m_backend.dispose();
         }
         this.m_backend = backend;
         backend.setOcclusionSource?.(this.m_occlusion);
+    }
+
+    /**
+     * 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset，NaniteWorldPositionOffset.ts）。
+     * 实例是否求值 / 是否按距离关闭由各 NaniteMesh 的 worldPositionOffset / worldPositionOffsetDisableDistance 决定。
+     */
+    setWorldPositionOffset(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void {
+        this.m_backend?.setWorldPositionOffset?.(asset, definition);
     }
 
     /** Last frame's scene depth; null disables HZB occlusion culling. */
@@ -370,57 +396,74 @@ export class NaniteSystem {
      * ②wantedPages（未加载但遍历可达的页 → 流式优先序）。粗粒度近似：同资产
      * 多实例取最大缩放合并成一次割。
      */
-    private mirrorCuts(instances: NaniteMesh[], frame: NaniteFrameState): void {
-        const byAsset = new Map<NaniteAsset, NaniteMesh[]>();
-        for (const mesh of instances) {
-            const list = byAsset.get(mesh.asset);
-            if (list) {
-                list.push(mesh);
-            } else {
-                byAsset.set(mesh.asset, [mesh]);
-            }
+    /**
+     * CPU 镜像割 = UE 流式需求的发现（RequestPageRange：NaniteClusterCulling.usf:581，可见的叶节点
+     * 在剔除遍历里顺手登记页请求）。UE 里它和剔除是同一趟遍历、同一份 NaniteView；本仓剔除在
+     * GPU 上，流式调度在 CPU 上，所以按管线用【割内核本帧实际消费的实例表】（相机在原点、
+     * RTE 模型矩阵、k / target / 实例缩放）重放同一套判定（NaniteCullingRules.mirrorClusterDecision）。
+     * 不得从 mesh.matrixWorld / camera.matrixWorld 自己重算——那是 ECEF / 重基两套原点。
+     */
+    private mirrorCuts(instances: NaniteMesh[], _frame: NaniteFrameState): void {
+        const backend = this.m_backend;
+        const pipelines = backend?.pipelines;
+        if (!backend || !pipelines) {
+            return;
         }
-        for (const [asset, meshes] of byAsset) {
+        // UE CullingConfig.bUpdateStreaming（r.Shadow.NaniteUpdateStreaming 默认 1）：阴影 pass 的
+        // 剔除遍历同样登记页请求——阴影视图割管线的实例表一并进镜像割
+        const viewsOf = backend.shadowPipelines ? pipelines.concat(backend.shadowPipelines) : pipelines;
+        const byResource = new Map<GpuCutPipeline["resource"], GpuCutPipeline[]>();
+        for (const pipeline of viewsOf) {
+            let group = byResource.get(pipeline.resource);
+            if (!group) {
+                group = [];
+                byResource.set(pipeline.resource, group);
+            }
+            group.push(pipeline);
+        }
+        for (const [resource, group] of byResource) {
+            const asset = instances.find(mesh => mesh.asset.resource === resource)?.asset;
+            if (!asset) {
+                continue;
+            }
             const last = this.m_mirrorFrame.get(asset) ?? -1;
             if (this.m_frameIndex - last < NaniteSystem.MIRROR_INTERVAL) {
                 continue;
             }
-            this.m_mirrorFrame.set(asset, this.m_frameIndex);
-            const mesh = meshes[0];
-            const viewportHeight = this.viewportHeight(frame);
-            if (viewportHeight <= 0) {
+            const views: MirrorView[] = [];
+            for (const pipeline of group) {
+                const inputs = pipeline.cullInputs();
+                if (!inputs || inputs.count === 0) {
+                    continue;
+                }
+                const { viewForward, near } = inputs.view;
+                for (let i = 0; i < inputs.count; i++) {
+                    views.push({
+                        viewForward,
+                        nearPlane: near,
+                        minScale: inputs.minScale(i),
+                        maxScale: inputs.maxScale(i),
+                        model: inputs.model(i),
+                        kOverTarget: inputs.kOverTarget(i),
+                        ortho: inputs.view.ortho > 0.5
+                    });
+                }
+            }
+            if (views.length === 0) {
                 continue;
             }
-            let maxScale = 1;
-            for (const m of meshes) {
-                const e = m.matrixWorld.elements;
-                maxScale = Math.max(
-                    maxScale,
-                    Math.hypot(e[0], e[1], e[2]),
-                    Math.hypot(e[4], e[5], e[6]),
-                    Math.hypot(e[8], e[9], e[10])
-                );
-            }
-            const k =
-                (viewportHeight / (2 * Math.tan((((frame.camera as { fov?: number }).fov ?? 60) * Math.PI) / 360))) *
-                maxScale;
-            this.m_scratchCam.copy(frame.camera.position).applyMatrix4(this.m_scratchMat.copy(mesh.matrixWorld).invert());
-            this.runMirrorCut(asset, this.m_scratchCam, k, viewportHeight, this.m_errorTargetPx);
+            this.m_mirrorFrame.set(asset, this.m_frameIndex);
+            this.runMirrorCut(asset, views);
         }
     }
 
     /**
-     * 与 GPU 割同构的 CPU 遍历：簇可画 = 页已加载 ∧（errPx≤target ∨ 无生成组 ∨
-     * 组部分加载）；下探 = errPx>target ∧ 有生成组 ∧ 组有已加载子簇。未加载但
+     * 与 GPU 割同构的 CPU 遍历：簇可画 = 页已加载 ∧（够细 ∨ 无生成组 ∨
+     * 组部分加载）；下探 = 不够细 ∧ 有生成组 ∧ 组有已加载子簇。"够细" = UE
+     * SmallEnoughToDraw（与 GpuCutPipeline.screenError 同式）。未加载但
      * 可达 → wantedPages（流式按此优先）；可画 → selectedPages（LRU 回填）。
      */
-    private runMirrorCut(
-        asset: NaniteAsset,
-        camLocal: Vector3,
-        k: number,
-        viewportHeight: number,
-        errorTargetPx: number
-    ): void {
+    private runMirrorCut(asset: NaniteAsset, views: readonly MirrorView[]): void {
         const resource = asset.resource;
         const n = resource.clusterCount;
         const bitmap = resource.pageBitmap;
@@ -455,6 +498,11 @@ export class NaniteSystem {
         // 那是绘制状态；镜像割必须越过该前沿继续探测（否则没人申请未加载页，
         // 系统永久停在粗态）。因此：已加载簇按误差决定是否下探，未加载簇记入
         // wanted（需求）并刷新其 lastUsed（前沿即使用中，防页级 LRU 抖动）。
+        // 与 GpuCutPipeline 的遍历内核逐门对齐（UE HierarchyTraversal 两级门：组级
+        // ShouldVisitChildInternal → 簇级 SmallEnoughToDraw），判定在 NaniteCullingRules.mirrorClusterDecision。
+        // 逐实例求值：UE 每个 FNaniteView 对全部实例做 ProcessCluster，各实例按自己的缩放判定；
+        // 任一实例觉得不够细就要下探（各实例会画的页取并集）。此前合并成一次割
+        // （k 乘最大缩放、球面近似 errPx = err·k/dist）——与 GPU 割不同构，页请求会偏。
         while (stack.length > 0) {
             const c = stack.pop() as number;
             if (visited.has(c)) {
@@ -462,19 +510,28 @@ export class NaniteSystem {
             }
             visited.add(c);
             const page = pageOf(c);
-            const sphere = resource.clusterLodBounds(c);
-            const dx = sphere[0] - camLocal.x;
-            const dy = sphere[1] - camLocal.y;
-            const dz = sphere[2] - camLocal.z;
-            const distance = Math.max(Math.hypot(dx, dy, dz) - sphere[3], 1);
-            const errPx = (resource.clusterLodError(c) * k) / distance;
             const genGroup = resource.clusterGeneratingGroup(c);
             if (!loaded(c)) {
                 wanted.add(page);
                 pageLastUsed.set(page, this.m_frameIndex);
                 continue;
             }
-            if (errPx <= errorTargetPx || genGroup < 0) {
+            const consumer = resource.clusterConsumerGroup(c);
+            const decision = mirrorClusterDecision(
+                resource.clusterLodError(c),
+                resource.clusterLodBounds(c),
+                consumer,
+                consumer >= 0 ? resource.groupLodError(consumer) : 0,
+                consumer >= 0 ? resource.groupLodBounds(consumer) : null,
+                genGroup,
+                genGroup >= 0 && resident[genGroup] >= span[genGroup],
+                views
+            );
+            if (decision === "pruned") {
+                // 消费组够细 → GPU 侧父簇在割里，本簇及其子树都不画：不选中、不下探
+                continue;
+            }
+            if (decision === "drawn") {
                 // 真正解析：本簇即绘制内容，不再下探
                 selected.add(page);
                 pageLastUsed.set(page, this.m_frameIndex);
@@ -484,8 +541,6 @@ export class NaniteSystem {
             // 旧版无条件刷新导致粗页永远新鲜，页级 LRU 形同虚设（预算超限
             // 也 0 淘汰，长时观察实锤）。粗页仍是 selected（其它更近实例/更粗
             // 视角选它）时由 selected 分支统一刷新。
-            // 需要更细：下探。子簇未加载的记 wanted，GPU 侧由 unresolved 门控
-            // 画父簇渐进显示。
             const children = resource.groupChildren(genGroup);
             for (let i = 0; i < children.length; i++) {
                 const child = children[i] as number;
@@ -500,11 +555,86 @@ export class NaniteSystem {
         }
         asset.streamingOrder = [...wanted].sort((a, b) => a - b);
         this.m_lastSelected.set(asset, selected);
-        // 阴影不再消耗镜像割产出：阴影 = 主 pass 割集的间接绘制复用（批处理段
-        // castShadow），镜像割只保留流式需求信号（wanted/selected 页）。
     }
 
     private readonly m_lastSelected = new WeakMap<NaniteAsset, Set<number>>();
+
+    /**
+     * 单元测试用：按给定的实例视图跑一次镜像割，返回每个簇的判定（-1 = 未到达，
+     * 0 = pruned，1 = drawn，2 = descend）与选中/请求的页。不写流式状态（streamingOrder /
+     * lastUsed），只读页可用性。
+     */
+    runMirrorCutForTest(
+        asset: NaniteAsset,
+        views: readonly MirrorView[]
+    ): { decisions: Int8Array; selected: number[]; wanted: number[] } {
+        const resource = asset.resource;
+        const n = resource.clusterCount;
+        const bitmap = resource.pageBitmap;
+        const pageOf = (c: number): number => resource.clusterPageOf(c);
+        const loaded = (c: number): boolean => {
+            const page = pageOf(c);
+            return (bitmap[page >>> 5] & (1 << (page & 31))) !== 0;
+        };
+        const groups = resource.groupCount;
+        const resident = new Uint32Array(groups);
+        const span = new Uint32Array(groups);
+        for (let c = 0; c < n; c++) {
+            const consumer = resource.clusterConsumerGroup(c);
+            if (consumer >= 0) {
+                span[consumer] += 1;
+                if (loaded(c)) {
+                    resident[consumer] += 1;
+                }
+            }
+        }
+        const decisions = new Int8Array(n).fill(-1);
+        const selected = new Set<number>();
+        const wanted = new Set<number>();
+        const visited = new Set<number>();
+        const stack: number[] = resource.rootClusters.slice();
+        while (stack.length > 0) {
+            const c = stack.pop() as number;
+            if (visited.has(c)) {
+                continue;
+            }
+            visited.add(c);
+            const page = pageOf(c);
+            const genGroup = resource.clusterGeneratingGroup(c);
+            if (!loaded(c)) {
+                wanted.add(page);
+                decisions[c] = 1;
+                continue;
+            }
+            const consumer = resource.clusterConsumerGroup(c);
+            const decision = mirrorClusterDecision(
+                resource.clusterLodError(c),
+                resource.clusterLodBounds(c),
+                consumer,
+                consumer >= 0 ? resource.groupLodError(consumer) : 0,
+                consumer >= 0 ? resource.groupLodBounds(consumer) : null,
+                genGroup,
+                genGroup >= 0 && resident[genGroup] >= span[genGroup],
+                views
+            );
+            decisions[c] = decision === "pruned" ? 0 : decision === "drawn" ? 1 : 2;
+            if (decision === "pruned") {
+                continue;
+            }
+            if (decision === "drawn") {
+                selected.add(page);
+                continue;
+            }
+            const children = resource.groupChildren(genGroup);
+            for (let i = 0; i < children.length; i++) {
+                const child = children[i] as number;
+                if (!visited.has(child)) {
+                    stack.push(child);
+                }
+            }
+        }
+        return { decisions, selected: [...selected].sort((a, b) => a - b), wanted: [...wanted].sort((a, b) => a - b) };
+    }
 
     private viewportHeight(frame: NaniteFrameState): number {
         frame.renderer.getSize(this.m_scratchSize);

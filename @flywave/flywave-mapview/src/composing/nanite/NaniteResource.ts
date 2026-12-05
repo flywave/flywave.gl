@@ -146,9 +146,10 @@ function decodeClusterVertices(
 export class NaniteResource {
     readonly meta: NaniteResourceMeta;
     private readonly m_views: Record<string, ArrayBufferView>;
-    private readonly m_positions: Float32Array;
-    private readonly m_normals: Float32Array;
-    private readonly m_uvs: Float32Array | null;
+    /** arena 镜像：扩容时整体替换（growMirrorsIfNeeded），故不是 readonly */
+    private m_positions: Float32Array;
+    private m_normals: Float32Array;
+    private m_uvs: Float32Array | null;
     private m_loadedPages = 0;
     /**
      * 顶点 arena（UE StreamingManager 语义的地基）：每页从共享槽位空间分配连续
@@ -466,6 +467,14 @@ export class NaniteResource {
     }
     clusterLodError(cluster: number): number {
         return this.f32("clusterLodError")[cluster];
+    }
+    /**
+     * 每簇最大边长（UE FCluster::EdgeLength，Cluster.cpp:1416-1461：簇内全部三角形边的
+     * 最大长度，资源局部单位）。叶簇带负号作标记（ClusterDAG.cpp:169-205），使用处取
+     * 绝对值——UE SmallEnoughToDraw 同样写的是 abs(EdgeLength)。
+     */
+    clusterEdgeLength(cluster: number): number {
+        return this.f32("clusterEdgeLen")[cluster];
     }
     /** `[vertexOffset, vertexCount, indexOffset, indexCount]` */
     clusterRange(cluster: number): ArrayLike<number> {

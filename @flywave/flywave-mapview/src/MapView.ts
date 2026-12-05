@@ -212,6 +212,9 @@ let maxColorAttachmentBytesPerSample = DEFAULT_MAX_COLOR_ATTACHMENT_BYTES;
 let adapterMaxBufferSize = 0;
 /** 适配器的 maxStorageBufferBindingSize（nanite compact 作 compute storage 绑定的上限）。 */
 let adapterMaxStorageBufferBindingSize = 0;
+/** 适配器的 maxStorageBuffersPerShaderStage（软光栅 compute 内核加入 alpha 测试
+ *  的 uvs 绑定后达 9 条 storage binding，超 WebGPU 默认 8——管线创建失败硬墙）。 */
+let adapterMaxStorageBuffersPerShaderStage = 0;
 
 /**
  * Queries the adapter's `maxColorAttachmentBytesPerSample` so the device can be
@@ -231,13 +234,16 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
         const gpu = (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown> } })
             .gpu;
         const adapter = await gpu?.requestAdapter?.();
-        const limits = (adapter as {
-            limits?: {
-                maxColorAttachmentBytesPerSample?: number;
-                maxBufferSize?: number;
-                maxStorageBufferBindingSize?: number;
-            };
-        } | null)?.limits;
+        const limits = (
+            adapter as {
+                limits?: {
+                    maxColorAttachmentBytesPerSample?: number;
+                    maxBufferSize?: number;
+                    maxStorageBufferBindingSize?: number;
+                    maxStorageBuffersPerShaderStage?: number;
+                };
+            } | null
+        )?.limits;
         if (typeof limits?.maxColorAttachmentBytesPerSample === "number") {
             maxColorAttachmentBytesPerSample = limits.maxColorAttachmentBytesPerSample;
         }
@@ -248,6 +254,11 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
         // 提升（默认 128MB，与 maxBufferSize 是两道独立的墙）
         if (typeof limits?.maxStorageBufferBindingSize === "number") {
             adapterMaxStorageBufferBindingSize = limits.maxStorageBufferBindingSize;
+        }
+        // 软光栅 compute 内核的 storage 绑定数（alpha 测试的 uvs 加入后 = 9，
+        // 超 WebGPU 默认 8；适配器支持更高时一并请求）
+        if (typeof limits?.maxStorageBuffersPerShaderStage === "number") {
+            adapterMaxStorageBuffersPerShaderStage = limits.maxStorageBuffersPerShaderStage;
         }
     } catch {
         // Keep the default — pipeline creation errors are reported by three.
@@ -1279,6 +1290,12 @@ export class MapView extends EventDispatcher {
                 if (adapterMaxStorageBufferBindingSize > 0) {
                     Object.assign(rendererParams.requiredLimits!, {
                         maxStorageBufferBindingSize: adapterMaxStorageBufferBindingSize
+                    });
+                }
+                // 软光栅光栅内核（含 alpha 测试）每 stage 需 9 条 storage 绑定
+                if (adapterMaxStorageBuffersPerShaderStage > 8) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxStorageBuffersPerShaderStage: adapterMaxStorageBuffersPerShaderStage
                     });
                 }
                 return this.m_renderer.init();

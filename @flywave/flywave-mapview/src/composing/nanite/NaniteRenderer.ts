@@ -4,10 +4,16 @@
 /**
  * Hardware-raster Nanite backend: one GPU cut pipeline per asset chunk, rendering
  * through a per-material-segment indirect draw that reads the compacted index
- * buffer produced by the cut compute pass. Shadows reuse the same indirect
- * draw (`castShadow` on the batched segments): the shadow pass inherits the
- * material `positionNode` (three r187 Renderer merges it into the shadow
- * override), so no separate proxy geometry exists.
+ * buffer produced by the cut compute pass.
+ *
+ * Shadows = UE RenderShadowDepthAtlasNanite（ShadowDepthRendering.cpp:1496-1683，非 VSM
+ * 路径）：每个阴影视图（three 的每个级联是一次 `renderer.render(scene, shadowCamera)`）
+ * 自成一套割管线（MaxPixelsPerEdge × 2^r.Shadow.NaniteLODBias、正交级联关闭近平面裁剪 =
+ * 深度钳制、PrevAtlasHZB = 该级联上一帧 Nanite 深度的金字塔、bTwoPassOcclusion = true）→ 只写深度的
+ * 软光栅（NaniteDepthBuffer）→ NaniteEmitShadow.usf 的深度写出三角把整张深度图搬进阴影图；路由到硬件的
+ * 簇由阴影视图自己的批处理段直接画进阴影图（UE HWRasterize 的 DEPTH_ONLY 置换：顶点 z = 0.5·w 绕开
+ * 深度裁剪 + 片元插值深度回写）。各资产共用一批阴影视图割管线 + 多槽共享资源（每级联一槽，见
+ * NaniteSharedCutResources）。入口是帧场景的渲染前钩子（three 以阴影覆盖材质渲染场景 = 一个阴影视图）。
  *
  * In software-raster mode the triangles routed to hardware (longest projected
  * edge above the threshold / crossing the near plane — UE SmallEnoughToDraw →
@@ -23,50 +29,87 @@ import {
     Box3,
     BufferAttribute,
     BufferGeometry,
+    Float32BufferAttribute,
     Frustum,
     Group,
     Matrix4,
     Mesh,
+    NodeMaterial,
     Sphere,
     StorageBufferAttribute,
     Vector2,
     Vector3,
     Vector4,
+    type Camera,
     type Color,
     type IndirectStorageBufferAttribute,
     type Material,
+    type Node,
     type Object3D,
     type Texture,
     type WebGPURenderer
 } from "three/webgpu";
 import {
+    Discard,
+    Fn,
     bitAnd,
+    bitcast,
+    cameraProjectionMatrix,
+    cameraProjectionMatrixInverse,
+    cameraViewMatrix,
+    cameraWorldMatrix,
+    clamp,
     float,
+    floor,
     fwidth,
+    instanceIndex,
+    int,
     log2,
     materialReference,
     mat4,
     max,
     negateOnBackSide,
     normalize,
+    positionGeometry,
+    positionView,
+    reference,
+    screenCoordinate,
+    select,
     shiftRight,
     smoothstep,
     storage,
     texture,
     uint,
+    uniform,
     vec2,
     vec3,
     vec4,
     varying,
     vertexIndex
 } from "three/tsl";
+import {
+    tangentSpaceNormalMap,
+    wireStandardTextureSlots
+} from "./NaniteMaterialSlots";
 
 import {
+    BIN_DATA_STRIDE,
+    BIN_META_STRIDE,
+    OCCLUSION_FROM_ACTIVE_SLOT,
     GpuCutPipeline,
     NaniteSharedCutResources,
+    RASTERIZER_ARG_COUNT,
     type ComputeRenderer,
-    type OcclusionSource
+    type OcclusionSource,
+    type PostHzbSource
 } from "./NaniteCutPipeline";
+import { NANITE_CULLING_FLAG, VISIBLE_CLUSTER_DWORDS } from "./NaniteVisibleCluster";
+import type {
+    NaniteInstanceWpo,
+    NaniteWpoBinding,
+    NaniteWpoDefinition
+} from "./NaniteWorldPositionOffset";
+import { boxCullFrustumOrtho, boxCullFrustumPerspective } from "./NaniteCullingRules";
 import {
     detectNaniteCapabilities,
     type NaniteCapabilities,
@@ -74,9 +117,11 @@ import {
 } from "./NaniteCapabilities";
 import {
     mat4FromStorage,
+    NaniteDepthBuffer,
     NaniteSoftwareRaster,
     NaniteVisibilityBuffer,
     type NaniteRasterFrame,
+    type NaniteRasterTarget,
     type NaniteResolveMaterial,
     type NaniteVertexStorage
 } from "./NaniteSoftwareRaster";
@@ -118,6 +163,47 @@ interface RendererWithBufferSize {
     getDrawingBufferSize(target: Vector2): Vector2;
 }
 
+/** three 渲染目标（阴影 pass 的当前目标 = 阴影图；NaniteEmitShadow 的 DestRect 尺寸） */
+interface RenderTargetSize {
+    width: number;
+    height: number;
+    depthTexture?: Texture | null;
+}
+
+/**
+ * 阴影专用物体（阴影视图的批处理段、深度写出三角）所在的图层。three 的阴影 pass 用阴影相机
+ * 渲染场景；updateShadow 只在阴影相机图层掩码为默认值（仅 0 层）时把主相机图层复制给它
+ * （ShadowNode.js updateShadow）。阴影专用物体放进本层，阴影视图开始时把本层并入阴影相机
+ * 掩码——主相机不见它们，阴影相机可见。不用 visible 开关区分主/阴影视图的原因：帧内顺序是
+ * 主 pass 的 updateBefore 里先跑完所有阴影 pass、再构建主 pass 渲染列表，阴影 pass 里点亮的
+ * 物体会漏进主 pass；而引擎 CSM 的投射物闸门（sceneHasCasters）在阴影 pass 之后按"场景里
+ * 可见的投射物"决定接收端是否查阴影图。图层两边都对。引擎已占 10（半透明）/ 11（描边）/ 12（表面捕获）。
+ */
+const SHADOW_LAYER_BIT = 13;
+/** 阴影视图专用物体的包围球半径：它们的覆盖范围 = 整张阴影图的任意深度（引擎 CSM 按
+ * 几何包围球 × matrixWorld 过滤与级联切片无关的投射物，CascadedShadowMapsNode.filterCasters） */
+const SHADOW_CASTER_BOUNDS = new Sphere(new Vector3(0, 0, 0), Number.POSITIVE_INFINITY);
+
+/** 最近一个阴影视图的观测记录（见 NaniteRenderer.lastShadowView） */
+export interface NaniteShadowViewRecord {
+    /** 阴影相机（级联的正交相机）：视图 = projectionMatrix × matrixWorldInverse */
+    camera: Camera;
+    /** 阴影图尺寸（像素） */
+    width: number;
+    height: number;
+    /** 阴影图渲染目标（depthTexture = 阴影深度图） */
+    renderTarget: RenderTargetSize & { depthTexture?: Texture | null };
+}
+
+/** 一个阴影视图里待分阶段派发的 (asset, 阴影视图割管线, 实例批) 记录 */
+interface ShadowWork {
+    asset: NaniteAsset;
+    pipeline: GpuCutPipeline;
+    meshes: NaniteMesh[];
+    /** 本视图的割是否重新跑了（false = 视图指纹未变，复用该管线上一次的割集） */
+    cut: boolean;
+}
+
 /** 本帧已收集待分阶段派发的 (asset, pipeline, batch) 记录 */
 interface PendingBatch {
     asset: NaniteAsset;
@@ -137,18 +223,36 @@ function renderablesDeclare(pipeline: GpuCutPipeline, renderer: ComputeRenderer)
 
 export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_renderables = new WeakMap<NaniteMesh, InstanceRenderables>();
-    /** 每 asset 的批处理段（每 pipeline 分块 × 材质一条间接命令，挂实例父节点=anchor 复制路径） */
+    /**
+     * 每 asset 的硬件绘制段（UE HWRasterizeVS 的实例化绘制）：每 pipeline 分块 × 材质（光栅组）
+     * 一条 drawIndirect，挂实例父节点 = anchor 复制路径。消费可见簇缓冲硬件段的分箱条目。
+     */
     private readonly m_batched = new WeakMap<NaniteAsset, BatchedSegments[]>();
-    /** 已创建批处理段的 asset 列表（WeakMap 不可遍历，帧首隐藏用） */
+    /** 已创建硬件绘制段的 asset 列表（WeakMap 不可遍历，帧首隐藏用） */
     private readonly m_batchedAssets: NaniteAsset[] = [];
-    /** 软光栅模式下 BLEND 材质的硬件透明回退段（透明不进可见性缓冲，UE 语义） */
-    private readonly m_blendBatched = new WeakMap<NaniteAsset, BatchedSegments[]>();
-    private readonly m_blendBatchedAssets: NaniteAsset[] = [];
-    /** 软光栅模式的硬件路由段（超阈值 / 碰近裁剪面的三角形）：索引 = 光栅器的硬件索引表 */
-    private readonly m_hwFallback = new WeakMap<NaniteAsset, BatchedSegments[]>();
-    private readonly m_hwFallbackAssets: NaniteAsset[] = [];
-    /** 每 pipeline 的批处理材质（positionNode 按顶点取实例矩阵） */
-    private readonly m_batchedMaterials = new WeakMap<GpuCutPipeline, Material[]>();
+    /**
+     * 每 pipeline 的硬件绘制材质（positionNode 按 (InstanceID, VertexID) 拉取顶点）。条目记住构建时的
+     * WPO 绑定：资产的 WPO 材质图更换后条目失效，已建的绘制段改指向重建的材质。
+     */
+    private readonly m_batchedMaterials = new WeakMap<
+        GpuCutPipeline,
+        { wpo: NaniteWpoBinding | null; materials: Material[] }
+    >();
+    /** 最近一次主视图 prepareInstances 时各割管线实例表对应的网格（表下标 = 数组下标；单元测试用） */
+    private readonly m_pipelineMeshes = new WeakMap<GpuCutPipeline, readonly NaniteMesh[]>();
+    /** 全部已建的批处理段（主遍 / 后遍 / 阴影）：WPO 材质图更换时给它们换材质 */
+    private readonly m_segmentRegistry: Array<{
+        group: BatchedSegments;
+        shadow: boolean;
+        post: boolean;
+    }> = [];
+    /**
+     * 资产的 WPO 材质图（UE 材质的 WorldPositionOffset；图元级开关在 NaniteMesh 上）。条目对象在
+     * 材质图不变时保持同一身份——光栅器 / 批处理材质据此判断是否需要重建。
+     */
+    private readonly m_wpo = new WeakMap<NaniteAsset, NaniteWpoBinding>();
+    /** 全部资产、全部路径共用的时间（秒）uniform：WPO 材质图的 VertexParameters.Time */
+    readonly uTime = uniform(0, 'float');
     private readonly m_attributes = new WeakMap<NaniteAsset, AttributeSet>();
     private readonly m_materials = new WeakMap<NaniteAsset, Material[]>();
     private readonly m_pipelines = new WeakMap<NaniteAsset, GpuCutPipeline[]>();
@@ -156,22 +260,22 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_freeSlots = new WeakMap<NaniteAsset, number[]>();
     private readonly m_nextSlots = new WeakMap<NaniteAsset, number>();
     private readonly m_localSpheres = new WeakMap<NaniteAsset, Sphere>();
-    /** 每 asset 的单个割管线实例上限（compact 缓冲按实例分段，受显存上限约束） */
+    /** 每 asset 的单个割管线实例上限（可见簇缓冲 / 分箱缓冲按实例数定容） */
     private readonly m_maxInstances = 256;
     /** 每 asset 的割管线分块数上限（超出容量的最远实例不画） */
     private readonly m_maxPipelineChunks = 4;
-    /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
+    /**
+     * 光栅化路径（UE RenderFlags）：hardware = NANITE_RENDER_FLAG_FORCE_HW_RASTER（全部簇走硬件
+     * 光栅）；software = 剔除阶段逐簇路由（UE SmallEnoughToDraw）+ 软光栅 + resolve。
+     */
     rasterizer: "hardware" | "software" = "hardware";
+    /** r.Nanite.MinPixelsPerEdgeHW：簇的最大边长投影不足该像素数时走硬件光栅（UE 默认 32） */
     private m_hwEdgePx = NaniteSoftwareRaster.DEFAULT_HW_EDGE_PX;
-    /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件） */
     get hardwareRasterEdgePx(): number {
         return this.m_hwEdgePx;
     }
     set hardwareRasterEdgePx(value: number) {
         this.m_hwEdgePx = value;
-        for (const raster of this.m_rasterList) {
-            raster.hardwareRasterEdgePx = value;
-        }
     }
     private m_capabilities: NaniteCapabilities | null = null;
     private m_vis: NaniteVisibilityBuffer | null = null;
@@ -191,11 +295,170 @@ export class NaniteRenderer implements NaniteRenderBackend {
     /** 本帧分阶段派发的工作集（update 结束时清空） */
     private readonly m_pending: PendingBatch[] = [];
 
+    // ---- 阴影视图（UE RenderShadowDepthAtlasNanite）----
+    /**
+     * r.Shadow.NaniteLODBias（默认 1.0，"0 = full detail. >0 = reduced detail"）：
+     * FShadowSceneRenderer::ComputeNaniteShadowsLODScaleFactor() = 2^(−bias) × 流式质量系数，
+     * FPackedViewParams::MaxPixelsPerEdgeMultipler = 1 / 该系数 → MaxPixelsPerEdge × 2^bias
+     * （NaniteShared.cpp:245 `CVarNaniteMaxPixelsPerEdge * Params.MaxPixelsPerEdgeMultipler`；
+     * MinPixelsPerEdgeHW 不乘）。流式质量系数本仓恒 1（无质量分级）。
+     */
+    private m_shadowLodBias = 1;
+    get shadowLodBias(): number {
+        return this.m_shadowLodBias;
+    }
+    set shadowLodBias(value: number) {
+        this.m_shadowLodBias = Number.isFinite(value) ? value : 1;
+    }
+    /**
+     * 阴影视图共享的视口级割资源（同址模式）：UE 每个阴影图集一座 PrevAtlasHZB（PrevAtlasHZBs[AtlasIndex]）
+     * = 该图集上一帧 Nanite 深度的金字塔；本仓每个级联相机一槽，帧中 HZB 与它同址（见 NaniteSharedCutResources）
+     */
+    private readonly m_shadowShared = new NaniteSharedCutResources(true);
+    /** 级联相机 → 共享资源里的槽号（首次出现的顺序；槽 0 留空） */
+    private readonly m_shadowSlots = new Map<Camera, number>();
+    private readonly m_shadowPipelines = new WeakMap<NaniteAsset, GpuCutPipeline[]>();
+    private m_shadowRasters = new WeakMap<GpuCutPipeline, NaniteSoftwareRaster>();
+    private readonly m_shadowRasterList: NaniteSoftwareRaster[] = [];
+    /** 阴影视图的批处理段（按阴影视图割管线；每管线一个分块） */
+    private readonly m_shadowSegments = new WeakMap<GpuCutPipeline, BatchedSegments>();
+    private readonly m_shadowSegmentList: BatchedSegments[] = [];
+    /** 阴影视图的后遍硬件段（每阴影视图割管线一个；消费后遍分箱） */
+    private readonly m_shadowPostSegments = new WeakMap<GpuCutPipeline, BatchedSegments>();
+    private readonly m_shadowPostSegmentList: BatchedSegments[] = [];
+    /** 阴影图集的深度缓冲（UE FRasterContext DepthOnly：RasterContextSize = AtlasSize） */
+    private m_shadowDepth: NaniteDepthBuffer | null = null;
+    /** NaniteEmitShadow.usf 的全屏深度写出三角（只在阴影 pass 画） */
+    private m_shadowDepthMesh: Mesh | null = null;
+    /** 深度写出三角的像素下标 / 反投影用的 uniform：阴影图尺寸、挂载节点矩阵的逆 */
+    private readonly m_uShadowMapSize = uniform(new Vector2(1, 1));
+    private readonly m_uInvHost = uniform(new Matrix4());
+    /**
+     * 阴影批处理材质共享的视图 uniform：m_uShadowDepthClamp = 1 ⇔ 视图关闭了近裁剪
+     * （UE `if (!bNearClip) Out.Position.z = 0.5f * Out.Position.w`）；m_uShadowHalfDepthZ =
+     * 正交视空间里 clip.z = 0.5·clip.w 的 z。每个阴影视图渲染前刷新。
+     */
+    private readonly m_uShadowDepthClamp = uniform(0, "float");
+    private readonly m_uShadowHalfDepthZ = uniform(0, "float");
+    /** 最近一帧的实例表 / 主渲染相机 / 帧场景（阴影视图在场景渲染前钩子里取用） */
+    private m_instances: NaniteMesh[] = [];
+    private m_mainCamera: Camera | null = null;
+    private m_hookedScene: Object3D | null = null;
+    private m_hookedPrevious: ((...args: unknown[]) => void) | null = null;
+    private readonly m_scratchViewProjection = new Matrix4();
+    private readonly m_scratchLocalToClip = new Matrix4();
+    /**
+     * 阴影视图观测（HUD / 单元测试）：本帧渲染的阴影视图数与提交的实例数；frames = 渲染过阴影视图的
+     * 累计帧数（引擎隔帧更新阴影时，单元测试按它等"阴影帧"而不是 rAF 帧）
+     */
+    readonly shadowStats = { views: 0, instances: 0, frames: 0 };
+    /**
+     * 最近一个阴影视图（帧末 = 最后一个级联）：相机、阴影图尺寸与阴影图渲染目标。单元测试对账
+     * 阴影视图割集 / 深度缓冲 / 阴影图用——帧内各阴影视图依次复用同一批阴影视图割管线，
+     * 帧末它们的回读结果就对应这最后一个视图。
+     */
+    lastShadowView: ShadowViewRecord | null = null;
+    /**
+     * 两遍遮挡的后遍阶段协调（UE 主 pass → BuildHZBFurthest → OCCLUSION_POST → PostPassBinning →
+     * 后遍光栅，NaniteCullRaster.cpp:7003-7084）：本帧会派发主遍光栅的光栅器、尚未完成主遍派发的
+     * 数、本帧割重跑过的管线。后遍只在本帧有割重跑时运行——被遮挡候选只在割重跑时产生，逐帧重跑
+     * 会把同一批记录反复追加进可见簇缓冲。
+     */
+    private m_frameRasters: NaniteSoftwareRaster[] = [];
+    private m_mainPending = 0;
+    private m_cutPipelines: GpuCutPipeline[] = [];
+    private readonly m_postPhase = (renderer: WebGPURenderer): void => {
+        if (this.m_mainPending > 0 && --this.m_mainPending === 0) {
+            this.runPostOcclusion(renderer);
+        }
+    };
+    /** 后遍硬件段（每割管线一个分块；消费后遍分箱的硬件绘制参数） */
+    private readonly m_postSegments = new WeakMap<GpuCutPipeline, BatchedSegments>();
+    private readonly m_postSegmentList: BatchedSegments[] = [];
+    private readonly m_batchedPostMaterials = new WeakMap<
+        GpuCutPipeline,
+        { wpo: NaniteWpoBinding | null; materials: Material[] }
+    >();
+    /** 帧中 HZB 深度来源的身份编号（按光栅目标对象分配） */
+    private readonly m_targetIds = new WeakMap<object, number>();
+    private m_nextTargetId = 1;
+
     get errorTargetPx(): number {
         return this.m_errorTargetPx;
     }
     set errorTargetPx(value: number) {
         this.m_errorTargetPx = Math.max(value, 0.01);
+    }
+
+    /**
+     * 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset）。实例是否求值由各 NaniteMesh 的
+     * worldPositionOffset 决定。更换材质图后：该资产的软光栅器（内核里逐顶点求值）、硬件 / 阴影 /
+     * 后遍批处理材质在下一帧惰性重建，已建的绘制段改指向新材质；割在下一帧重跑。
+     */
+    setWorldPositionOffset(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void {
+        if (!definition) {
+            this.m_wpo.delete(asset);
+        } else {
+            this.m_wpo.set(asset, { definition, time: this.uTime });
+        }
+        for (const pipeline of this.pipelinesOf(asset)) {
+            pipeline.invalidateCut();
+        }
+        const rasters = this.m_rasterList.filter(raster => raster.pipeline.resource === asset.resource);
+        for (const raster of rasters) {
+            for (const mesh of raster.resolveMeshes) mesh.removeFromParent();
+            const index = this.m_rasterList.indexOf(raster);
+            if (index >= 0) this.m_rasterList.splice(index, 1);
+            this.m_rasters.delete(raster.pipeline);
+        }
+        for (const entry of this.m_segmentRegistry) {
+            if (entry.group.pipeline.resource !== asset.resource) continue;
+            const materials = this.batchedMaterialsFor(
+                asset,
+                entry.group.pipeline,
+                entry.shadow,
+                entry.post
+            );
+            entry.group.segments.forEach((segment, m) => {
+                segment.material = materials[m];
+            });
+        }
+    }
+
+    /** 资产的全部割管线（主视图 / 阴影视图） */
+    private pipelinesOf(asset: NaniteAsset): GpuCutPipeline[] {
+        const out: GpuCutPipeline[] = [];
+        for (const mesh of this.m_active) {
+            if (mesh.asset !== asset) continue;
+            const entry = this.m_renderables.get(mesh);
+            if (entry) out.push(entry.pipeline);
+        }
+        return out;
+    }
+
+    /**
+     * 一个实例的 WPO 输入（实例表 INSTANCE_WPO_*；UE PrimitiveData 的 WPO 部分 + InstanceDrawDistSq）：
+     *   LocalWPOExtent = |MaxWPOExtent × InvNonUniformScale|（NaniteSceneCommon.ush:56-60）；
+     *   距离² = 实例包围盒中心（LocalBoundsCenter × LocalToTranslatedWorld）到剔除视图原点（RTE 原点）的距离²；
+     *   图元不求值 → limitDistanceSq = −1；不按距离关闭 → +∞；否则 = 禁用距离²。
+     */
+    private instanceWpo(mesh: NaniteMesh): NaniteInstanceWpo | null {
+        const definition = this.m_wpo.get(mesh.asset)?.definition;
+        if (!definition || !mesh.worldPositionOffset) {
+            return null;
+        }
+        const m = mesh.matrixWorld.elements;
+        const axisScale = (c: number): number => Math.max(1e-6, Math.hypot(m[c], m[c + 1], m[c + 2]));
+        const disable = mesh.worldPositionOffsetDisableDistance;
+        return {
+            extent: [
+                Math.abs(definition.maxExtent[0] / axisScale(0)),
+                Math.abs(definition.maxExtent[1] / axisScale(4)),
+                Math.abs(definition.maxExtent[2] / axisScale(8))
+            ],
+            distanceSq: this.worldSphere(mesh).center.lengthSq(),
+            limitDistanceSq: disable > 0 ? disable * disable : Infinity
+        };
     }
 
     /** Last frame's scene depth + projection; null disables occlusion culling. */
@@ -219,7 +482,25 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const renderer = frame.renderer as unknown as ComputeRenderer & RendererWithBufferSize;
         renderer.getDrawingBufferSize(this.m_viewport);
         const viewportHeight = Math.max(this.m_viewport.y, 1);
+        const viewportWidth = Math.max(this.m_viewport.x, 1);
         const camera = frame.camera;
+        // 阴影视图（UE 每个阴影视图各自剔除）在本帧场景渲染前钩子里取用：全部实例、主相机、场景
+        this.m_instances = instances;
+        this.m_mainCamera = camera;
+        this.hookScene(frame.scene);
+        // 上一帧点亮的阴影专用物体全部熄灭（引擎 CSM 的投射物闸门按"可见投射物"统计：
+        // 没有实例投射阴影的帧不能让闸门空开）；本帧的阴影视图会重新点亮提交了的分块
+        for (const segments of this.m_shadowSegmentList) {
+            segments.root.visible = false;
+        }
+        for (const segments of this.m_shadowPostSegmentList) {
+            segments.root.visible = false;
+        }
+        if (this.m_shadowDepthMesh) {
+            this.m_shadowDepthMesh.visible = false;
+        }
+        this.shadowStats.views = 0;
+        this.shadowStats.instances = 0;
 
         // CPU 实例剔除：视锥外的实例不进 GPU 割（同时也把每 asset 的活跃实例
         // 数压到 GPU 割缓冲的上限内——compact 索引按实例分段，显存是硬约束）。
@@ -238,6 +519,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
             camera.reversedDepth
         );
         const software = this.rasterizer === "software";
+        // WPO 材质图的时间输入（UE VertexParameters.Time，秒）
+        this.uTime.value = performance.now() / 1000;
+        this.m_frameRasters = [];
+        this.m_mainPending = 0;
+        this.m_cutPipelines = [];
         this.m_capabilities ??= detectNaniteCapabilities(
             frame.renderer as WebGPURenderer
         );
@@ -275,17 +561,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
 
         // 视锥外/超出容量的实例不画：先把已建好的段隐藏，命中者再显示。
         // （segment.frustumCulled = false，隐藏必须显式做，否则上一帧的间接命令会继续画。）
-        for (const [cache, assets] of [
-            [this.m_batched, this.m_batchedAssets],
-            [this.m_blendBatched, this.m_blendBatchedAssets],
-            [this.m_hwFallback, this.m_hwFallbackAssets]
-        ] as const) {
-            for (const asset of assets) {
-                const batched = cache.get(asset);
-                if (batched) {
-                    for (const chunk of batched) {
-                        if (chunk) chunk.root.visible = false;
-                    }
+        for (const asset of this.m_batchedAssets) {
+            const batched = this.m_batched.get(asset);
+            if (batched) {
+                for (const chunk of batched) {
+                    if (chunk) chunk.root.visible = false;
                 }
             }
         }
@@ -327,7 +607,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 }
                 const models = batch.meshes.map(mesh => mesh.matrixWorld);
                 pipeline.loadedPages = asset.loadedPages;
-                pipeline.setParams(this.m_errorTargetPx);
+                pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
+                // 硬件模式 = UE NANITE_RENDER_FLAG_FORCE_HW_RASTER：全部簇走硬件光栅
+                pipeline.setForceHardwareRaster(!software);
                 renderablesDeclare(pipeline, renderer);
                 // 阶段一：CPU 实例表 + reset。HZB/main/copy/finalize 在收集完所有
                 // asset 的 pipeline 后分阶段派发（共享 HZB 只归约一次、各 reset 的
@@ -337,18 +619,23 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     camera,
                     models,
                     viewportHeight,
-                    this.m_occlusion
+                    viewportWidth,
+                    this.m_occlusion,
+                    batch.meshes.map(mesh => this.instanceWpo(mesh))
                 );
                 this.m_pending.push({ asset, pipeline, batch, prepared });
+                this.m_pipelineMeshes.set(pipeline, batch.meshes);
+                if (prepared) {
+                    this.m_cutPipelines.push(pipeline);
+                }
             }
         }
 
-        // 帧间乒乓与清屏只在"本帧确有割集消费"时进行：缓存命中帧不 flip 不清，
-        // resolve 继续读上一填充的半区。此前每帧无条件 flip+清屏但清屏内核
-        // 静默失效（.compute(N) 直连派发在本引擎上下文不可靠），翻到未填充
-        // 半区产生幽灵交替/陈旧深度混读。清屏改走 flipAndClear 的上传通道。
+        // 帧间乒乓与清屏只在"本帧确有割集消费"时进行（UE AddClearVisBufferPass 的 bClearTarget）：
+        // 缓存命中帧不 flip 不清，resolve 继续读上一填充的半区（UE 的 VisBuffer64[2] 双缓冲 +
+        // PrevVisBuffer）。清屏 = FRasterClearCS 计算内核（NaniteVisibilityBuffer.flipAndClear）。
         if (vis && this.m_pending.length > 0) {
-            vis.flipAndClear();
+            vis.flipAndClear(renderer);
         }
         // 阶段二：共享 HZB 归约（跨 asset 每帧一次；无 pipeline 跑割则跳过）
         let anyPrepared = false;
@@ -365,24 +652,37 @@ export class NaniteRenderer implements NaniteRenderBackend {
         for (const p of this.m_pending) {
             if (p.prepared) {
                 p.pipeline.dispatchMain(renderer);
-                p.pipeline.dispatchCopyAndFinalize(renderer);
+                p.pipeline.dispatchBinning(renderer);
             }
         }
-        // 阶段五：消费割结果（软光栅读 compact——必须在 copy 之后）
+        // 阶段五：点亮绘制段。硬件段（可见簇缓冲硬件段 → 分箱 HW 条目）在两种模式下都由
+        // 硬件绘制段消费；软件/混合模式再让光栅器在场景 pass 里消费软件段并点亮 resolve 网格。
+        // 必须在分箱 SCATTER 之后：绘制段的 drawIndirect 参数与分箱条目此时才就绪。
         for (const { asset, pipeline, batch } of this.m_pending) {
             // 槽位决定分块；段挂实例的父节点（anchor 复制路径上的容器）
             const chunk = Math.floor(batch.entries[0].slot / this.m_maxInstances);
             const parent = batch.meshes[0].parent as Object3D;
+            this.showSegments(this.ensureBatchedChunk(asset, chunk, parent, renderer));
             if (software) {
-                // 割结果已在 counter/compact：软光栅消费它们写可见性缓冲
+                // 割结果在可见簇缓冲 / 分箱条目：光栅器消费软件段写可见性缓冲
+                // 后遍硬件段（UE PostPass 的 "HW Rasterize (Triangles)"）：与主遍段同一套材质置换，
+                // 消费后遍分箱的绘制参数；后遍没有簇时实例数为 0
+                this.showSegments(this.ensurePostSegments(asset, pipeline, parent, renderer));
                 const raster = this.getRaster(pipeline, asset);
                 if (raster) {
-                    // resolve 材质 = 工厂材质本体（场景光照，与硬件路径同灯），
-                    // 无需手写光照接线
+                    // 两遍遮挡：有 resolve 网格（会触发 onScenePass）的光栅器计入本帧主遍派发
+                    if (raster.resolveMeshes.length > 0) {
+                        this.m_frameRasters.push(raster);
+                        raster.onMainDispatched = this.m_postPhase;
+                        this.m_mainPending++;
+                    }
+                    // resolve 材质 = 工厂材质本体（场景光照，与硬件路径同灯）
+                    // 不传视/投影矩阵：两者都在场景 pass 里取相机当帧值（含 TAA
+                    // 抖动；视矩阵取 three 实际使用的 matrixWorldInverse），见
+                    // NaniteSoftwareRaster.onScenePass
                     raster.raster({
                         renderer: frame.renderer as WebGPURenderer,
                         instanceCount: batch.meshes.length,
-                        viewProj: viewProjection,
                         viewportWidth: this.m_viewport.x,
                         viewportHeight: this.m_viewport.y,
                         nearPlane: camera.near,
@@ -390,21 +690,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     });
                     raster.addToScene(frame.scene);
                     for (const mesh of raster.resolveMeshes) mesh.visible = true;
-                    // 硬件路由段（最长投影边超阈值 / 碰近裁剪面的三角形）：索引表
-                    // 与间接命令由上面的 raster() 写好，这里点亮
-                    this.showSegments(
-                        this.ensureBatchedChunk(asset, chunk, parent, renderer, "hwFallback")
-                    );
                 }
-                // BLEND 材质不进可见性缓冲（UE 语义：透明不在软光栅里）：
-                // 硬件透明回退段点亮（resolve 是 opaque pass，透明段天然后画）
-                this.showSegments(this.ensureBatchedChunk(asset, chunk, parent, renderer, "blend"));
-            } else {
-                // 硬件路径：批处理段（每材质一条间接命令覆盖全部实例）点亮。
-                // 阴影随段走：castShadow=true 让 shadow pass 复用同一条间接命令
-                // 与打包索引（r187 把材质 positionNode 合并进阴影 override），
-                // 无独立代理几何、无每帧 CPU 填充。
-                this.showSegments(this.ensureBatchedChunk(asset, chunk, parent, renderer));
             }
         }
         this.m_pending.length = 0;
@@ -424,6 +710,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
     }
 
     dispose(): void {
+        this.unhookScene();
+        this.m_shadowDepthMesh?.removeFromParent();
         for (const mesh of this.m_active) {
             this.release(mesh);
         }
@@ -451,53 +739,28 @@ export class NaniteRenderer implements NaniteRenderBackend {
             return null;
         }
         const pipeline = this.getPipeline(asset, Math.floor(slot / this.m_maxInstances));
-        pipeline.setParams(this.m_errorTargetPx);
+        pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
         const renderables: InstanceRenderables = { pipeline, slot };
         this.m_renderables.set(mesh, renderables);
         return renderables;
     }
 
     /**
-     * 每 asset 的批处理段：每 pipeline 分块 × 材质段一个 Mesh、一条间接命令覆盖
-     * 该分块全部实例（drawcall = 分块数 × 材质数）。挂载点 = 实例的父节点
-     * （anchor 复制路径上的容器，与旧 per-instance 段同一渲染路径）；段自身恒等
-     * 矩阵，顶点级实例矩阵由 positionNode 从 compactInst/models 取。
-     */
-    /**
-     * 每分块的批处理段惰性创建（chunk 首次被实例命中才建，省显存）。三种段共用
-     * 批处理材质——材质按 vertex_index 取打包索引（inst<<24 | 顶点号），与索引
-     * 来源无关，只有索引缓冲和间接命令不同：
-     *   batched     硬件路径：索引 = compact 本体，每材质一条间接命令覆盖该分块
-     *               全部实例（drawcall = 分块数 × 材质数）；
-     *   blend       软光栅模式的透明回退段：只建 BLEND 材质段（透明不进可见性
-     *               缓冲，UE 语义）；
-     *   hwFallback  软光栅模式的硬件路由段：索引 = 光栅器的硬件索引表（最长投影边
-     *               超阈值 / 碰近裁剪面的三角形，UE SmallEnoughToDraw →
-     *               bUseHWRaster），间接命令由光栅器每帧写。段先于 resolve
-     *               （renderOrder 1000）画：先写深度和颜色，resolve 的软件像素再做
-     *               深度测试。
-     * 段挂实例的父节点（anchor 复制路径上的容器），自身恒等矩阵——顶点级实例
-     * 矩阵由 positionNode 从 models 取。
+     * 每分块的硬件绘制段惰性创建：每 pipeline 分块 × 材质（光栅组）一个 Mesh，一条 drawIndirect
+     * （UE HWRasterizeVS：实例化绘制，instanceCount = 该组硬件段簇数，每实例 NANITE_MAX_CLUSTER_TRIANGLES
+     * × 3 个顶点；顶点着色器按 (InstanceID, VertexID) 从分箱硬件段拉取簇与三角形，材质 positionNode
+     * 里解码）。段挂实例的父节点（anchor 复制路径上的容器），自身恒等矩阵——顶点级实例矩阵由
+     * positionNode 从 models 取。
+     * 透明材质（UE bTranslucent）在分箱时进硬件段，同样由这里的段绘制（材质自身透明）。
      */
     private ensureBatchedChunk(
         asset: NaniteAsset,
         chunk: number,
         parent: Object3D,
-        renderer: ComputeRenderer,
-        variant: "batched" | "blend" | "hwFallback" = "batched"
+        renderer: ComputeRenderer
     ): BatchedSegments {
-        const cache =
-            variant === "batched"
-                ? this.m_batched
-                : variant === "blend"
-                  ? this.m_blendBatched
-                  : this.m_hwFallback;
-        const assets =
-            variant === "batched"
-                ? this.m_batchedAssets
-                : variant === "blend"
-                  ? this.m_blendBatchedAssets
-                  : this.m_hwFallbackAssets;
+        const cache = this.m_batched;
+        const assets = this.m_batchedAssets;
         const existingList = cache.get(asset);
         if (existingList && existingList[chunk]) {
             return existingList[chunk];
@@ -508,72 +771,85 @@ export class NaniteRenderer implements NaniteRenderBackend {
             cache.set(asset, list);
             assets.push(asset);
         }
-        const attributes = this.getAttributes(asset);
         const vertex = this.getVertexStorage(asset);
         const pipeline = this.getPipeline(asset, chunk);
-        pipeline.setParams(this.m_errorTargetPx);
+        pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
         renderablesDeclare(pipeline, renderer);
-        const batchedMaterials = this.getBatchedMaterials(asset, pipeline, vertex);
-        // 索引缓冲 = 打包索引（值为 inst<<24|vtx）：vertex_index 即打包值，
-        // positionNode 从中解包实例号与顶点号（UE 顶点拉取式，无独立序号缓冲）
-        let index: StorageBufferAttribute;
-        let indirect: IndirectStorageBufferAttribute;
-        if (variant === "hwFallback") {
-            const raster = this.m_rasters.get(pipeline);
-            if (!raster) {
-                throw new Error(
-                    "Nanite 硬件路由段：光栅器尚未创建（必须在 raster.raster() 之后建段）"
-                );
-            }
-            index = raster.hwIndexAttr;
-            indirect = raster.hwIndirectAttr;
-        } else {
-            index = pipeline.compactIndex;
-            indirect = pipeline.indirect;
-        }
+        const created = this.buildSegments(
+            asset,
+            pipeline,
+            parent,
+            this.getBatchedMaterials(asset, pipeline, vertex),
+            `nanite-batched-${chunk}`,
+            false
+        );
+        created.chunk = chunk;
+        list[chunk] = created;
+        return created;
+    }
+
+    /**
+     * 一个割管线分块的硬件绘制段：每材质（光栅组）一个 Mesh + 一条 drawIndirect（UE HWRasterizeVS：
+     * 实例化绘制，instanceCount = 该组硬件段簇数，每实例 NANITE_MAX_CLUSTER_TRIANGLES × 3 个顶点；
+     * 顶点着色器按 (InstanceID, VertexID) 从分箱硬件段拉取簇与三角形，材质 positionNode 里解码）。
+     * 段挂实例的父节点（anchor 复制路径上的容器），自身恒等矩阵——顶点级实例矩阵由 positionNode
+     * 从 models 取。透明材质（UE bTranslucent）在分箱时进硬件段，同样由这里的段绘制。
+     * shadow = 阴影视图的段：只存在于阴影专用图层、投射阴影、包围球取无界（见 SHADOW_LAYER_BIT /
+     * SHADOW_CASTER_BOUNDS）。创建后整体隐藏，由 showSegments 点亮。
+     */
+    private buildSegments(
+        asset: NaniteAsset,
+        pipeline: GpuCutPipeline,
+        parent: Object3D,
+        batchedMaterials: Material[],
+        name: string,
+        shadow: boolean,
+        post = false
+    ): BatchedSegments {
+        const attributes = this.getAttributes(asset);
         const root = new Group();
-        root.name = `nanite-${variant}-${chunk}`;
+        root.name = name;
         root.matrixAutoUpdate = false;
+        root.visible = false;
         const segments: Mesh[] = [];
         const data = pipeline.data;
         for (let m = 0; m < batchedMaterials.length && m < data.materialCount; m++) {
-            if (data.materialCapacity[m] === 0) {
-                continue;
-            }
-            const isBlend = asset.meta.materials[m]?.alphaMode === "BLEND";
-            if ((variant === "blend") !== isBlend) {
-                continue;
-            }
             const geometry = new BufferGeometry();
             geometry.setAttribute("position", attributes.position);
             geometry.setAttribute("normal", attributes.normal);
             if (attributes.uv) {
                 geometry.setAttribute("uv", attributes.uv);
             }
-            geometry.setIndex(index);
-            geometry.setIndirect(indirect, m * 20);
-            geometry.boundingSphere = pipeline.bounds.clone();
-            geometry.boundingBox = new Box3(
-                new Vector3(...asset.meta.boundsMin),
-                new Vector3(...asset.meta.boundsMax)
+            // 无索引缓冲（drawIndirect）：顶点数据全部由材质 positionNode 从 storage 拉取。
+            // 组 m 的绘制参数在 hwDrawArgsAttr 的字节偏移 m × NANITE_RASTERIZER_ARG_COUNT × 4。
+            geometry.setIndirect(
+                post ? pipeline.hwDrawArgsPostAttr : pipeline.hwDrawArgsAttr,
+                m * RASTERIZER_ARG_COUNT * 4
             );
+            if (shadow) {
+                geometry.boundingSphere = SHADOW_CASTER_BOUNDS.clone();
+            } else {
+                geometry.boundingSphere = pipeline.bounds.clone();
+                geometry.boundingBox = new Box3(
+                    new Vector3(...asset.meta.boundsMin),
+                    new Vector3(...asset.meta.boundsMax)
+                );
+            }
             const segment = new Mesh(geometry, batchedMaterials[m]);
-            segment.name = `nanite-${variant}-${chunk}-${m}`;
+            segment.name = `${name}-${m}`;
             segment.frustumCulled = false; // culling happens per cluster in compute
-            segment.receiveShadow = true;
-            // 阴影 = 主 pass 割集的间接绘制复用：shadow pass 继承材质 positionNode
-            // （Renderer._getShadowNodes），MASK 材质的 alpha 抠洞由 colorNode.a
-            // （拉取式 UV）驱动——见 getBatchedMaterials 里 map 置空的注释。
-            // 硬件路由段不投影：软件路径的其余三角形不投影，只让路由出去的那部分
-            // 投影会随距离忽有忽无。
-            segment.castShadow = variant !== "hwFallback";
+            segment.receiveShadow = !shadow;
+            segment.castShadow = shadow;
+            if (shadow) {
+                segment.layers.set(SHADOW_LAYER_BIT);
+            }
             segment.matrixAutoUpdate = false;
             segments.push(segment);
             root.add(segment);
         }
         parent.add(root);
-        const created: BatchedSegments = { pipeline, chunk, root, segments, parent };
-        list[chunk] = created;
+        const created: BatchedSegments = { pipeline, chunk: -1, root, segments, parent };
+        this.m_segmentRegistry.push({ group: created, shadow, post });
         return created;
     }
 
@@ -587,35 +863,120 @@ export class NaniteRenderer implements NaniteRenderBackend {
         batched.root.visible = true;
     }
 
-    /** 批处理材质：positionNode/normalNode/uvNode 全 storage 顶点拉取（序号 = vertex_index） */
+    /**
+     * 批处理材质：positionNode/normalNode/uvNode 全 storage 顶点拉取（序号 = vertex_index）。
+     * shadow = true（阴影视图的批处理段）再加 UE HWRasterize 的 DEPTH_ONLY 置换：
+     *   NaniteRasterizer.usf:2699-2705  const bool bNearClip = …; if (!bNearClip) Out.Position.z = 0.5f * Out.Position.w;
+     *   NaniteRasterizer.usf:3295-3310  SvPosition = float4(In.Position.xy, In.Clip.z / In.Clip.w, In.Clip.w)
+     *                                   → FVisBufferPixel(PixelPos, PixelValue, SvPosition.z)，Write 前 Depth = saturate(Depth)
+     * three 的对应物：castShadowPositionNode（阴影 pass 的覆盖材质取它当位置节点）承担顶点着色器的
+     * 深度钳制；depthNode 承担片元写出的深度（UE 是 InterlockedMax 进 OutDepthBuffer，本仓硬件段
+     * 直画阴影图 = 已裁定的平台适配，深度比较 GreaterEqual 等价取最大）。
+     */
     private getBatchedMaterials(
         asset: NaniteAsset,
         pipeline: GpuCutPipeline,
-        vertex: NaniteVertexStorage
+        vertex: NaniteVertexStorage,
+        shadow = false,
+        post = false
     ): Material[] {
-        const cached = this.m_batchedMaterials.get(pipeline);
-        if (cached) {
-            return cached;
+        const wpo = this.m_wpo.get(asset) ?? null;
+        const cache = post ? this.m_batchedPostMaterials : this.m_batchedMaterials;
+        const cached = cache.get(pipeline);
+        // 条目记住构建时的 WPO 绑定：资产换了材质图（条目对象身份不同）就重建
+        if (cached && cached.wpo === wpo) {
+            return cached.materials;
         }
+        const materials = this.buildBatchedMaterials(asset, pipeline, vertex, shadow, post, wpo);
+        cache.set(pipeline, { wpo, materials });
+        // 已建的段改指向重建的材质（主遍 / 后遍 / 阴影各自缓存，按管线与用途区分）
+        for (const entry of this.m_segmentRegistry) {
+            if (entry.group.pipeline !== pipeline) continue;
+            if (entry.shadow !== shadow || entry.post !== post) continue;
+            entry.group.segments.forEach((segment, m) => {
+                segment.material = materials[m];
+            });
+        }
+        return materials;
+    }
+
+    /** 批处理材质的构建（不缓存；缓存与失效见 getBatchedMaterials） */
+    private buildBatchedMaterials(
+        asset: NaniteAsset,
+        pipeline: GpuCutPipeline,
+        vertex: NaniteVertexStorage,
+        shadow: boolean,
+        post: boolean,
+        wpo: NaniteWpoBinding | null
+    ): Material[] {
         const base = this.getMaterials(asset);
         const models = pipeline.modelsNode;
         const positions = vertex.positions;
         const normals = vertex.normals;
         const uvs = vertex.uvs;
-        const out = base.map(src => {
+        // UE HWRasterizeVS（NaniteRasterizer.usf:3161-3222）的输入表：光栅组元数据 / 分箱条目 /
+        // 可见簇记录 / 簇的三角形区间与源索引
+        const binMeta = post ? pipeline.binMetaPostNode : pipeline.binMetaNode;
+        const binData = post ? pipeline.binDataPostNode : pipeline.binDataNode;
+        const visible = pipeline.visibleClustersNode;
+        const uints = pipeline.uintsNode;
+        const out = base.map((src, group) => {
             // 工厂材质恒为节点材质（克隆保留 positionNode/uvNode 等槽位）
             const mat = src.clone();
-            // vertex_index = 索引缓冲值 = 打包索引（高 8 位实例号 / 低 24 位顶点号）：
-            // 顶点数据从顶点池 storage 拉取，实例矩阵从 models 拉取（mesh 恒等矩阵）
-            const packed = vertexIndex;
-            const v = packed.bitAnd(uint(0xffffff));
-            const inst = packed.shiftRight(uint(24));
+            // 段挂实例父节点、自身矩阵 = 父矩阵的逆（showSegments）：modelMatrix 恒单位，位置节点输出
+            // 的就是 RTE 世界坐标
+            // UE HWRasterizeVS：实例化绘制（无索引缓冲）。InstanceID = 本光栅组硬件段的条目号；
+            // FetchClusterRef<true>(InstanceID)（:155-181）取该组的分箱条目——本仓分箱时硬件段
+            // 已排进组的 [SWCount, SWCount + HWCount) 区间（AllocateRasterGroupCluster：HW 接在 SW 段之后）。
+            //   LocalTriIndex = VertexID / 3；corner = VertexID % 3；
+            //   LocalTriIndex < TriRange.Num 时 TriIndex = TriRange.Start + LocalTriIndex，取该三角形的
+            //   第 corner 个顶点；否则 Position = (0, 0, 0, 1)（退化三角形，不出片元）。
+            const groupBase = uint(group * BIN_META_STRIDE);
+            const entryBase = binMeta
+                .element(groupBase)
+                .add(binMeta.element(groupBase.add(uint(1))))
+                .add(instanceIndex)
+                .mul(uint(BIN_DATA_STRIDE))
+                .toVar();
+            const visibleIndex = binData.element(entryBase).toVar();
+            const packed = binData.element(entryBase.add(uint(1))).toVar();
+            const rangeStart = packed.shiftRight(uint(8)).bitAnd(uint(0xff)).toVar();
+            const rangeNum = packed.bitAnd(uint(0xff)).toVar();
+            const localTriIndex = vertexIndex.div(uint(3)).toVar();
+            const corner = vertexIndex.mod(uint(3)).toVar();
+            const triValid = localTriIndex.lessThan(rangeNum).toVar();
+            // GetVisibleCluster（UnpackVisibleCluster）→ 实例号、簇号
+            const vb = visibleIndex.mul(uint(VISIBLE_CLUSTER_DWORDS)).toVar();
+            const d0 = visible.element(vb).toVar();
+            const d1 = visible.element(vb.add(uint(1))).toVar();
+            const inst = d0
+                .shiftRight(uint(17))
+                .bitOr(d1.bitAnd(uint(0x1ff)).shiftLeft(uint(15)))
+                .toVar();
+            const cluster = d1.shiftRight(uint(9)).toVar();
+            // DecodeTriangleIndices：srcIndex[(簇区间起点 + TriIndex) × 3 + corner]；
+            // 打包值 = inst<<24 + 簇 arena 基址 + 簇内顶点槽位（与顶点池下标约定一致）
+            const triIndex = rangeStart.add(localTriIndex).toVar();
+            const srcSlot = uint(pipeline.srcIndexOffset)
+                .add(
+                    uints
+                        .element(uint(pipeline.triStartOffset).add(cluster))
+                        .add(triIndex)
+                        .mul(uint(3))
+                )
+                .add(corner);
+            const packedVertex = inst
+                .shiftLeft(uint(24))
+                .add(uints.element(uint(pipeline.arenaBaseOffset).add(cluster)))
+                .add(uints.element(srcSlot))
+                .toVar();
+            const v = packedVertex.bitAnd(uint(0xffffff));
             const model = mat4FromStorage(models, inst.mul(uint(16)));
             const localPos = vec3(
                 positions.element(v.mul(uint(3))),
                 positions.element(v.mul(uint(3)).add(uint(1))),
                 positions.element(v.mul(uint(3)).add(uint(2)))
-            );
+            ).toVar();
             const localNormal = normalize(
                 vec3(
                     normals.element(v.mul(uint(3))),
@@ -623,29 +984,84 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     normals.element(v.mul(uint(3)).add(uint(2)))
                 )
             );
-            mat.positionNode = model.mul(vec4(localPos, 1.0)).xyz;
+            // 三角形号超出区间（每实例固定 384 个顶点的补齐部分）：UE 输出 (0, 0, 0, 1) 的退化位置
+            const worldPos = model.mul(vec4(localPos, 1.0)).xyz;
+            // WPO（UE NaniteRasterizer.usf:2623-2645 硬件路径的顶点变换）：
+            //   WorldPositionOffset = 0; if (Flags & NANITE_CULLING_FLAG_ENABLE_WPO) WorldPositionOffset = EvaluateWorldPositionOffset();
+            //   PointTranslatedWorld = mul( float4( InputVert.Position, 1 ), LocalToWorld ).xyz + WorldPositionOffset;
+            // 记录旗标逐簇开关；顶点阶段求值（UE 的 VertexParameters：局部位置 / 位移前世界位置 / 实例 / 时间）
+            let worldPosFinal = worldPos;
+            if (wpo) {
+                const wpoOn = d0
+                    .bitAnd(uint(0x1f))
+                    .bitAnd(uint(NANITE_CULLING_FLAG.ENABLE_WPO))
+                    .notEqual(uint(0))
+                    .toVar();
+                const offset = wpo.definition.offset({
+                    positionLocal: localPos,
+                    positionWorld: worldPos,
+                    instanceIndex: inst,
+                    time: wpo.time
+                });
+                worldPosFinal = select(wpoOn, worldPos.add(offset), worldPos).toVar();
+            }
+            mat.positionNode = select(triValid, worldPosFinal, vec3(0.0));
+            if (shadow) {
+                // UE NaniteRasterizer.usf:2699-2705：关闭近裁剪的视图把顶点放到恒定深度 0.5（绕开硬件
+                // 深度裁剪；正交投影 clip.w = 1，x/y 不受 z 影响），真实深度由片元写出
+                const viewPos = cameraViewMatrix.mul(vec4(worldPosFinal, 1.0));
+                const clampedWorld = cameraWorldMatrix
+                    .mul(vec4(viewPos.xy, this.m_uShadowHalfDepthZ, 1.0))
+                    .xyz;
+                mat.castShadowPositionNode = select(
+                    this.m_uShadowDepthClamp.greaterThan(0.5),
+                    clampedWorld,
+                    worldPos
+                );
+                // UE NaniteRasterizer.usf:3295-3310 + NaniteWritePixel.ush:81-84：Clip.z / Clip.w 插值
+                // 深度（与 three 自身的裁剪位置同式 P × V × M × local），深度钳制视图 saturate
+                // （"When near clipping is disabled we need to move the geometry"）
+                const clip = cameraProjectionMatrix.mul(viewPos);
+                const clipZW = varying(vec2(clip.z, clip.w));
+                const deviceZ = clipZW.x.div(clipZW.y);
+                mat.depthNode = select(
+                    this.m_uShadowDepthClamp.greaterThan(0.5),
+                    clamp(deviceZ, 0.0, 1.0),
+                    deviceZ
+                );
+                // UE 阴影光栅用的是材质自己的单/双面判定（光栅器不翻面）：软件路径按同一判定剔除
+                // 背面，硬件段不走 three 的 shadowSide 默认值（单面材质默认画背面），两条路径同一批面
+                mat.shadowSide = mat.side;
+            }
             // normal/uv 由 fragment 阶段消费，必须显式 varying 化：storage 拉取引用
             // u32 vertexIndex，three 以 flat varying（@interpolate(flat)）把它传进
             // fragment——每三角形只取引发顶点一个顶点的数据。UV 退化成每三角形一个
             // texel 的马赛克（叶卡近看整片纯色平板的根因），法线退化成块面受光。
             // varying() 强制顶点阶段取值 + 跨三角形线性插值。
-            // 双面材质的背面法线翻转（three 默认法线路径的 negateOnBackSide / UE
-            // GetNaniteTwoSidedSign）：自定义 normalNode 会整体替换默认法线
-            // （NodeMaterial.setupNormal），默认路径的 faceDirection 翻转随之丢失。
-            // 背面朝向相机的面按未翻转法线着色发黑（卡车甲板上面在资产里绕序反向，
-            // 近看整片黑，而 resolve 逐像素做了翻转）。翻转依赖片元内置量
-            // frontFacing，所以包在 varying 结果外面、在片元阶段求值。
-            mat.normalNode = negateOnBackSide(
-                varying(normalize(model.mul(vec4(localNormal, 0.0)).xyz))
-            );
+            // normalNode 是【视空间】法线（three 的 materialNormal = normalView，
+            // 默认链 = modelNormalMatrix × n → cameraViewMatrix → 片元 normalize）。
+            // 实例矩阵块是 RTE 世界矩阵（positionNode = model × 局部位置），所以
+            // 世界法线还必须乘 cameraViewMatrix：此前直接把世界法线当视空间法线
+            // 交给着色，等于把法线按相机姿态（tilt/heading）转错了空间——硬件路径
+            // 与 resolve（视空间法线）同一片叶子亮度差近 10 倍的根因。
+            // varying 里只放依赖顶点的世界法线（storage 拉取必须在顶点阶段求值），
+            // 视矩阵乘法、normalize、背面翻转（依赖片元内置量 frontFacing，
+            // NodeMaterial.setupNormal 的自定义法线会丢掉默认路径的 faceDirection
+            // 翻转）都在片元阶段做——与 three 默认链同构。
+            const worldNormal = varying(model.mul(vec4(localNormal, 0.0)).xyz);
+            const geomNormal = negateOnBackSide(
+                normalize(cameraViewMatrix.mul(vec4(worldNormal, 0.0)).xyz)
+            ).toVar();
+            let normalNode: Node = geomNormal;
+            // 拉取式 UV（片元阶段的 varying）；无 UV 存储时为 null
+            let uvFetched: Node | null = null;
             if (uvs) {
-                const uvFetched = varying(
+                uvFetched = varying(
                     vec2(
                         uvs.element(v.mul(uint(2))),
                         uvs.element(v.mul(uint(2)).add(uint(1)))
                     )
                 );
-                mat.uvNode = uvFetched;
                 // map 采样必须显式走拉取式 UV：MaterialNode.COLOR 的 map 节点用默认
                 // uv() 属性（r187 MaterialReferenceNode texture(null) 不消费 uvNode），
                 // 而 batched 索引是打包值（inst<<24|vtx），多实例时对 slot≥1 越界——
@@ -658,35 +1074,54 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 // 颜色 = 基础色因子 × 贴图（glTF baseColor = baseColorFactor ×
                 // baseColorTexture，线性空间）。因子取纯色引用：materialColor 在
                 // 材质挂着 map 时是 color × map(默认 uv)，不是纯色。
+                // 引用必须显式绑定到【本批处理材质】：materialReference 绑定的是"正在构建的
+                // 材质"，阴影 pass 里 three 把 colorNode 移植到覆盖材质上求 alpha，那里的 color
+                // 是 undefined（NodeMaterial:ShadowMaterial）→ 更新 uniform 时读 undefined.r 抛错。
                 if (mat.map) {
-                    mat.colorNode = texture(mat.map, uvFetched).mul(
-                        materialReference("color", "color")
-                    );
+                    mat.colorNode = texture(mat.map, uvFetched).mul(reference("color", "color", mat));
                     mat.map = null;
                 }
+                // 金属度/粗糙度/AO/自发光同理必须显式接管（否则单纹素常数，见
+                // NaniteMaterialSlots）；真实光栅化下隐式 LOD 有效
+                wireStandardTextureSlots(mat, slot => texture(slot, uvFetched));
+                // 切空间法线贴图：three 的切线架靠 uv() 属性求导（此处是哑值），
+                // 换成 positionView / 拉取式 uv 的真实屏幕导数
+                const normalMap = mat.normalMap as Texture | null | undefined;
+                if (normalMap?.isTexture === true) {
+                    normalNode = tangentSpaceNormalMap({
+                        normal: geomNormal,
+                        q0: positionView.dFdx(),
+                        q1: positionView.dFdy(),
+                        st0: uvFetched.dFdx(),
+                        st1: uvFetched.dFdy(),
+                        sample: texture(normalMap, uvFetched),
+                        format: normalMap.format,
+                        scale: materialReference("normalScale", "vec2"),
+                        flip: node => negateOnBackSide(node)
+                    });
+                }
             }
+            mat.normalNode = normalNode;
             // FlywaveStandard 的 mip-fade alphaTestNode 硬编码 uv attribute（序号索引下
-            // 读越界）——重写为基于拉取式 uvNode 的同款 mip 渐弱阈值
+            // 读越界）——重写为基于拉取式 UV 的同款 mip 渐弱阈值
             const fly = mat as unknown as {
                 alphaTestNode?: unknown;
                 alphaTest: number;
-                uvNode?: unknown;
             };
-            if (fly.alphaTestNode !== undefined && fly.uvNode) {
+            if (fly.alphaTestNode !== undefined && uvFetched) {
                 const map = src.map as { image?: { width?: number; height?: number } } | null;
                 const texSize = Math.max(
                     map?.image?.width ?? 1024,
                     map?.image?.height ?? 1024,
                     1024
                 );
-                const texelsPerPixel = fwidth(fly.uvNode as never).length().mul(float(texSize));
+                const texelsPerPixel = fwidth(uvFetched).length().mul(float(texSize));
                 const mipLevel = log2(max(texelsPerPixel, float(1)));
                 const fade = smoothstep(float(1), float(5), mipLevel);
                 fly.alphaTestNode = float(fly.alphaTest).mul(max(float(1).sub(fade), float(0.1)));
             }
             return mat;
         });
-        this.m_batchedMaterials.set(pipeline, out);
         return out;
     }
 
@@ -706,6 +1141,26 @@ export class NaniteRenderer implements NaniteRenderBackend {
             local = new Sphere(center, radius);
             this.m_localSpheres.set(asset, local);
         }
+        // WPO：UE 实例的 LocalBoundsExtent 在 CPU 侧已含材质的位移范围（实例级剔除不外扩，GPU 只在
+        // 节点级外扩）——实例求值 WPO 时包围球按 MaxWPOExtent 的最大分量（世界空间）扩大
+        const definition = this.m_wpo.get(asset)?.definition;
+        if (definition && mesh.worldPositionOffset) {
+            const m = mesh.matrixWorld.elements;
+            const scale = Math.max(
+                Math.hypot(m[0], m[1], m[2]),
+                Math.hypot(m[4], m[5], m[6]),
+                Math.hypot(m[8], m[9], m[10])
+            );
+            const worldExtent = Math.max(
+                Math.abs(definition.maxExtent[0]),
+                Math.abs(definition.maxExtent[1]),
+                Math.abs(definition.maxExtent[2])
+            );
+            return new Sphere(
+                local.center.clone().applyMatrix4(mesh.matrixWorld),
+                local.radius * scale + worldExtent
+            );
+        }
         return local.clone().applyMatrix4(mesh.matrixWorld);
     }
 
@@ -722,10 +1177,695 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
         while (pool.length <= chunk) {
             const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_sharedCut);
-            pipeline.setParams(this.m_errorTargetPx);
+            pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
             pool.push(pipeline);
         }
         return pool[chunk];
+    }
+
+    // ---------------- 阴影视图（UE RenderShadowDepthAtlasNanite） ----------------
+
+    /**
+     * 每资产阴影视图的割管线池（分块规则同主 pass）：与主视图管线【分开】——同一帧里阴影视图
+     * 的割集写在阴影 pass 之前就绪、主视图的割集要到主 pass 绘制时才被消费，共用一套管线会
+     * 让后跑的阴影视图割集覆盖主视图割集。所有阴影视图管线共用 m_shadowShared（每个级联一个 HZB 槽，
+     * 各级联轮流使用同一批管线：槽号在视图指纹里，换级联必重跑割）。
+     */
+    private getShadowPipeline(asset: NaniteAsset, chunk: number): GpuCutPipeline {
+        let pool = this.m_shadowPipelines.get(asset);
+        if (!pool) {
+            pool = [];
+            this.m_shadowPipelines.set(asset, pool);
+        }
+        while (pool.length <= chunk) {
+            const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_shadowShared);
+            pipeline.setNearClip(true);
+            pipeline.setParams(this.shadowErrorTargetPx(), this.m_hwEdgePx);
+            pool.push(pipeline);
+        }
+        return pool[chunk];
+    }
+
+    /** 阴影视图的目标屏幕误差 = 主视图目标 × 2^r.Shadow.NaniteLODBias（见 m_shadowLodBias） */
+    private shadowErrorTargetPx(): number {
+        return this.m_errorTargetPx * 2 ** this.m_shadowLodBias;
+    }
+
+    /** 全部阴影视图割管线（只读；CPU 镜像割取流式需求信号用） */
+    get shadowPipelines(): readonly GpuCutPipeline[] {
+        const out: GpuCutPipeline[] = [];
+        const seen = new Set<NaniteAsset>();
+        for (const mesh of this.m_active) {
+            const asset = mesh.asset;
+            if (seen.has(asset)) continue;
+            seen.add(asset);
+            const pool = this.m_shadowPipelines.get(asset);
+            if (pool) {
+                for (const pipeline of pool) out.push(pipeline);
+            }
+        }
+        return out;
+    }
+
+    /** 阴影视图的软光栅器（只读；单元测试 / 诊断用） */
+    get shadowRasters(): readonly NaniteSoftwareRaster[] {
+        return this.m_shadowRasterList;
+    }
+
+    /** 阴影图集深度缓冲（只读；单元测试回读用） */
+    get shadowDepthBuffer(): NaniteDepthBuffer | null {
+        return this.m_shadowDepth;
+    }
+
+    /** 把阴影视图入口挂到帧场景的渲染前钩子（链式：保留已有的钩子） */
+    private hookScene(scene: Object3D): void {
+        if (this.m_hookedScene === scene) {
+            return;
+        }
+        this.unhookScene();
+        const previous = scene.onBeforeRender;
+        scene.onBeforeRender = (
+            r: WebGPURenderer,
+            s: Object3D,
+            camera: Camera,
+            renderTarget: RenderTargetSize | null
+        ) => {
+            previous.call(scene, r, s, camera, renderTarget);
+            this.onSceneBeforeRender(r, camera, renderTarget);
+        };
+        this.m_hookedScene = scene;
+        this.m_hookedPrevious = previous;
+        this.attachShadowDepthMesh();
+    }
+
+    private unhookScene(): void {
+        if (!this.m_hookedScene) {
+            return;
+        }
+        this.m_hookedScene.onBeforeRender = this.m_hookedPrevious as never;
+        this.m_hookedScene = null;
+        this.m_hookedPrevious = null;
+    }
+
+    /**
+     * 场景渲染前钩子（Renderer.render 开头、渲染列表构建之前；阴影 pass 也是一次
+     * `renderer.render(scene, shadow.camera)`，所以每个级联各触发一次）。
+     * three 的阴影 pass 以阴影覆盖材质（isShadowPassMaterial）渲染场景——这正是 UE 的"一个
+     * 阴影视图"：在此跑该视图的剔除 + 只写深度光栅，阴影 pass 随后的绘制命令消费它们的产出
+     * （renderer.compute 每次调用自成命令缓冲立即提交，阴影 pass 的绘制命令在其 render() 末尾
+     * 才提交，先后有序）。
+     */
+    private onSceneBeforeRender(
+        renderer: WebGPURenderer,
+        camera: Camera,
+        renderTarget: RenderTargetSize | null
+    ): void {
+        const scene = this.m_hookedScene;
+        const sceneOverride = (
+            scene as { overrideMaterial?: Material & { isShadowPassMaterial?: boolean } } | null
+        )?.overrideMaterial;
+        if (!sceneOverride || sceneOverride.isShadowPassMaterial !== true) {
+            return;
+        }
+        this.renderShadowView(renderer, camera, renderTarget);
+    }
+
+    /**
+     * 一个阴影视图（ShadowDepthRendering.cpp:1496-1683）：
+     *   FPackedView（视图矩阵 = 阴影视图、ViewRect = 整张阴影图、MaxPixelsPerEdgeMultipler =
+     *   1 / ComputeNaniteShadowsLODScaleFactor()、Flags = ShouldClampToNearPlane() ? 0 : NEAR_CLIP）
+     *   → IRenderer::Create(…PrevAtlasHZB) → DrawGeometry（剔除 + 分箱 + 光栅）
+     *   → Nanite::EmitShadowMap（整张深度图搬进阴影图）。
+     */
+    private renderShadowView(
+        renderer: WebGPURenderer,
+        shadowCamera: Camera,
+        renderTarget: RenderTargetSize | null
+    ): void {
+        const width = renderTarget?.width ?? 0;
+        const height = renderTarget?.height ?? 0;
+        if (!(width > 0 && height > 0) || !renderTarget) {
+            return;
+        }
+        if (this.shadowStats.views === 0) {
+            this.shadowStats.frames++;
+        }
+        this.lastShadowView = { camera: shadowCamera, width, height, renderTarget };
+        // Initializer.Flags = ProjectedShadowInfo->ShouldClampToNearPlane() ? 0u : NANITE_VIEW_FLAG_NEAR_CLIP
+        // （:1560-1561 "Orthographic shadow projections want depth clamping rather than clipping"）。
+        // FProjectedShadowInfo::ShouldClampToNearPlane()（ShadowRendering.h:828）=
+        // IsWholeSceneDirectionalShadow() || (bPreShadow && bDirectionalLight)——本仓的阴影视图只有
+        // 引擎 CSM 的级联（正交）；透视阴影视图保留近裁剪
+        const ortho = (shadowCamera as { isOrthographicCamera?: boolean }).isOrthographicCamera === true;
+        const clampToNearPlane = ortho;
+        const nearClip = !clampToNearPlane;
+        const projection = shadowCamera.projectionMatrix.elements;
+        this.m_uShadowDepthClamp.value = clampToNearPlane ? 1 : 0;
+        if (clampToNearPlane) {
+            // 正交投影 clip.w = 1、clip.z = e[10]·z_view + e[14]：clip.z = 0.5 的视空间 z
+            this.m_uShadowHalfDepthZ.value = (0.5 - projection[14]) / projection[10];
+        }
+        // 阴影相机图层 = 主相机图层 ∪ 阴影专用层（three updateShadow 的复制规则 + 本层）
+        shadowCamera.layers.mask = (this.m_mainCamera?.layers.mask ?? 1) | (1 << SHADOW_LAYER_BIT);
+        this.m_capabilities ??= detectNaniteCapabilities(renderer);
+        const software = this.rasterizer === "software";
+        const compute = renderer as unknown as ComputeRenderer;
+        const depth = this.ensureShadowDepth(width, height);
+        // PrevAtlasHZB（ShadowDepthRendering.cpp:1597 `PrevAtlasHZBs[AtlasIndex]`）：每个阴影视图（本仓 = 每个
+        // 级联相机）一座上一帧深度的金字塔，深度 = 本图集的 Nanite 深度缓冲（RasterContext.DepthBuffer，
+        // :1640-1653）。软件光栅才有深度可建；没有上一帧（首帧）= UE 的 PrevAtlasHZB == nullptr，
+        // 主遍不做遮挡判定
+        const slot = this.shadowSlotOf(shadowCamera);
+        const hzbSource = this.shadowHzbSource(depth, projection, ortho);
+        let occlusion = false;
+        if (software) {
+            this.m_shadowShared.setRasterSource(slot, hzbSource);
+            occlusion = this.m_shadowShared.activateSlot(slot);
+        } else {
+            // 纯硬件模式没有 Nanite 光栅深度：槽 0 恒为空 = 关闭遮挡判定
+            this.m_shadowShared.activateSlot(0);
+        }
+
+        // 实例级（UE NaniteInstanceCulling.usf:301-309 + FCullingContext::Frustum()）：
+        //   IsPrimitiveShown：bIsShadowPass && !bCastShadow → 不画；
+        //   BoxCullFrustum(LocalBoxCenter, LocalBoxExtent, …, bIsOrtho, bNearClip, …)：
+        //   if (bIsOrtho || !bNearClip) return BoxCullFrustumOrtho(…)（NaniteHZBCull.ush:543-552）
+        const useOrthoCull = ortho || clampToNearPlane;
+        const clipZ: [number, number] = [-projection[10], projection[14]];
+        const viewProjection = this.m_scratchViewProjection.multiplyMatrices(
+            shadowCamera.projectionMatrix,
+            shadowCamera.matrixWorldInverse
+        );
+        const casters = new Map<NaniteAsset, NaniteMesh[]>();
+        const distances = new Map<NaniteMesh, number>();
+        for (const mesh of this.m_instances) {
+            if (mesh.castShadow !== true) {
+                continue; // 阴影 pass 只画投射阴影的图元
+            }
+            mesh.updateWorldMatrix(true, false);
+            if (this.shadowViewCulls(mesh, viewProjection, useOrthoCull, nearClip, clipZ)) {
+                continue;
+            }
+            let list = casters.get(mesh.asset);
+            if (!list) {
+                list = [];
+                casters.set(mesh.asset, list);
+            }
+            list.push(mesh);
+            // RTE 相机在原点：球心模长即到主相机的距离（割池溢出时先丢远处实例，同主 pass）
+            distances.set(mesh, this.worldSphere(mesh).center.lengthSq());
+        }
+
+        const capacity = this.m_maxInstances * this.m_maxPipelineChunks;
+        const work: ShadowWork[] = [];
+        for (const [asset, meshes] of casters) {
+            meshes.sort((a, b) => (distances.get(a) ?? 0) - (distances.get(b) ?? 0));
+            // 按投射物顺序每 m_maxInstances 个实例一个阴影视图割管线分块。不借用主视图的槽位：
+            // 只在阴影视锥里可见的实例若去主割池占槽，会凭空造出从不跑割的主视图管线
+            const batches = new Map<GpuCutPipeline, NaniteMesh[]>();
+            for (let i = 0; i < meshes.length && i < capacity; i++) {
+                const pipeline = this.getShadowPipeline(asset, Math.floor(i / this.m_maxInstances));
+                let list = batches.get(pipeline);
+                if (!list) {
+                    list = [];
+                    batches.set(pipeline, list);
+                }
+                list.push(meshes[i]);
+            }
+            for (const [pipeline, list] of batches) {
+                const models: Matrix4[] = list.map(mesh => mesh.matrixWorld);
+                pipeline.loadedPages = asset.loadedPages;
+                pipeline.setParams(this.shadowErrorTargetPx(), this.m_hwEdgePx);
+                pipeline.setNearClip(nearClip);
+                // 硬件模式 = NANITE_RENDER_FLAG_FORCE_HW_RASTER（同主 pass）
+                pipeline.setForceHardwareRaster(!software);
+                renderablesDeclare(pipeline, compute);
+                // 遮挡来源 = 本视图激活的槽（上面的 activateSlot），共享状态不在这里动
+                //（r.Shadow.NaniteUseHZB 默认 1）
+                work.push({
+                    asset,
+                    pipeline,
+                    meshes: list,
+                    cut: pipeline.prepareInstances(
+                        compute,
+                        shadowCamera,
+                        models,
+                        height,
+                        width,
+                        OCCLUSION_FROM_ACTIVE_SLOT,
+                        list.map(mesh => this.instanceWpo(mesh))
+                    )
+                });
+            }
+        }
+
+        // UE InitRasterContext：bClearTarget = true → AddClearVisBufferPass 清本视图的深度缓冲
+        depth.clearForRaster(renderer);
+        // 分阶段派发（同主 pass）：各管线的 reset（prepareInstances 内）已全部完成 → 全部 main → 全部分箱
+        let cut = false;
+        for (const item of work) {
+            if (item.cut) {
+                item.pipeline.dispatchMain(compute);
+                cut = true;
+            }
+        }
+        for (const item of work) {
+            if (item.cut) {
+                item.pipeline.dispatchBinning(compute);
+            }
+        }
+        // 硬件段：路由到硬件的簇由阴影视图的批处理段直接画进阴影图（阴影 pass 的绘制命令）
+        const rasters: NaniteSoftwareRaster[] = [];
+        for (const item of work) {
+            const parent = item.meshes[0].parent as Object3D;
+            this.showSegments(this.ensureShadowSegments(item.asset, item.pipeline, parent, compute));
+            this.shadowStats.instances += item.meshes.length;
+            if (software) {
+                const raster = this.getShadowRaster(item.pipeline, item.asset);
+                if (raster) {
+                    raster.raster({
+                        renderer,
+                        instanceCount: item.meshes.length,
+                        viewportWidth: width,
+                        viewportHeight: height,
+                        nearPlane: shadowCamera.near,
+                        models: item.pipeline.modelsData
+                    });
+                    rasters.push(raster);
+                }
+            }
+        }
+        for (const raster of rasters) {
+            raster.onScenePass(renderer, shadowCamera);
+        }
+        // 两遍遮挡（UE CullingConfig.bTwoPassOcclusion = true，ShadowDepthRendering.cpp:1601；
+        // NaniteCullRaster.cpp:7022-7084）：主遍光栅深度 → 帧中 HZB（BuildPreviousOccluderHZB）→ OCCLUSION_POST
+        // → PostPassBinning → 后遍光栅。帧中剔除 / 分箱只在本帧割重跑的管线上做（候选只在割重跑时产生）；
+        // 后遍光栅每帧都跑（深度缓冲每帧清屏）
+        if (software && cut && occlusion) {
+            this.m_shadowShared.setPostHzbSource(hzbSource);
+            this.m_shadowShared.dispatchPostHzb(renderer);
+            for (const item of work) {
+                if (item.cut) {
+                    item.pipeline.dispatchPost(compute);
+                    item.pipeline.dispatchPostBinning(compute);
+                }
+            }
+        }
+        for (const raster of rasters) {
+            if (raster.pipeline.hasPostCut) {
+                raster.dispatchPost(renderer);
+            }
+        }
+        // 后遍硬件段（消费后遍分箱；阴影 pass 的绘制命令）
+        for (const item of work) {
+            if (item.pipeline.hasPostCut) {
+                this.showSegments(
+                    this.ensureShadowPostSegments(
+                        item.asset,
+                        item.pipeline,
+                        item.meshes[0].parent as Object3D,
+                        compute
+                    )
+                );
+            }
+        }
+        // NaniteEmitShadow：软件光栅写了深度图，才点亮深度写出三角（整图搬进阴影图）
+        if (rasters.length > 0 && this.m_shadowDepthMesh) {
+            this.m_uShadowMapSize.value.set(width, height);
+            this.m_uInvHost.value
+                .copy((this.m_shadowDepthMesh.parent as Object3D).matrixWorld)
+                .invert();
+            this.m_shadowDepthMesh.visible = true;
+        }
+        // "Shadow.AtlasHZB"（ShadowDepthRendering.cpp:1640-1653）：DrawGeometry 之后由本视图的最终深度
+        // （主遍 + 后遍）重建金字塔 → 下一帧主遍的 PrevAtlasHZB
+        if (software) {
+            this.m_shadowShared.setPostHzbSource(hzbSource);
+            this.m_shadowShared.dispatchHzb(renderer);
+        }
+        this.shadowStats.views++;
+    }
+
+    /**
+     * 两遍遮挡的后遍阶段（UE NaniteCullRaster.cpp:7022-7084）：主遍光栅已把本帧深度写进可见性缓冲 →
+     *   ① 帧中 HZB（"BuildPreviousOccluderHZB"：BuildHZBFurthest，每格最远表面）
+     *   ② 各割管线 OCCLUSION_POST（只重测主遍记下的被遮挡候选）+ PostPassBinning
+     *   ③ 后遍软件光栅（消费后遍分箱）；后遍硬件段随后由场景 pass 直接绘制
+     * 全部在本帧最后一个光栅器派发完主遍之后、任何 resolve 网格绘制之前提交（renderer.compute 立即
+     * 提交、与随后的绘制命令同队列有序）。只在"本帧有割重跑"时运行：被遮挡候选只在割重跑时产生。
+     * 硬件直接绘制的簇不经过可见性缓冲，帧中 HZB 只含软件光栅的深度（比 UE 少了硬件段；后遍多找回
+     * 的簇会在 resolve 的深度测试里被场景深度挡住，只是多做功，不会错画）。纯硬件模式没有软件光栅
+     * 深度，不运行后遍（单遍遮挡）。
+     */
+    private runPostOcclusion(renderer: WebGPURenderer): void {
+        const cut = this.m_cutPipelines;
+        if (cut.length > 0 && this.m_sharedCut.occlusionActive && this.m_vis) {
+            // ①② 只在本帧有割重跑时做（结果随割集缓存）
+            const compute = renderer as unknown as ComputeRenderer;
+            this.buildPostHzb(renderer);
+            for (const pipeline of cut) {
+                pipeline.dispatchPost(compute);
+                pipeline.dispatchPostBinning(compute);
+            }
+        }
+        // ③ 后遍光栅每帧都跑：可见性缓冲逐帧翻转清屏，后遍找回了簇的管线必须逐帧重画它们
+        for (const raster of this.m_frameRasters) {
+            if (raster.pipeline.hasPostCut) {
+                raster.dispatchPost(renderer);
+            }
+        }
+    }
+
+    /** 两遍遮挡的帧中 HZB（UE "BuildPreviousOccluderHZB"）：把本帧软件光栅写进可见性缓冲的深度归约成第二座金字塔 */
+    buildPostHzb(renderer: WebGPURenderer): void {
+        const target = this.m_vis;
+        // 深度约定取割内核本帧实际消费的视图参数（clip.z = A·w + B，A = −e[10]，B = e[14]）
+        const inputs = this.m_cutPipelines.find(pipeline => pipeline.cullInputs())?.cullInputs();
+        if (!target || !inputs) {
+            return;
+        }
+        let id = this.m_targetIds.get(target);
+        if (id === undefined) {
+            id = this.m_nextTargetId++;
+            this.m_targetIds.set(target, id);
+        }
+        this.m_sharedCut.setPostHzbSource({
+            id,
+            width: target.width,
+            height: target.height,
+            depthWord: (pixel: Node) => target.depthWordAt(pixel),
+            depthA: -inputs.view.clipZ[0],
+            depthB: inputs.view.clipZ[1],
+            ortho: inputs.view.ortho > 0.5
+        });
+        this.m_sharedCut.dispatchPostHzb(renderer);
+    }
+
+    /** 后遍硬件段（每个主视图割管线一个；惰性创建，与主遍段挂同一个实例父节点） */
+    private ensurePostSegments(
+        asset: NaniteAsset,
+        pipeline: GpuCutPipeline,
+        parent: Object3D,
+        renderer: ComputeRenderer
+    ): BatchedSegments {
+        const existing = this.m_postSegments.get(pipeline);
+        if (existing) {
+            return existing;
+        }
+        renderablesDeclare(pipeline, renderer);
+        const vertex = this.getVertexStorage(asset);
+        const materials = this.getBatchedMaterials(asset, pipeline, vertex, false, true);
+        const created = this.buildSegments(
+            asset,
+            pipeline,
+            parent,
+            materials,
+            `nanite-batched-post-${this.m_postSegmentList.length}`,
+            false,
+            true
+        );
+        this.m_postSegments.set(pipeline, created);
+        this.m_postSegmentList.push(created);
+        return created;
+    }
+
+    /**
+     * UE FCullingContext::Frustum() 的实例包围盒剔除（NaniteCullingCommon.ush:528-555）：
+     * LocalBox = 资产包围盒（实例局部），LocalToTranslatedWorld = 实例矩阵（RTE 世界）。
+     * 返回 true = 整盒在视锥外。
+     */
+    private shadowViewCulls(
+        mesh: NaniteMesh,
+        viewProjection: Matrix4,
+        useOrthoCull: boolean,
+        nearClip: boolean,
+        clipZ: readonly [number, number]
+    ): boolean {
+        const meta = mesh.asset.meta;
+        const min = meta.boundsMin;
+        const max = meta.boundsMax;
+        const centerLocal: [number, number, number] = [
+            (min[0] + max[0]) / 2,
+            (min[1] + max[1]) / 2,
+            (min[2] + max[2]) / 2
+        ];
+        const extentLocal: [number, number, number] = [
+            (max[0] - min[0]) / 2,
+            (max[1] - min[1]) / 2,
+            (max[2] - min[2]) / 2
+        ];
+        const localToClip = this.m_scratchLocalToClip
+            .multiplyMatrices(viewProjection, mesh.matrixWorld)
+            .elements;
+        const cull = useOrthoCull
+            ? boxCullFrustumOrtho(centerLocal, extentLocal, localToClip, nearClip)
+            : boxCullFrustumPerspective(centerLocal, extentLocal, localToClip, clipZ);
+        return !cull.visible;
+    }
+
+    /**
+     * 阴影图集深度缓冲（UE FRasterContext 的 RasterContextSize = AtlasSize）。尺寸随阴影图；换尺寸 =
+     * 换缓冲：绑定旧缓冲的阴影视图光栅器与深度写出三角随之作废，按新缓冲惰性重建。
+     */
+    private ensureShadowDepth(width: number, height: number): NaniteDepthBuffer {
+        if (
+            this.m_shadowDepth &&
+            this.m_shadowDepth.width === width &&
+            this.m_shadowDepth.height === height
+        ) {
+            return this.m_shadowDepth;
+        }
+        const next = new NaniteDepthBuffer(width, height);
+        this.m_shadowDepth = next;
+        this.m_shadowRasterList.length = 0;
+        this.m_shadowRasters = new WeakMap();
+        const old = this.m_shadowDepthMesh;
+        if (old) {
+            old.removeFromParent();
+            (old.material as Material).dispose();
+            old.geometry.dispose();
+        }
+        const mesh = this.buildShadowDepthMesh(next);
+        mesh.visible = false;
+        this.m_shadowDepthMesh = mesh;
+        this.attachShadowDepthMesh();
+        return next;
+    }
+
+    /** 深度写出三角挂到帧场景根（模型矩阵的逆由 m_uInvHost 抵消） */
+    private attachShadowDepthMesh(): void {
+        const mesh = this.m_shadowDepthMesh;
+        const scene = this.m_hookedScene;
+        if (mesh && scene && mesh.parent !== scene) {
+            scene.add(mesh);
+        }
+    }
+
+    private getShadowRaster(pipeline: GpuCutPipeline, asset: NaniteAsset): NaniteSoftwareRaster | null {
+        const existing = this.m_shadowRasters.get(pipeline);
+        if (existing) {
+            return existing;
+        }
+        if (!this.m_shadowDepth) {
+            return null;
+        }
+        const raster = new NaniteSoftwareRaster(
+            pipeline,
+            this.m_shadowDepth,
+            this.getVertexStorage(asset),
+            this.getResolveMaterials(asset),
+            this.getMaterials(asset),
+            0,
+            this.m_wpo.get(asset) ?? null
+        );
+        this.m_shadowRasters.set(pipeline, raster);
+        this.m_shadowRasterList.push(raster);
+        return raster;
+    }
+
+    /** 阴影视图的批处理段（每个阴影视图割管线一个分块；材质 = 深度钳制置换的批处理材质） */
+    private ensureShadowSegments(
+        asset: NaniteAsset,
+        pipeline: GpuCutPipeline,
+        parent: Object3D,
+        renderer: ComputeRenderer
+    ): BatchedSegments {
+        const existing = this.m_shadowSegments.get(pipeline);
+        if (existing) {
+            return existing;
+        }
+        renderablesDeclare(pipeline, renderer);
+        const vertex = this.getVertexStorage(asset);
+        const materials = this.getBatchedMaterials(asset, pipeline, vertex, true);
+        const created = this.buildSegments(
+            asset,
+            pipeline,
+            parent,
+            materials,
+            `nanite-shadow-${this.m_shadowSegmentList.length}`,
+            true
+        );
+        this.m_shadowSegments.set(pipeline, created);
+        this.m_shadowSegmentList.push(created);
+        return created;
+    }
+
+    /** 级联相机 → HZB 槽（UE PrevAtlasHZBs[AtlasIndex]；按相机对象首次出现的顺序编号，槽 0 留空） */
+    private shadowSlotOf(shadowCamera: Camera): number {
+        let slot = this.m_shadowSlots.get(shadowCamera);
+        if (slot === undefined) {
+            // 相机对象被重建（灯光换了级联设置）时旧槽不再有写方：清表重编
+            if (this.m_shadowSlots.size >= 16) {
+                this.m_shadowSlots.clear();
+            }
+            slot = this.m_shadowSlots.size + 1;
+            this.m_shadowSlots.set(shadowCamera, slot);
+        }
+        return slot;
+    }
+
+    /**
+     * 阴影视图的 HZB 深度来源（UE BuildHZBFurthest(RasterizedDepth = RasterContext.DepthBuffer)）：本图集的
+     * Nanite 深度缓冲 + 视图的投影（设备深度 → 视轴距离的换算）。
+     */
+    private shadowHzbSource(
+        depth: NaniteDepthBuffer,
+        projection: ArrayLike<number>,
+        ortho: boolean
+    ): PostHzbSource {
+        let id = this.m_targetIds.get(depth);
+        if (id === undefined) {
+            id = this.m_nextTargetId++;
+            this.m_targetIds.set(depth, id);
+        }
+        return {
+            id,
+            width: depth.width,
+            height: depth.height,
+            depthWord: (pixel: Node) => depth.depthWordAt(pixel),
+            depthA: projection[10],
+            depthB: projection[14],
+            ortho
+        };
+    }
+
+    /** 阴影视图的后遍硬件段（每个阴影视图割管线一个；材质 = 深度钳制置换的后遍批处理材质） */
+    private ensureShadowPostSegments(
+        asset: NaniteAsset,
+        pipeline: GpuCutPipeline,
+        parent: Object3D,
+        renderer: ComputeRenderer
+    ): BatchedSegments {
+        const existing = this.m_shadowPostSegments.get(pipeline);
+        if (existing) {
+            return existing;
+        }
+        renderablesDeclare(pipeline, renderer);
+        const vertex = this.getVertexStorage(asset);
+        const materials = this.getBatchedMaterials(asset, pipeline, vertex, true, true);
+        const created = this.buildSegments(
+            asset,
+            pipeline,
+            parent,
+            materials,
+            `nanite-shadow-post-${this.m_shadowPostSegmentList.length}`,
+            true,
+            true
+        );
+        this.m_shadowPostSegments.set(pipeline, created);
+        this.m_shadowPostSegmentList.push(created);
+        return created;
+    }
+
+    /**
+     * NaniteEmitShadow.usf（Nanite.cpp:488-528 EmitShadowMap 的全屏 pass）：
+     *   EmitShadowMapPS：uint DepthInt = DepthBuffer[PixelPos]; if (DepthInt != 0) OutDepth = DeviceZ; else discard;
+     * DEPTH_OUTPUT_TYPE：UE 把 reversed-Z 的 DeviceZ 换算成它的非反转阴影图深度（正交 1 − saturate(DeviceZ)，
+     * 透视 有理式）；three 的阴影图本来就是 reversed-Z（阴影相机继承 renderer.reversedDepthBuffer），
+     * 对应输出即 DeviceZ 本身——正交近裁剪关闭时 DeviceZ 可 > 1，光栅写入已 saturate
+     * （= UE 的 saturate，"Clamp that back to the near plane"）。DepthBias 在 UE 是写入侧的常量偏置，
+     * three 在采样侧统一施加（shadow.bias），Nanite 与普通投射物同一套，写入不带偏置。
+     */
+    private buildShadowDepthMesh(depth: NaniteDepthBuffer): Mesh {
+        const geometry = new BufferGeometry();
+        geometry.setAttribute(
+            "position",
+            new Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3)
+        );
+        geometry.boundingSphere = SHADOW_CASTER_BOUNDS.clone();
+        const material = new NodeMaterial();
+        // three 的阴影 pass 把正面材质翻成只画背面（Renderer._shadowSide：投射物画背面以减轻
+        // peter-panning）——本三角不是投射物，是 UE 的全屏 pass（FPixelShaderUtils::AddFullscreenPass
+        // 的默认光栅状态，不翻面）；不显式定 shadowSide 它会被当背面剔掉，阴影图恒空
+        material.shadowSide = material.side;
+        // 全屏三角形的裁剪位置 (x, y, 0.5)——UE EmitCubemapShadowVS（NaniteEmitShadow.usf:64）
+        // `float4(Corner * 4.0f - 1.0f, 0.5f, 1.0f)`：顶点放在裁剪范围中部，真实深度由片元写出。
+        // 不能取 0（远平面边界）：three 的 positionNode 是模型局部坐标，裁剪位置要经
+        // P·V·M·M⁻¹V⁻¹P⁻¹ 往返，float32 误差让 z 落到边界外 → 整个三角形被裁掉、阴影图恒空（实机）。
+        const unprojected = cameraProjectionMatrixInverse.mul(vec4(positionGeometry.xy, 0.5, 1.0));
+        const viewPoint = unprojected.xyz.div(unprojected.w);
+        material.positionNode = this.m_uInvHost
+            .mul(cameraWorldMatrix.mul(vec4(viewPoint, 1.0)))
+            .xyz;
+        // int2 PixelPos = (int2)SvPosition.xy; uint DepthInt = DepthBuffer[PixelPos + SourceOffset];
+        // （SourceOffset = 0：本仓每个级联独占一张阴影图，视图矩形 = 整图）
+        const pixelX = int(floor(screenCoordinate.x));
+        const pixelY = int(floor(screenCoordinate.y));
+        const depthInt = depth.depthRead.element(
+            uint(pixelY)
+                .mul(uint(this.m_uShadowMapSize.x))
+                .add(uint(pixelX))
+        );
+        material.depthNode = bitcast(depthInt, "float");
+        material.colorNode = Fn(() => {
+            Discard(depthInt.equal(uint(0)));
+            return vec4(0.0, 0.0, 0.0, 1.0);
+        })();
+        const mesh = new Mesh(geometry, material);
+        mesh.name = "nanite-shadow-depth";
+        mesh.frustumCulled = false;
+        mesh.castShadow = true;
+        mesh.layers.set(SHADOW_LAYER_BIT);
+        mesh.matrixAutoUpdate = false;
+        mesh.visible = false;
+        return mesh;
+    }
+
+    /** 全部软光栅器（只读；单元测试 / 诊断用）。软件/混合模式下每割管线一个。 */
+    get rasters(): readonly NaniteSoftwareRaster[] {
+        return this.m_rasterList;
+    }
+
+    /** 主视图的共享割资源（只读；单元测试改动 HZB 内容用） */
+    get sharedCut(): NaniteSharedCutResources {
+        return this.m_sharedCut;
+    }
+
+    /** 阴影视图的共享割资源（只读；单元测试读各槽的 PrevAtlasHZB 金字塔用） */
+    get shadowSharedCut(): NaniteSharedCutResources {
+        return this.m_shadowShared;
+    }
+
+    /** 割管线实例表对应的网格（表下标 = 数组下标；最近一次主视图 prepareInstances 的结果，单元测试用） */
+    pipelineInstances(pipeline: GpuCutPipeline): readonly NaniteMesh[] {
+        return this.m_pipelineMeshes.get(pipeline) ?? [];
+    }
+
+    /** 全部割管线（只读；单元测试 / 诊断用）。资产从活动实例枚举——管线表是 WeakMap，不可迭代。 */
+    get pipelines(): readonly GpuCutPipeline[] {
+        const out: GpuCutPipeline[] = [];
+        const seen = new Set<NaniteAsset>();
+        for (const mesh of this.m_active) {
+            const asset = mesh.asset;
+            if (seen.has(asset)) continue;
+            seen.add(asset);
+            const pool = this.m_pipelines.get(asset);
+            if (pool) {
+                for (const pipeline of pool) out.push(pipeline);
+            }
+        }
+        return out;
     }
 
     /** 实例在 asset 割池里的固定槽位（回收优先，总容量受分块数约束）。 */
@@ -771,6 +1911,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         for (const raster of this.m_rasterList) {
             for (const mesh of raster.resolveMeshes) mesh.removeFromParent();
         }
+        // 光栅器作废：清缓存，阶段五按新可见性缓冲惰性重建
         this.m_rasterList.length = 0;
         this.m_rasters = new WeakMap();
         this.m_pipelineIds.clear();
@@ -786,9 +1927,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
         pipeline: GpuCutPipeline,
         asset: NaniteAsset
     ): NaniteSoftwareRaster | null {
+        const wpo = this.m_wpo.get(asset) ?? null;
         const existing = this.m_rasters.get(pipeline);
         if (existing) {
-            return existing;
+            if (existing.wpo === wpo) {
+                return existing;
+            }
+            // 资产换了 WPO 材质图：内核里烤着旧图，resolve 网格同样——整体作废重建
+            for (const mesh of existing.resolveMeshes) mesh.removeFromParent();
+            const index = this.m_rasterList.indexOf(existing);
+            if (index >= 0) this.m_rasterList.splice(index, 1);
+            this.m_rasters.delete(pipeline);
         }
         if (!this.m_vis) {
             return null;
@@ -809,11 +1958,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.getResolveMaterials(asset),
             this.getMaterials(asset),
             id,
-            pipeline.rasterDispatchAttr
+            wpo
         );
         this.m_rasters.set(pipeline, raster);
         this.m_rasterList.push(raster);
-        raster.hardwareRasterEdgePx = this.m_hwEdgePx;
         return raster;
     }
 
