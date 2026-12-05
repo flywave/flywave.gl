@@ -14,9 +14,11 @@ import {
     ellipsoidProjection,
     GeoCoordinates,
     NaniteLoader,
-    setNaniteDebugFlags
+    setNaniteDebugFlags,
+    type NaniteWpoDefinition
 } from "@flywave/flywave.gl";
-import { Group, Vector3, type Mesh } from "three/webgpu";
+import { Group, Vector3, type Mesh, type StorageBufferAttribute } from "three/webgpu";
+import { cos, float, normalize, select, sin, uint, vec3 } from "three/tsl";
 
 import { createExampleMap, demoTerrain, logExampleInfo } from "../common";
 
@@ -37,10 +39,20 @@ const SOURCE_PAIR_X = -210;
 
 /** Resource URL override: `?url=/nanite/truck.nanite.json` for a smoke test. */
 /** 误差目标（像素）：`?err=2` 起始，运行中 [ / ] 键 ±0.5 实时调——直接换算成割集三角形预算 */
+/**
+ * 默认 2.5px（2026-12-04 在基准场景实测选定：用户钉定机位 + forest-layout 快照，
+ * 引擎 heading 路径转 12°/s，相机转动时的帧率）：
+ *   err 1px 28.3fps（35.3ms）/ 1.5px 36.0fps（27.8ms）/ 2px 51.6fps（19.4ms）
+ *   / 2.5px 59.6fps / 3px 60.0fps；静止 ≥59fps。
+ * 消融证明转向时这几十毫秒全是"把约 300 万个三角形光栅化"本身（关软光栅内核→
+ * 60fps；隐藏 nanite→仍 28.7fps；纯硬件→26.4fps），割集/HZB 不是瓶颈。
+ * 误差目标是 Nanite 的质量旋钮（UE MaxPixelError 同义），也是相机移动掉帧的直接
+ * 杠杆；`?err=` 与 [ / ] 键可随时调回 1px 做画质对照。
+ */
 const ERROR_TARGET_FROM_URL = (() => {
     const raw = new URLSearchParams(window.location.search).get("err");
-    const value = raw ? Number.parseFloat(raw) : 1;
-    return Number.isFinite(value) && value > 0 ? value : 1;
+    const value = raw ? Number.parseFloat(raw) : 2.5;
+    return Number.isFinite(value) && value > 0 ? value : 2.5;
 })();
 
 const RESOURCE_URL =
@@ -94,7 +106,19 @@ function createStatusOverlay(): HTMLDivElement {
     window.addEventListener("unhandledrejection", ev =>
         push("rejection", [ev.reason instanceof Error ? ev.reason.stack : ev.reason])
     );
-    navigator.gpu?.requestAdapter().then(adapter =>
+    // Minimal structural typing: @webgpu/types is not a dependency of examples.
+    const gpu = (
+        navigator as unknown as {
+            gpu?: {
+                requestAdapter(): Promise<{
+                    requestDevice(): Promise<{
+                        addEventListener(type: string, listener: (ev: unknown) => void): void;
+                    }>;
+                } | null>;
+            };
+        }
+    ).gpu;
+    gpu?.requestAdapter().then(adapter =>
         adapter?.requestDevice().then(device =>
             device.addEventListener("uncapturederror", ev =>
                 push("gpu", [(ev as unknown as { error: unknown }).error])
@@ -105,11 +129,33 @@ function createStatusOverlay(): HTMLDivElement {
 
 async function main(): Promise<void> {
     const params = new URLSearchParams(window.location.search);
-    // 诊断开关（消元测试）：?nohzb=1 跳过 HZB 重建、?nocompact=1 跳过索引压实
+    // ?solo=1：单树标定台（机位写死；声明须在 createExampleMap 之前）
+    const solo = params.get("solo") === "1";
+    /**
+     * 用户人工摆定的冠内近景固定机位（2026-12-04，12m 冠层内部视角）：
+     * 直接写死【相机世界矩阵】（列主序）——控件滚轮缩放在低帧下与引擎 lookAt
+     * 状态漂移（zoomLevel 读数停在 74m 而实际相机已在 12m），lookAt 参数
+     * 复现不了该位姿。矩阵钉死：引擎 RTE 相机每帧 copy 渲染相机，割集与
+     * resolve 均跟随该位姿。
+     */
+    const SOLO_CAMERA_MATRIX = [
+        0.6122817087140362, 0.716125384922694, -0.3350754276928458, 0,
+        -0.7102930145119098, 0.6843638257322879, 0.16471183189027602, 0,
+        0.34726782561850456, 0.13715169374962163, 0.9276823110266822, 0,
+        -2822186.190923135, 4215675.806751822, 3852802.8337094667, 1
+    ];
+    // 诊断开关（消元测试）：?nohzb=1 跳过 HZB 重建、?nooccl=1 整体关闭遮挡判定、?nopc=1 跳过像素中心剔除（A/B 对拍的参照）、
+    // ?viz=flat|uv|mip|tex|norm 软光栅 resolve 颜色探针
     {
+        const viz = params.get("viz");
         setNaniteDebugFlags({
             skipHzb: params.get("nohzb") === "1",
-            skipCompact: params.get("nocompact") === "1"
+            disableOcclusion: params.get("nooccl") === "1",
+            skipPixelCenter: params.get("nopc") === "1",
+            resolveViz:
+                viz === "flat" || viz === "uv" || viz === "mip" || viz === "tex" || viz === "norm"
+                    ? viz
+                    : "off"
         });
     }
     const canvas = document.getElementById("mapCanvas") as HTMLCanvasElement;
@@ -138,7 +184,17 @@ async function main(): Promise<void> {
             // 原生 MSAA + alphaTest 禁用 early-z，满屏叶卡叠层时成本 ×8；
             // 单采样场景 pass 同时让 HZB 可用。TAA 有拖影（叶卡高对比闪烁会被
             // 历史拉出鬼影），SMAA 无历史、无拖影，静态观感好。
-            postEffects: { antialiasing: "smaa" },
+            // antialiasing 由 ?aa= 切换，默认 smaa（无历史 = 无拖影）。taa 于
+            // 2026-12-04 按用户裁定退出默认（拖影严重），仅 ?aa=taa 显式开启；
+            // ?aa=none 全关。
+            postEffects: {
+                antialiasing:
+                    params.get("aa") === "taa"
+                        ? "taa"
+                        : params.get("aa") === "none"
+                          ? "none"
+                          : "smaa"
+            },
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
             // 开关会被这次重置抹掉）
@@ -146,15 +202,55 @@ async function main(): Promise<void> {
         },
         // 关闭原生 MSAA（配合上面的 SMAA）
         enableNativeWebglAntialias: false,
-        lookAt: {
-            target: { ...ANCHOR, alt: ANCHOR.alt + 2 },
-            // 林场半径 180m：18.0 一屏装下整片（旧的 18.6 是按 110m 林场取的）
-            zoomLevel: 18.0,
-            tilt: 58,
-            heading: 200
-        }
+        lookAt: solo
+            ? {
+                  // 单树标定机位（用户人工摆定，引擎态写死）
+                  target: { lat: 37.400305177426915, lng: 123.80044978896997, alt: 0 },
+                  zoomLevel: 20,
+                  tilt: 60.13346745224822,
+                  heading: 155.1179671034464
+              }
+            : {
+                  // 用户 2026-12-04 摆定并裁定的基准机位（正射俯视：相机高 306.25m、
+                  // heading 175.576°）——写死为默认机位，热重载/刷新后原样恢复，不再
+                  // 要求用户重摆。数值由钉住的相机矩阵反推（target 取地面点，
+                  // distance 306.2459m 对应引擎态 zoom 19.9476），矩阵偏差 < 1e-3。
+                  target: { lat: 37.39997834399809, lng: 123.79982434119637, alt: 0 },
+                  zoomLevel: 19.94759881914659,
+                  tilt: 0,
+                  heading: 175.57598042150448
+              }
     });
     logExampleInfo("nanite-test", mapView);
+
+    // 非 solo 默认机位 = 用户 2026-12-04 亲定的基准视角（82.6m 俯视、heading −117.24°、
+    // zoom 20）：直接写死相机世界矩阵，任何重载/热更新后原样恢复。引擎 lookAt 态在这台引擎
+    // 上有漂移，复现不了该位姿，故以矩阵为准；nanite 割集/剔除跟随渲染相机（RTE copy），
+    // matrixAutoUpdate 保持 true（false 会被 RTE copy 继承而卡住剔除）。
+    // `?pose=far` = 上午的 306m 正射机位（上面的 lookAt 参数），供远近两档对照。
+    if (!solo && params.get("pose") !== "far") {
+        const USER_VIEW_MATRIX = [
+            0.6795, -0.1922, 0.7081, 0, 0.5849, 0.7246, -0.3645, 0,
+            -0.443, 0.6618, 0.6048, 0, -2822119.9312, 4215887.0937, 3852737.1302, 1
+        ];
+        const cam = mapView.camera;
+        cam.matrixAutoUpdate = true;
+        cam.matrix.fromArray(USER_VIEW_MATRIX);
+        cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
+        cam.updateMatrixWorld(true);
+    }
+
+    // ?solo=1：钉死用户标定的相机世界矩阵（不依赖 lookAt 状态机——低帧下
+    // 控件/状态漂移会让 lookAt 参数复现不出该位姿）。矩阵钉死后禁矩阵自动
+    // 更新并禁画布输入；引擎 RTE 相机每帧 copy 渲染相机 → 割集跟随。
+    if (solo && params.get("nopin") !== "1") {
+        const cam = mapView.camera;
+        cam.matrixAutoUpdate = false;
+        cam.matrix.fromArray(SOLO_CAMERA_MATRIX);
+        cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
+        cam.updateMatrixWorld(true);
+        mapView.renderer.domElement.style.pointerEvents = "none";
+    }
 
     // three 渲染器自建 GPU device：把 uncapturederror 钩到真设备上（adapter 级
     // 的 requestDevice 是另一个 device，钩不到渲染器的错误）
@@ -207,18 +303,86 @@ async function main(): Promise<void> {
             }
         }
     }
-    // `?sw=1`：软光栅路径（系统+后端首帧惰性创建，与 mem 旋钮同样重试等待）
-    if (params.get("sw") === "1") {
+    // `?sw=1`：软光栅路径（系统+后端首帧惰性创建，与 mem 旋钮同样重试等待）。
+    // `?vis32=1`：强制可见性缓冲走"两遍 32 位回退"写入（depth 遍 → payload 遍），
+    // 即不暴露 atomic-vec2u-min-max 的浏览器走的那条路径——不用换浏览器就能验证回退路径。
+    if (params.get("vis32") === "1") {
+        (
+            mapView as unknown as {
+                m_naniteSystem?: { m_backend?: { m_fusedOverride: boolean | null } };
+            }
+        ).m_naniteSystem!.m_backend!.m_fusedOverride = false;
+    }
+    // `?hwedge=N`：硬件路由阈值覆盖——默认即 NaniteSoftwareRaster.DEFAULT_HW_EDGE_PX
+    // （2026-12-04 起为 8）；A/B 与弱机器调档用，0 = 纯软件（大三角形全走软光栅）
+    const hwEdgeParam = Number.parseFloat(params.get("hwedge") ?? "");
+    const hwEdge = Number.isFinite(hwEdgeParam) ? hwEdgeParam : null;
+    if (params.get("sw") === "1" || hwEdge !== null) {
         const applySoftware = (): void => {
-            const sys = (mapView as unknown as { m_naniteSystem?: { rasterizer: "hardware" | "software" } }).m_naniteSystem;
+            const sys = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        rasterizer: "hardware" | "software";
+                        hardwareRasterEdgePx: number;
+                    };
+                }
+            ).m_naniteSystem;
             if (sys) {
-                sys.rasterizer = "software";
+                if (params.get("sw") === "1") sys.rasterizer = "software";
+                if (hwEdge !== null) sys.hardwareRasterEdgePx = hwEdge;
             } else {
                 setTimeout(applySoftware, 200);
             }
         };
         applySoftware();
     }
+    // `?shadowbias=<float>`：r.Shadow.NaniteLODBias（UE 默认 1.0；0 = 全细节，>0 = 降细节）——
+    // 阴影视图的目标屏幕误差 = 主视图目标 × 2^bias。N / M 键在档位间切换（见调试台）。
+    const shadowBiasSteps = [0, 0.5, 1, 1.5, 2, 3];
+    const shadowBiasParam = Number.parseFloat(params.get("shadowbias") ?? "");
+    let shadowBiasIndex = Number.isFinite(shadowBiasParam)
+        ? shadowBiasSteps.findIndex(step => Math.abs(step - shadowBiasParam) < 1e-6)
+        : 2;
+    if (shadowBiasIndex < 0) {
+        // 不在档位表上的取值也生效（任意非负实数都是合法 bias）
+        (mapView as unknown as { m_naniteSystem?: { shadowLodBias?: number } }).m_naniteSystem!.shadowLodBias = shadowBiasParam;
+        shadowBiasIndex = 2;
+    }
+    const applyShadowBias = (): void => {
+        const sys = (
+            mapView as unknown as {
+                m_naniteSystem?: { shadowLodBias?: number };
+            }
+        ).m_naniteSystem;
+        if (sys) {
+            sys.shadowLodBias = shadowBiasSteps[shadowBiasIndex];
+        } else {
+            setTimeout(applyShadowBias, 200);
+        }
+    };
+    applyShadowBias();
+    // `?shnbias=<米>` / `?shbias=<深度>`：阴影【查找】偏置（three LightShadow.normalBias / bias，
+    // 逐级联生效；不传 = 引擎 CSM 的默认值 normalBias 0.02 / bias 0）。Nanite 的叶卡在低太阳角下
+    // 斜面自遮挡严重（零/小偏置时整片树冠发暗，三条光栅路径都如此），对拍/观感用 ; / ' 键调档。
+    const shadowNormalBiasSteps = [0.02, 0.1, 0.2, 0.35, 0.5, 1.0, 2.0];
+    const shadowNbParam = Number.parseFloat(params.get("shnbias") ?? "");
+    let shadowNormalBias = Number.isFinite(shadowNbParam) ? shadowNbParam : null;
+    const shadowDepthBiasParam = Number.parseFloat(params.get("shbias") ?? "");
+    let shadowDepthBias = Number.isFinite(shadowDepthBiasParam) ? shadowDepthBiasParam : null;
+    const applyShadowLookupBias = (): void => {
+        if (shadowNormalBias === null && shadowDepthBias === null) return;
+        type ShadowHolder = { shadow?: { camera?: unknown; normalBias?: number; bias?: number } };
+        mapView.scene.traverse(((object: ShadowHolder) => {
+            const shadow = object.shadow;
+            if (!shadow || !shadow.camera) return;
+            if (shadowNormalBias !== null && shadow.normalBias !== shadowNormalBias) {
+                shadow.normalBias = shadowNormalBias;
+            }
+            if (shadowDepthBias !== null && shadow.bias !== shadowDepthBias) {
+                shadow.bias = shadowDepthBias;
+            }
+        }) as never);
+    };
     const boundsMin = tree.asset.meta.boundsMin;
     const boundsMax = tree.asset.meta.boundsMax;
     const size = new Vector3(
@@ -244,8 +408,48 @@ async function main(): Promise<void> {
     // 旋转/缩放/抖动），用于 1 棵 vs N 棵同机位对比 LOD 行为。
     const countRaw = new URLSearchParams(window.location.search).get("count");
     const minimalCount = countRaw ? Number.parseInt(countRaw, 10) : NaN;
-    const minimal = Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8;
-    const spawnCount = minimal ? minimalCount : FOREST_COUNT;
+    // ?solo=1：单树标定台——与 ?count=1 同一棵树（0 号在 (0,-60)），机位写死
+    // （用户 2026-12-03 人工摆定的冠层近景视角，软/硬路径 A/B 固定基准位）
+    const minimal = solo || (Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8);
+    const spawnCount = minimal ? (solo ? 1 : minimalCount) : FOREST_COUNT;
+    // WPO 参数（见下方 "WPO" 段）
+    const wpoModeRaw = params.get("wpo");
+    const wpoMode = wpoModeRaw === "static" || wpoModeRaw === "sway" ? wpoModeRaw : null;
+    const wpoAmp = Number.parseFloat(params.get("wpoamp") ?? "") || 2;
+    const wpoDist = Number.parseFloat(params.get("wpodist") ?? "") || 0;
+
+    // 基准场景快照（2026-12-04 用户裁定：当前视角即基准）：实例位姿存档随包发布
+    // （resources/nanite/forest-layout.json → /nanite/forest-layout.json），默认按
+    // 快照还原——随机撒树每次加载都不同，帧率/画面对比随之失去可比性。`?random=1`
+    // 退回随机撒树。
+    let pinnedInstances: number[][] = [];
+    if (!minimal && params.get("random") !== "1") {
+        try {
+            const response = await fetch("/nanite/forest-layout.json");
+            if (response.ok) {
+                const snapshot: unknown = await response.json();
+                const entries =
+                    snapshot && typeof snapshot === "object" && "instances" in snapshot
+                        ? (snapshot as { instances?: unknown }).instances
+                        : undefined;
+                if (Array.isArray(entries)) {
+                    for (const entry of entries as unknown[]) {
+                        if (!Array.isArray(entry) || entry.length < 7) {
+                            continue;
+                        }
+                        const numbers = (entry as unknown[]).map(value =>
+                            typeof value === "number" ? value : Number.NaN
+                        );
+                        if (numbers.every(Number.isFinite)) {
+                            pinnedInstances.push(numbers);
+                        }
+                    }
+                }
+            }
+        } catch (error) {
+            console.warn("nanite-test 基准场景快照加载失败，退回随机撒树", error);
+        }
+    }
 
     // One tangent frame at the anchor; instances live in its local Z-up space.
     const group = new Group() as unknown as MapAnchor;
@@ -264,6 +468,12 @@ async function main(): Promise<void> {
         if (minimal) {
             // 确定性横排：间距 9m，朝向 0，等比 1——只留下"树的数量"这一个变量
             instance.position.set((i - (spawnCount - 1) / 2) * 9, -60, 0);
+        } else if (pinnedInstances[i]) {
+            // 基准场景快照：位置 / 绕 Z 转角 / 三轴缩放原样还原（含 0 号对照位）
+            const [x, y, z, rotationZ, scaleX, scaleY, scaleZ] = pinnedInstances[i];
+            instance.position.set(x, y, z);
+            instance.rotation.z = rotationZ;
+            instance.scale.set(scaleX, scaleY, scaleZ);
         } else if (i === 0) {
             // 0 号实例钉到林缘对照位（?src=1 时与源树成一条东西向对照线）
             instance.position.set(SOURCE_PAIR_X, -44, 0);
@@ -276,21 +486,87 @@ async function main(): Promise<void> {
             instance.rotation.z = Math.random() * Math.PI * 2;
             instance.scale.setScalar(0.8 + Math.random() * 0.45);
         }
+        // UE IsPrimitiveShown：阴影 pass 只画 bCastShadow 的图元（NaniteInstanceCulling.usf:70）。
+        // `?castshadow=0`：Nanite 实例不投射阴影（阴影 A/B 的"关"侧）
+        instance.castShadow = params.get("castshadow") !== "0";
+        // `?wpo=static|sway`：图元级 WPO 求值开关（UE PRIMITIVE_SCENE_DATA_FLAG_EVALUATE_WORLD_POSITION_OFFSET）
+        // 与按距离关闭（InstanceWPODisableDistance，`?wpodist=<米>`，0 = 不关闭）。材质图只挂在主资产上
+        // （见下方 setWorldPositionOffset），别的资产的实例开关无意义。
+        instance.worldPositionOffset = wpoMode !== null;
+        instance.worldPositionOffsetDisableDistance = wpoDist;
         group.add(instance);
     }
 
+    // ─── WPO（UE 材质的 World Position Offset）──────────────────────────────
+    // `?wpo=static`：确定性静态位移——沿"相机（RTE 原点）→ 该顶点位移前世界位置"的径向，偶数实例
+    //                向外、奇数实例向内，幅度 `?wpoamp=`（米，默认 2）。不依赖时间，GPU 输出可以在
+    //                CPU 上逐值复算（wpo 用例的数值对账）；径向对任意机位都垂直穿过最近的视锥面。
+    // `?wpo=sway`  ：随时间摆动（观感用）。
+    // `?wpodist=<米>`：实例包围盒中心到主相机超过该距离就不再求值 WPO（UE InstanceWPODisableDistance）。
+    const wpoOffsetOf = (
+        instanceIndex: number,
+        world: [number, number, number]
+    ): [number, number, number] | null => {
+        if (wpoMode !== "static") return null;
+        const length = Math.hypot(world[0], world[1], world[2]) || 1;
+        const sign = (instanceIndex & 1) === 0 ? 1 : -1;
+        const k = (sign * wpoAmp) / length;
+        return [world[0] * k, world[1] * k, world[2] * k];
+    };
+    if (wpoMode !== null) {
+        const definition: NaniteWpoDefinition =
+            wpoMode === "static" ?
+                {
+                    offset: ({ positionWorld, instanceIndex }) =>
+                        normalize(positionWorld).mul(
+                            float(wpoAmp).mul(
+                                select(instanceIndex.bitAnd(uint(1)).equal(uint(0)), float(1), float(-1))
+                            )
+                        ),
+                    maxExtent: [wpoAmp, wpoAmp, wpoAmp]
+                }
+            :   {
+                    offset: ({ instanceIndex, time }) => {
+                        const phase = time.mul(1.3).add(float(instanceIndex).mul(1.7));
+                        return vec3(sin(phase).mul(wpoAmp), 0.0, cos(phase.mul(0.7)).mul(wpoAmp * 0.5));
+                    },
+                    maxExtent: [wpoAmp, 0, wpoAmp * 0.5]
+                };
+        const applyWpo = (): void => {
+            const sys = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        setWorldPositionOffset: (asset: unknown, def: NaniteWpoDefinition) => void;
+                    };
+                }
+            ).m_naniteSystem;
+            if (sys) {
+                sys.setWorldPositionOffset(tree.asset, definition);
+            } else {
+                setTimeout(applyWpo, 200);
+            }
+        };
+        applyWpo();
+    }
+
     // `?src=1`：原始 GLB 对照树（引擎 glTF 管线，Y-up 自动转正），原尺寸
-    // 无旋转，与 0 号 nanite 实例（x=-120,y=-44）排成东西向对照线——
-    // 同锚点同光照，直接 A/B 形体与细节差异。
+    // 无旋转。默认与 0 号 nanite 实例（x=-120,y=-44）排成东西向对照线；
+    // solo 模式下把对照树放到单树旁侧 2.5m——钉死机位一帧内直接 A/B
+    // 软光栅 nanite vs 硬件 glTF 原模型（形体和细节的硬参照）。
     if (new URLSearchParams(window.location.search).get("src") === "1") {
         try {
             const { loadGLTF, GLTFLoader, createThreeSceneFromGLTF, postProcessGLTF } =
                 await import("@flywave/flywave.gl");
-            const gltf = await loadGLTF("/nanite/hornbeam_field02.glb", GLTFLoader);
+            // 对照源模型随 nanite 资产切换：truck 资产配 truck 源 GLB
+            const srcGlb = RESOURCE_URL.includes("truck")
+                ? "/nanite/truck_source.glb"
+                : "/nanite/hornbeam_field02.glb";
+            const gltf = await loadGLTF(srcGlb, GLTFLoader);
             const { scene: sourceTree } = createThreeSceneFromGLTF(postProcessGLTF(gltf));
-            for (const dx of [-22, -44]) {
+            const offsets = solo ? [[12, -60]] : [[-22, -44], [-44, -44]];
+            for (const [dx, dy] of offsets) {
                 const clone = sourceTree.clone(true);
-                clone.position.set(SOURCE_PAIR_X + dx, -44, 0);
+                clone.position.set(solo ? dx : SOURCE_PAIR_X + dx, dy, 0);
                 group.add(clone);
             }
         } catch (error) {
@@ -330,6 +606,7 @@ async function main(): Promise<void> {
         m_naniteSystem?: {
             errorTargetPx: number;
             rasterizer: "hardware" | "software";
+            shadowLodBias?: number;
             stats?: {
                 liveBytes: number;
                 budget: number;
@@ -358,9 +635,33 @@ async function main(): Promise<void> {
             applyErrorTarget();
             event.preventDefault();
         }
+        // 阴影查找偏置（LightShadow.normalBias，档位见 shadowNormalBiasSteps）：; − / ' +
+        if (event.key === ";" || event.key === "'") {
+            const current = shadowNormalBias ?? 0.02;
+            let index = shadowNormalBiasSteps.findIndex(step => step >= current - 1e-9);
+            if (index < 0) index = shadowNormalBiasSteps.length - 1;
+            index = Math.min(
+                shadowNormalBiasSteps.length - 1,
+                Math.max(0, index + (event.key === "'" ? 1 : -1))
+            );
+            shadowNormalBias = shadowNormalBiasSteps[index];
+            applyShadowLookupBias();
+            event.preventDefault();
+        }
+        // 阴影视图 LOD bias（r.Shadow.NaniteLODBias）：N − / M +
+        if (event.key === "n" || event.key === "N" || event.key === "m" || event.key === "M") {
+            shadowBiasIndex = Math.min(
+                shadowBiasSteps.length - 1,
+                Math.max(0, shadowBiasIndex + (event.key === "m" || event.key === "M" ? 1 : -1))
+            );
+            applyShadowBias();
+            event.preventDefault();
+        }
     });
     const updateStatus = (): void => {
         applyErrorTarget();
+        // 级联阴影对象由引擎 CSM 在首个阴影 pass 里惰性创建：每帧把偏置档位推过去（只在变化时写）
+        applyShadowLookupBias();
         const meta = tree.asset.meta;
         const sys = nanite.m_naniteSystem;
         const backend = sys?.m_backend;
@@ -382,12 +683,352 @@ async function main(): Promise<void> {
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
             `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
+            `阴影 LOD bias ${sys ? sys.shadowLodBias : "?"} ( N / M ) · 查找 normalBias ${shadowNormalBias ?? "引擎默认"} ( ; / ' ) · 视图 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.views ?? 0} · 投射实例 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.instances ?? 0}`,
             memLine,
             errorLine
         ].join("\n");
         requestAnimationFrame(updateStatus);
     };
     updateStatus();
+
+    // ─── 软/硬光栅 A/B 调试台 ────────────────────────────────────────────────
+    // 单树标定（?solo=1，机位钉死）下软/硬逐像素对比用；任何场景可用。
+    //   Tab        硬件 ↔ 软件（记住软件子档）      1 / 2 / 3   硬件 / 混合 / 纯软件
+    //   , / .      混合阈值 − / +（像素：0 1 2 4 8 16 32 64）
+    //   B          闪烁对比（硬件 ↔ 软件交替，?ab=<ms> 间隔，默认 700）
+    //   V          分屏对比：左 = 按键前一帧快照，右 = 切到另一档后的实时画面，
+    //              鼠标拖分界线；V / Esc 退出
+    //   S          当前帧存 PNG（nanite-<模式>.png）
+    //   N / M      阴影视图 LOD bias − / +（r.Shadow.NaniteLODBias，档位 0 0.5 1 1.5 2 3；?shadows=1 时生效）
+    //   ; / '      阴影查找 normalBias − / +（LightShadow.normalBias，档位 0.02 … 2；?shadows=1 时生效）
+    // 状态只在按键时改；面板每帧只把"脏"状态推给系统（外部/自动化设值不被覆盖）。
+    // 软/硬路由三角形数每 300ms 读回一次光栅器诊断槽（NaniteSoftwareRaster：
+    // 0 候选 / 3 软光栅化 / 10 路由到硬件 / 12+2m 材质 m 的硬件数 / 13+2m 溢出
+    // 标志；getArrayBufferAsync 的 offset/count 单位是字节）。
+    type AbRasterMode = "hardware" | "software";
+    interface AbNaniteSystem {
+        rasterizer: AbRasterMode;
+        hardwareRasterEdgePx: number;
+        m_backend?: { m_rasterList?: Array<{ scratchAttr: StorageBufferAttribute }> };
+    }
+    interface AbReadback {
+        getArrayBufferAsync(
+            attribute: StorageBufferAttribute,
+            target: null,
+            offset: number,
+            count: number
+        ): Promise<ArrayBuffer>;
+    }
+    interface AbCompare {
+        root: HTMLDivElement;
+        clip: HTMLDivElement;
+        image: HTMLImageElement;
+        bar: HTMLDivElement;
+        split: number;
+        dragging: boolean;
+        url: string;
+        layout: () => void;
+    }
+    const abCanvas = mapView.renderer.domElement;
+    const abModeParam = params.get("mode");
+    const abEdgeSteps = [0, 1, 2, 4, 8, 16, 32, 64];
+    const abBlinkMs = Math.max(100, Number.parseFloat(params.get("ab") ?? "") || 700);
+    let abMode: AbRasterMode =
+        abModeParam === "hw"
+            ? "hardware"
+            : abModeParam === "hybrid" ||
+                abModeParam === "pure" ||
+                params.get("sw") === "1"
+              ? "software"
+              : "hardware";
+    /** 混合阈值（px）；0 = 纯软件。URL 未指定时首次接触系统后取系统当前值 */
+    let abEdge = abModeParam === "pure" ? 0 : (hwEdge ?? Number.NaN);
+    let abHybridEdge = Number.isFinite(abEdge) && abEdge > 0 ? abEdge : 8;
+    let abBlink = params.get("blink") === "1";
+    let abDirty = true;
+    let abNextBlink = 0;
+    let abCompare: AbCompare | null = null;
+    const abTag = (mode: AbRasterMode, edge: number): string =>
+        mode === "hardware" ? "hardware" : edge > 0 ? `hybrid${edge}px` : "pure-software";
+    const abLabel = (mode: AbRasterMode, edge: number): string =>
+        mode === "hardware"
+            ? "硬件"
+            : edge > 0
+              ? `混合（≥${edge}px 走硬件）`
+              : "纯软件";
+    const abSetMode = (mode: AbRasterMode, edge?: number): void => {
+        abMode = mode;
+        if (edge !== undefined) {
+            abEdge = edge;
+            if (edge > 0) {
+                abHybridEdge = edge;
+            }
+        }
+        abBlink = false;
+        abDirty = true;
+    };
+    const abExitCompare = (): void => {
+        if (!abCompare) {
+            return;
+        }
+        window.removeEventListener("resize", abCompare.layout);
+        abCompare.root.remove();
+        URL.revokeObjectURL(abCompare.url);
+        abCompare = null;
+    };
+    const abEnterCompare = (): void => {
+        const leftMode = abMode;
+        const leftLabel = abLabel(leftMode, abEdge);
+        // toBlob 取调用时刻的位图；左半冻结在切换前的这一档
+        abCanvas.toBlob(blob => {
+            if (!blob || abCompare) {
+                return;
+            }
+            const root = document.createElement("div");
+            root.id = "nanite-ab-compare";
+            root.style.cssText = [
+                "position:fixed",
+                "z-index:20",
+                "overflow:hidden",
+                "cursor:ew-resize",
+                "touch-action:none"
+            ].join(";");
+            const clip = document.createElement("div");
+            clip.style.cssText = "position:absolute;left:0;top:0;height:100%;overflow:hidden";
+            const image = document.createElement("img");
+            const url = URL.createObjectURL(blob);
+            image.src = url;
+            image.draggable = false;
+            image.style.cssText = "position:absolute;left:0;top:0;max-width:none;display:block";
+            const bar = document.createElement("div");
+            bar.style.cssText =
+                "position:absolute;top:0;height:100%;width:2px;background:#fff;box-shadow:0 0 4px rgba(0,0,0,0.9)";
+            const caption = document.createElement("div");
+            caption.style.cssText = [
+                "position:absolute",
+                "top:8px",
+                "left:50%",
+                "transform:translateX(-50%)",
+                "color:#fff",
+                "font:12px/1.5 monospace",
+                "background:rgba(0,0,0,0.65)",
+                "padding:4px 10px",
+                "border-radius:4px",
+                "white-space:pre",
+                "pointer-events:none"
+            ].join(";");
+            const rightLabel = abLabel(
+                leftMode === "hardware" ? "software" : "hardware",
+                abEdge
+            );
+            caption.textContent = `A ${leftLabel}（冻结快照）  │  ${rightLabel}（实时）  ·  V / Esc 退出`;
+            root.append(clip, image, bar, caption);
+            const view: AbCompare = { root, clip, image, bar, split: 0.5, dragging: false, url, layout: () => undefined };
+            view.layout = (): void => {
+                const rect = abCanvas.getBoundingClientRect();
+                root.style.left = `${rect.left}px`;
+                root.style.top = `${rect.top}px`;
+                root.style.width = `${rect.width}px`;
+                root.style.height = `${rect.height}px`;
+                image.style.width = `${rect.width}px`;
+                image.style.height = `${rect.height}px`;
+                clip.style.width = `${view.split * 100}%`;
+                bar.style.left = `${view.split * rect.width - 1}px`;
+            };
+            const setSplit = (event: PointerEvent): void => {
+                const rect = abCanvas.getBoundingClientRect();
+                view.split = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                view.layout();
+            };
+            root.addEventListener("pointerdown", (event: PointerEvent) => {
+                view.dragging = true;
+                root.setPointerCapture(event.pointerId);
+                setSplit(event);
+            });
+            root.addEventListener("pointermove", (event: PointerEvent) => {
+                if (view.dragging) {
+                    setSplit(event);
+                }
+            });
+            const endDrag = (event: PointerEvent): void => {
+                view.dragging = false;
+                if (root.hasPointerCapture(event.pointerId)) {
+                    root.releasePointerCapture(event.pointerId);
+                }
+            };
+            root.addEventListener("pointerup", endDrag);
+            root.addEventListener("pointercancel", endDrag);
+            window.addEventListener("resize", view.layout);
+            document.body.appendChild(root);
+            view.layout();
+            abCompare = view;
+        }, "image/png");
+        // 右半：切到另一档
+        abSetMode(leftMode === "hardware" ? "software" : "hardware");
+    };
+    window.addEventListener("keydown", (event) => {
+        if (event.metaKey || event.ctrlKey || event.altKey) {
+            return;
+        }
+        switch (event.code) {
+            case "Tab":
+                abSetMode(abMode === "hardware" ? "software" : "hardware");
+                break;
+            case "Digit1":
+                abSetMode("hardware");
+                break;
+            case "Digit2":
+                abSetMode("software", abHybridEdge);
+                break;
+            case "Digit3":
+                abSetMode("software", 0);
+                break;
+            case "Comma":
+            case "Period": {
+                const current = Number.isFinite(abEdge) ? abEdge : 8;
+                const index = abEdgeSteps.findIndex(step => step >= current);
+                const base = index >= 0 && abEdgeSteps[index] === current ? index : index < 0 ? abEdgeSteps.length - 1 : index - 1;
+                const next = Math.min(abEdgeSteps.length - 1, Math.max(0, base + (event.code === "Period" ? 1 : -1)));
+                abSetMode("software", abEdgeSteps[next]);
+                break;
+            }
+            case "KeyB":
+                abBlink = !abBlink;
+                abNextBlink = 0;
+                break;
+            case "KeyV":
+                if (abCompare) {
+                    abExitCompare();
+                } else {
+                    abEnterCompare();
+                }
+                break;
+            case "KeyS":
+                abCanvas.toBlob(blob => {
+                    if (!blob) {
+                        return;
+                    }
+                    const link = document.createElement("a");
+                    link.href = URL.createObjectURL(blob);
+                    link.download = `nanite-${abTag(abMode, abEdge)}.png`;
+                    link.click();
+                    setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+                }, "image/png");
+                break;
+            case "Escape":
+                abBlink = false;
+                abExitCompare();
+                break;
+            default:
+                return;
+        }
+        event.preventDefault();
+    });
+    const abPanel = document.createElement("div");
+    abPanel.id = "nanite-ab-panel";
+    abPanel.style.cssText = [
+        "position:absolute",
+        "top:8px",
+        "right:8px",
+        "z-index:30",
+        "color:#fff",
+        "font:12px/1.5 monospace",
+        "background:rgba(0,0,0,0.65)",
+        "padding:8px 10px",
+        "border-radius:4px",
+        "white-space:pre",
+        "text-align:right",
+        "pointer-events:none"
+    ].join(";");
+    document.body.appendChild(abPanel);
+    // 分屏对比层（z-index 20）之上仍能看到状态面板
+    status.style.zIndex = "30";
+    let abDiagSoftware = 0;
+    let abDiagHardware = 0;
+    let abDiagAt = 0;
+    let abDiagBusy = false;
+    let abFrameMs = 16.7;
+    let abLastFrame = performance.now();
+    let abPanelAt = 0;
+    const abTick = (): void => {
+        requestAnimationFrame(abTick);
+        const now = performance.now();
+        abFrameMs += (now - abLastFrame - abFrameMs) * 0.1;
+        abLastFrame = now;
+        const sys = (mapView as unknown as { m_naniteSystem?: AbNaniteSystem })
+            .m_naniteSystem;
+        if (abBlink && now >= abNextBlink) {
+            abNextBlink = now + abBlinkMs;
+            abMode = abMode === "hardware" ? "software" : "hardware";
+            abDirty = true;
+        }
+        if (sys && abDirty) {
+            if (!Number.isFinite(abEdge)) {
+                abEdge = sys.hardwareRasterEdgePx;
+                abHybridEdge = abEdge > 0 ? abEdge : abHybridEdge;
+            }
+            sys.rasterizer = abMode;
+            sys.hardwareRasterEdgePx = abEdge;
+            abDirty = false;
+        }
+        const rasters = sys?.m_backend?.m_rasterList;
+        const raster = rasters?.[rasters.length - 1];
+        // 光栅器没派发过内核时（全部材质都是 BLEND）scratch 缓冲在 GPU 上还不存在，不能回读
+        if (
+            raster &&
+            (raster as unknown as { hasDispatched: boolean }).hasDispatched &&
+            abMode === "software" &&
+            !abDirty &&
+            now - abDiagAt >= 300 &&
+            !abDiagBusy
+        ) {
+            abDiagBusy = true;
+            const readback = mapView.renderer as unknown as AbReadback;
+            readback
+                .getArrayBufferAsync(raster.scratchAttr, null, 0, 48)
+                .then(async buffer => {
+                    const slots = new Uint32Array(buffer);
+                    abDiagSoftware = slots[3];
+                                    // 硬件段：各割管线分箱元数据里的 HWCount 之和（UE RasterGroupMeta.HWCount）
+                    const pipelines = (
+                        sys as unknown as {
+                            m_backend?: { pipelines?: Array<{ binMetaAttr: StorageBufferAttribute }> };
+                        }
+                    ).m_backend?.pipelines;
+                    let hw = 0;
+                    for (const pipeline of pipelines ?? []) {
+                        const meta = new Uint32Array(
+                            await readback.getArrayBufferAsync(pipeline.binMetaAttr, null, 0, 3 * 4)
+                        );
+                        hw += meta[2] ?? 0;
+                    }
+                    abDiagHardware = hw;
+                })
+                .catch((error: unknown) => {
+                    console.warn("nanite A/B 诊断读回失败", error);
+                })
+                .finally(() => {
+                    abDiagBusy = false;
+                    abDiagAt = performance.now();
+                });
+        }
+        if (now - abPanelAt < 150) {
+            return;
+        }
+        abPanelAt = now;
+        const edge = Number.isFinite(abEdge) ? abEdge : 0;
+        const diagLine =
+            abMode === "software"
+                ? `软光栅 ${abDiagSoftware} tris · 硬件段 ${abDiagHardware} 簇`
+                : "软光栅 — · 硬件路由 —（硬件模式）";
+        abPanel.textContent = [
+            `光栅 ${abLabel(abMode, edge)}${abBlink ? " · 闪烁对比" : ""}${abCompare ? " · 分屏对比" : ""}`,
+            `帧 ${abFrameMs.toFixed(1)}ms`,
+            diagLine,
+            `Tab 切换 · 1硬件 2混合 3纯软 · ,.阈值 · B闪烁 · V分屏 · S存图`
+        ].join("\n");
+    };
+    abTick();
 
     // `?red=1`：批处理段换纯红基础节点材质（隔离 FlywaveStandard 材质层的二分开关）
     if (new URLSearchParams(window.location.search).get("red") === "1") {
@@ -512,7 +1153,101 @@ async function main(): Promise<void> {
         })();
     }
 
-    Object.assign(window, { naniteTest: { mapView, loader, tree, group } });
+    // wpo：页面钩子的位移在 CPU 上的复算（static 模式 offsetOf(实例号, 顶点位移前世界位置)；别的模式返回 null）
+    const naniteTest = {
+        mapView,
+        loader,
+        tree,
+        group,
+        wpo: { mode: wpoMode, amplitude: wpoAmp, disableDistance: wpoDist, offsetOf: wpoOffsetOf }
+    };
+    Object.assign(window, { naniteTest });
+    // 调试 / 对拍：导出各级联阴影图（覆盖 + 深度分段，比较采样），见 shadow-debug.ts。
+    // 用法：await naniteTest.dumpShadowMaps(size)；结果带 length 的 typed array，经 CDP 回传需先 Array.from。
+    // 调试：像素中心剔除审计（见 hzb-debug.ts）。用法：await naniteTest.hzbAudit()
+    Object.assign(naniteTest, {
+        // 伪造阴影视图同址金字塔（上一帧 / 帧中）；null 恢复
+        hzbForge: (forge: { prev: number; post: number } | null): void => {
+            setNaniteDebugFlags({ forgeInPlace: forge });
+        }
+    });
+    Object.assign(naniteTest, {
+        hzbAudit: async (): Promise<unknown> => {
+            const { pixelCenterAudit } = await import("./hzb-debug");
+            const backend = (
+                mapView as unknown as { m_naniteSystem?: { m_backend?: { pipelines?: readonly unknown[] } } }
+            ).m_naniteSystem?.m_backend;
+            return pixelCenterAudit(mapView.renderer, (backend?.pipelines ?? []) as never);
+        }
+    });
+    Object.assign(naniteTest, {
+        dumpShadowMaps: async (size = 512): Promise<unknown[]> => {
+            const { dumpShadowMaps } = await import("./shadow-debug");
+            return (
+                await dumpShadowMaps(mapView.renderer, mapView.scene, size)
+            ).map(dump => ({ ...dump, band: Array.from(dump.band) }));
+        }
+    });
+
+    // `?test=1`：跑页内单元测试（nanite-test/unit-tests.ts，GPU 缓冲对账），结果挂
+    // window.__naniteTestResults，由 scripts/nanite-gpu-tests.mjs 读取并转成退出码。
+    if (params.get("test") === "1") {
+        void (async () => {
+            const { runNaniteUnitTests } = await import("./unit-tests");
+            const out = window as unknown as { __naniteTestResults?: unknown };
+            out.__naniteTestResults = { done: false };
+            const backendOf = () =>
+                (mapView as unknown as { m_naniteSystem?: { m_backend?: { pipelines: readonly unknown[] } } })
+                    .m_naniteSystem?.m_backend;
+            try {
+                const report = await runNaniteUnitTests(
+                    () => backendOf()?.pipelines as never,
+                    () =>
+                        (
+                            backendOf() as unknown as { rasters?: readonly unknown[] } | undefined
+                        )?.rasters as never,
+                    mapView.renderer,
+                    // 阴影视图输入（?shadows=1 且实例投射阴影时非空）：UE RenderShadowDepthAtlasNanite 的对账用例
+                    () => {
+                        const backend = backendOf() as unknown as {
+                            shadowPipelines?: readonly unknown[];
+                            shadowRasters?: readonly unknown[];
+                            shadowDepthBuffer?: unknown;
+                            shadowSharedCut?: unknown;
+                            lastShadowView?: unknown;
+                        } | undefined;
+                        const system = (
+                            mapView as unknown as { m_naniteSystem?: { shadowLodBias?: number } }
+                        ).m_naniteSystem;
+                        if (!backend?.lastShadowView) return null;
+                        return {
+                            pipelines: backend.shadowPipelines ?? [],
+                            rasters: backend.shadowRasters ?? [],
+                            depth: backend.shadowDepthBuffer ?? null,
+                            shared: backend.shadowSharedCut,
+                            shadowFrames: () =>
+                                (
+                                    backend as unknown as { shadowStats?: { frames: number } }
+                                ).shadowStats?.frames ?? 0,
+                            lastView: backend.lastShadowView,
+                            errorTargetPx,
+                            lodBias: system?.shadowLodBias ?? 1
+                        } as never;
+                    },
+                    () => mapView.camera as never
+                );
+                out.__naniteTestResults = report;
+                for (const r of report.results) {
+                    const tag = r.skipped ? "SKIP" : r.passed ? "PASS" : "FAIL";
+                    console[r.skipped || r.passed ? "info" : "error"](`[nanite-test] ${tag} ${r.name}${r.detail ? ` — ${r.detail}` : ""}`);
+                }
+                console.info(`[nanite-test] ${report.passed} passed, ${report.failed} failed, ${report.skipped} skipped`);
+            } catch (error) {
+                out.__naniteTestResults = { done: true, passed: 0, failed: 1, skipped: 0, results: [{ name: "suite", passed: false, skipped: false, detail: String(error) }] };
+                console.error("[nanite-test] suite crashed", error);
+            }
+        })();
+    }
 }
 
 void main().catch((error: unknown) => {
