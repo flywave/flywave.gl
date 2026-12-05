@@ -7,6 +7,10 @@
 不要凭记忆。标定页：`flywave-examples/src/nanite-test`（`?sw=1` 软光栅、`?solo=1`
 钉死机位、`?src=1` 源 GLB 对照、`?viz=flat|uv|mip|tex|norm` resolve 探针）。
 
+> **2026-12-05 起以文末「UE 数据流移植落地（2026-12-05）」一节为准**：光栅内核、簇内顶点
+> 缓存、逐簇路由 + 分箱、GPU 清屏、资产硬前提、CPU 镜像割都已按 UE 5.8.4 重做；本文前面
+> 各节里与之冲突的"不变量"已就地标注作废。
+
 `rasterizer="software"` 现在是**混合光栅**：最长投影边超过 `hardwareRasterEdgePx`
 （缺省 32px）或碰近裁剪面的三角形交给硬件（硬件路由段，批处理材质直接画进主 pass），
 其余进软件光栅 + resolve；`hardwareRasterEdgePx ≤ 0` 才是纯软件。
@@ -27,11 +31,29 @@
   数每帧调用次数、用 `queue.onSubmittedWorkDone()` 估 GPU 完成、并用"跳过某类
   compute 派发"的消融（包 `frame.renderer.compute`）把成本归到具体内核。两个标签页
   同时渲染时 GPU 完成时间互相污染，只信 rAF 间隔与消融差值。
+- **观感问题必须近景实拍，远距离像素统计不算数**（用户 2026-12-04 当场否决 194m
+  的对比："这么远距离对比能看出问题？"）：怀疑某处显示不对，把相机拉到几米内，同
+  机位（或对源 GLB 用**相同的相对机位**：相机相对树根的偏移与朝向不变）抓 硬件 /
+  纯软件 / 源 GLB（`?src=1`）三张，出放大条带自己先看。194m 处整棵树才 110px，
+  树皮质感这类问题根本看不见。先看图再谈统计。
+- **外观对不上时先分"选了不同的面"还是"同一面着色不同"**：回读两路的场景深度，逐像素
+  判定是否同一表面（线性深度差 ≤0.25m），把颜色差按类别拆开统计。深度一半像素不同
+  说明帧本身不确定（抖动/相机在动），先让帧确定再比。
+- **归因用运行时二分，不改源码**：两条路径的材质都在场景树里（硬件批处理段网格的
+  材质名 = 源材质名如 `MI_EuropeanHornbeam_TwoSided`，resolve 材质名
+  `nanite-resolve-<m>`；`NaniteRenderer.m_batchedMaterials` 是 WeakMap 不可迭代）。
+  对两路同时把槽位钉成常数（`roughnessNode/metalnessNode`、`normalNode`、
+  `envNode = vec3(0.5)`、`colorNode = vec4(0.5,…, 原 colorNode.a)`），看哪一项让偏差
+  归零；全钉归零说明差在输入，全钉仍差说明是对象级上下文（灯光/位置/矩阵）。
+  硬件材质的 `colorNode.aNode` 是贴图节点（`.uvNode/.value` 可取），可在运行时改成
+  `.level(解析级)` 做"硬件显式 mip"对照。
 
 ## 光栅内核（UE `RasterizeTri` / `TNaniteWritePixel`）
 
-- **覆盖 = 像素中心采样**：`min(b0, b1, b2) >= 0`（三条半平面同号于 area）。UE 不是保守
-  覆盖。保守覆盖会让公共边像素被两侧三角形争抢，属性跳变成网格暗线栅格、细栏杆肥边。
+- ~~**覆盖 = 像素中心采样**：`min(b0, b1, b2) >= 0`（三条半平面同号于 area）。~~ **作废
+  （2026-12-05）**：内核现按 UE `SetupTriangle`（1/256 像素定点边函数 + 左上填充约定 +
+  `MaxPixel = MinPixel + 63` 钳位）/ `RasterizeTri_Rect` / `RasterizeTri_Scanline` 原样移植，
+  见文末。仍成立的教训：不要改成保守覆盖（公共边像素被两侧争抢 → 属性跳变暗线栅格）。
 - **重心配对**：`edgeFunction(a, b, p)` 是边 (a→b) 的边函数 = **顶点 b 之后那个顶点**
   （即对边）的重心系数 ×area。分量 i 用对边 (i+1, i+2)：`b0 = edge(s1,s2,p)/area`，
   `b1 = edge(s2,s0,p)/area`，`b2 = edge(s0,s1,p)/area`。配错 = 三角形内深度/UV/法线
@@ -45,10 +67,25 @@
   等价于硬件的 `gl_FrontFacing`。全屏三角形没有面向信息，不翻就是背光面发暗。
 - MASK 材质在光栅阶段逐像素 alpha 剪枝（不过阈值不参与深度竞争）；BLEND 不进可见性
   缓冲，走硬件透明回退段。
-- 近平面：三顶点 w 都要大于近平面，否则与近平面相交的三角形投影爆炸成全屏楔形。
-  缺省（混合光栅）下这类三角形路由给硬件（硬件精确裁剪在 z=near）；只有
-  `hardwareRasterEdgePx ≤ 0` 的纯软件模式才丢弃（相机贴甲板 0.35m 实测：纯软件深度
-  覆盖 284,604px 满是破洞，混合 500,002px = 硬件 500,172px）。
+- ~~近平面：三顶点 w 都要大于近平面……纯软件模式才丢弃~~ **作废（2026-12-05）**：光栅器
+  里不再有近面门控（UE 没有）。碰近/远裁剪面的簇在**剔除阶段**按 `bUseHWRaster |= Cull.bNeedsClipping`
+  路由到硬件段（`GpuCutPipeline.emit`），纯软件模式（阈值 ≤0 = `MinPixelsPerEdgeHW` +∞）
+  下这类簇不画。
+- **可见性缓冲的半区布局两种模式必须一致**（2026-12-04 修）：非融合 = depth/payload
+  各 `2N` u32（parity 选前/后半区）；融合（`atomic-vec2u-min-max`）的 packed 缓冲
+  曾只开 `2N`（单缓冲），但光栅写入（`packedAtomic.element(parity·N + i)`）、resolve
+  读取（`(parity·N + i)·2`）、`flipAndClear`（区间 `[parity·2N, +2N]`）全按半区索引
+  → 第一次翻转（parity=1）区间越出数组。现为 `4N` u32 / `storage(…, "uvec2", 2N)`。
+  **症状**：页面一打开就抛
+  `OperationError: Failed to execute 'writeBuffer' on 'GPUQueue': Number of bytes to
+  write is too large`（栈在 three `WebGPUAttributeUtils.updateAttribute`）。
+  **这条报错与分辨率无关**：Chromium `GPUQueue::WriteBufferImpl` 的判定是
+  `data_element_count > (data.size() − data_byte_offset) / bytes_per_element`
+  ——请求写入量超过**源数组剩余长度**，不是任何绝对上限。看到它就去查
+  `addUpdateRange(start, count)` 的 `start + count` 是否越出 `attribute.array.length`。
+  本机 macOS/Metal 走 `fallback32`，融合分支在支持该特性的浏览器上才首帧触发——
+  改可见性缓冲布局时必须把两种模式分别过一遍这笔账（见上例的区间核算）。
+  显存：两种模式都是 16B/像素（1280×720 ≈ 14.7MB，6K 满屏 ≈ 326MB）。
 
 ## resolve（全屏三角形 + 工厂材质克隆）
 
@@ -143,11 +180,52 @@
   路由 54=54，索引表与 compact 逐个相等）；用户 12m 机位深度覆盖 混合 99,204 / 纯软件
   99,243 / 硬件 99,297；碰近裁剪面见上；森林 500 实例默认机位 混合与纯软件逐像素
   平均差 0.96（远处三角形都小于阈值，全走软件）。
-- **软/硬观感并不一致（遗留，未解决）**：同机位硬件/混合 vs 纯软件的像素平均差
-  （最大通道）——卡车 A/B 机位 5.8（甲板 68 vs 61），卡车 12m 掠射角甲板 26 vs 53
-  （硬件偏暗偏蓝），树 12m 冠内 46（硬件把大叶片画成亮黄绿带叶脉，resolve 是整片暗
-  绿），森林 74m 硬件 30.6（更糊更暗）。阈值越低走硬件观的三角形越多，调阈值前先定
-  哪一边是基准。
+- **软/硬观感不一致——六个根因（2026-12-04 全部定位，前六个已修）**。以硬件为基准
+  （硬件是 three 标准路径），逐个把软件对齐：
+  1. 批处理材质 `normalNode` 交的是世界法线——three 的 `materialNormal = normalView`，
+     `normalNode` 必须是**视空间**（`cameraViewMatrix × 世界法线` 再 `normalize`，外面包
+     `negateOnBackSide`）。症状：同一片叶子软/硬亮度差近十倍、卡车甲板掠射角 26 vs 53。
+  2. 纯软件"缺叶子"不是 bug：碰近裁剪面的三角形纯软件丢弃，混合/硬件照画（UE
+     `bNeedsClipping` 语义）。混合模式才是对的那一边。
+  3. 软光栅不参与 TAA 抖动（`update()` 早于管线、拿到的是未抖动投影）→ 改成场景 pass
+     内惰性派发（resolve 网格 / 硬件路由段的 `onBeforeRender` 触发 `raster.
+     onScenePass`，矩阵取 `camera.projectionMatrix × camera.matrixWorldInverse`）。
+     注意 three 的视矩阵由 `matrixWorldInverse` 来、**不含相机缩放**——自己按
+     position/quaternion 合成会多一个缩放。卡车 12m：软 vs 硬 >90 像素 14651 → 189。
+  4. 解析 mip 原是"三边 UV 跨度/屏幕跨度取最大"的三角形上界（各向异性下系统性偏高，
+     远景偏糊偏暗）→ 改 UE `CalculateBarycentrics` 的重心系数前向差分
+     （`shiftedBarycentrics` + `perspSample`），`mip = log2(max(|DDX|,|DDY|))`（WebGPU
+     各向同性 LOD）。
+  5. alpha 阈值：硬件（`FlywaveStandardMaterial.createMipFadeAlphaTestNode`）对**任意
+     尺寸**三角形都按 `cutoff × max(1 − smoothstep(1,5,log2(max(fwidth(uv)·texSize,1))),
+     0.1)` 衰减；软件原来只对最长边 <2px 的小三角衰减（森林远景叶宽 2–6px、mip 5–6.6
+     时软件阈值 0.333 对硬件 0.033 → 整片偏暗、覆盖偏少）。现两条路径同式
+     （`mipFadeAlphaTest`，`fwidth = |ddx| + |ddy|`，WGSL 定义），比较语义同为
+     "a <= 阈值丢弃"（three 的 `lessThanEqual(alphaTestNode).discard()`）。
+  6. **`material.uvNode` 在 r187 是空操作**（`three/src` 无任何消费点）。three 的
+     `MaterialNode` 对金属度/粗糙度/AO/自发光槽位用**几何 `uv()` 属性**采样，而两条路径
+     的几何 uv 都是哑值（批处理几何 = 打包索引钳到末顶点、resolve 全屏三角形恒 (0,0)）
+     → 不接管就是单纹素常数（hornbeam 叶材质实测：软件粗糙度恒 0.624、硬件恒末顶点
+     texel，逐像素真值均值 0.82）。修法 = `NaniteMaterialSlots.ts`：`wireStandardTextureSlots`
+     把 `roughnessNode/metalnessNode/aoNode/emissiveNode` 按three 公式逐条接到显式采样器
+     （硬件 `texture(slot, uvFetched)`，resolve `texture(slot, uvFinal).level(槽位自己的
+     解析 mip)`）；`tangentSpaceNormalMap` 同理接管法线贴图（此前 resolve 的
+     `normalNode` 覆盖把法线贴图整体丢了），切线架用 three TangentUtils 的无预计算切线
+     公式，导数由调用方给（硬件 `positionView/uv` 的 `dFdx/dFdy`，resolve 重心差分）。
+  - 验收数据（确定性帧：TAA 关 + 屏蔽抖动，深度掩码取"同一表面"像素）：森林 402 棵
+    同表面软/硬比值 0.9994（修前 R+2%/B+4%，>30 像素 7420 → 1008 且零均值）；树干近景
+    7m 硬件 vs 纯软件 >30 像素 0.77%、硬件 vs 源 GLB 1.06%；深度：同模式两帧 100%
+    相同，跨模式 99.78% 像素同一表面。
+  - **未定案（低优先级）**：194m 远景整树（屏上 ~110px）同表面软/硬仍差 ~5–9%，
+    运行时二分已定位到**基础色贴图采样**（颜色钉常数即归零；环境/法线/粗糙度钉常数
+    都不归零），且把硬件也改成显式解析 mip 后偏差不变 → 不是 mip 公式，是软件路径
+    自己的 UV 导数/UV 值与硬件有差，待查。近景无此问题。
+  - **resolve 的位置平面是近似**：`m_uResolveDepth` = 实例原点 NDC z 均值钳到
+    [0.02, 0.98]；far=2580 万 / near=0.5 时 reversed z ≈ 0.5/z，194m 处 z≈0.0026 被
+    钳到 0.02 → 所有 resolve 像素的"世界位置"落在沿射线 25m 处。视线方向精确，但
+    位置相关效果（天空辐照度按高度等）按一个平面近似；本次二分显示环境项不是主因，
+    未改。
+  - 树皮近景三路一致的黑色高光质感**不是渲染问题**，见"构建链"节的资产事实。
 
 ## 构建链（`flywave-nanite-tools`）
 
@@ -157,6 +235,16 @@
   源 GLB 应 ~100% 同号。
 - 判定资产朝向：用 GLB 原始节点变换（scale/rotation/translation）+ `(x, y, z) → (x, -z, y)`
   手算包围盒，与清单 `boundsMin/Max` 对照。
+- **显示"不对"先验资产文件，再查渲染**：`hornbeam_field02.glb`（generator =
+  `Unreal Engine 5.9.0`）里 `MI_EuropeanHornbeam_Tileable_BaseColor` 与
+  `MI_EuropeanHornbeam_Decoration_BaseColor` 两张 1024² 贴图 **RGB 全为 0**（alpha
+  149–255 / 镂空），`roughnessFactor = 0.0196`、`baseColorFactor = 1` → 树干是黑色近镜面
+  塑料质感。nanite 转存如实（`hornbeam.tex2/3.png` 同样全黑），three 直接渲染源 GLB
+  也一样。UE 的 SpeedTree 树皮靠材质图出颜色，glTF 导出器没烘进 baseColor。核对法：
+  python 直接解 GLB 的 JSON chunk + `bufferViews` 取内嵌 PNG，用 PIL 统计通道——与
+  引擎无关的证据。要修在导出侧/构建工具覆盖贴图，不在运行时。
+  另：`MI_EuropeanHornbeam_TwoSided_Occlusion` 是 1×1 黑图，nanite 工厂不接
+  `occlusionTexture`（接了 `aoMap` 就是全黑）。
 
 ## three r187 事实（本仓实查）
 
@@ -172,6 +260,31 @@
   （参数 `renderObject`，有 `.object/.material/.drawRange/.drawParams`）。`renderer.
   renderObject` 与 `_renderObjectDirect` 实例级替换在引擎管线下钩不到。
 - `Camera.copy()` 会连 `matrixAutoUpdate` 一起拷贝——见下节 RTE 相机坑。
+- **`material.uvNode` 没有任何消费点**（`three/src` 全局搜索无结果）：贴图槽位的 UV
+  只能靠显式节点（`colorNode` / `roughnessNode` / … 自己 `texture(tex, uv)`），
+  见"硬件路由"第 6 条。
+- **`normalNode` 是视空间法线**：`NodeMaterial.setupNormal` 返回 `this.normalNode ?
+  vec3(this.normalNode) : materialNormal`，`materialNormal = normalView`；默认链 =
+  `modelNormalMatrix × n → cameraViewMatrix → 片元 normalize`，非平面着色再套
+  `negateOnBackSide`。自定义法线贴图输出 `TBNViewMatrix × map`（`TBNViewMatrix =
+  mat3(tangentView, bitangentView, normalView)`，无 `tangent` 属性时切线架来自
+  `positionView`/`uv` 的屏幕导数，见 `TangentUtils.js`——哑属性上求导恒 0）。
+- **视矩阵不含相机缩放**：`Camera.updateMatrixWorld` 先"exclude scale from view matrix"
+  再取 `matrixWorldInverse`；需要与硬件逐位一致的 VP 时用
+  `camera.projectionMatrix × camera.matrixWorldInverse`，不要自己按
+  position/quaternion 合成。
+- alphaTest 比较语义：`diffuseColor.a.lessThanEqual(alphaTestNode).discard()`
+  —— `a <= 阈值`丢弃，严格大于才通过（`alphaToCoverage` 时改为 smoothstep）。
+- `getRoughness` 会加 `getGeometryRoughness`（几何 `normal` 属性屏幕导数的最大分量）
+  作为高光抗锯齿；nanite 两路的几何 normal 都是哑常量 → 导数 0，两路一致但都没有
+  这项（相对源模型的已知近似）。
+- **引擎 TAA 关掉后仍然抖动**：`TemporalAntialiasNode.setViewOffset` 每帧在
+  `onBeforeRenderPipeline` 里被调用，`taaEnabled=false` 只是不累积（`camera.view.
+  offsetX/Y` 逐帧仍是 Halton 序列）。要确定性帧必须在运行时屏蔽这次调用
+  （`rte.setViewOffset = () => {}` 并 `view.enabled = false`）。该文件是用户并行文件，
+  未代改，已上报。
+- 引擎输出带逐帧相位移动的屏幕空间抖色/星点：背景像素是周期约 9px 的彩色噪点，
+  前景像素帧间 ±1~3/255、零均值。比较用均值/中位数，别用 `differ %`（恒 ~99%）。
 
 ## 本引擎的派发陷阱
 
@@ -216,3 +329,309 @@
 - **帧耗时的可信口径**：串行化帧（`render()` + `queue.onSubmittedWorkDone()`，取 p50，
   头两帧丢掉；avg 会被偶发 1~10s 的节流尖峰污染），并在多个配置间交错重复；
   `maxFps = 60` 下循环帧间隔只能看出 >16.7ms 的帧。
+- **页面可见、用户在看时：只做被动测量**。挂一个只读的 `requestAnimationFrame`
+  时间戳记录器（取最近 240 帧算 p50/p95/超 20ms 帧数），不替换 rAF、不钉机位、不切
+  模式；读 `mapView.cameraIsMoving`，相机在动时采到的帧间隔不算数。刚加载/刚切模式
+  的 10~20s 是管线编译 + 新实例进场，帧率会先低后稳。用户正在操作的标签页不要动
+  （导航/钉机位/改模式都会打断）；交给用户看的页面要是干净页面（无测试注入）。
+- **实例数量不是流入进度**：状态栏 `drawn N instances` =
+  `backend.stats.submitted` = 当前视锥内提交的实例数，随相机变化；森林成簇位置每次
+  加载随机。要稳定样本先等相机静止再读。
+- **地图锚点是相机相对坐标**（`MapAnchors.update`：`position = worldPosition −
+  cameraPosition`）：实例 `getWorldPosition()` 读到的是 RTE 坐标，要绝对 ECEF 需加
+  `mapView.camera.position`。算机位前先等场景就绪（页全部加载 + 锚点偏移非零），
+  过早钉机位会把引擎拖进非法相机状态并与钉死循环互相拉扯。
+- **`Vector3.copy(数组)` 得到 NaN**、three `matrix.elements` 是列主序（平移在
+  [12..14]）——测试库里手搓矩阵时两处都踩过。
+- **hwFallback 段生命周期（2026-12-04 修，主仓+实验副本）**：`ensureVisibilityBuffer` 按画布
+  尺寸重建时旧光栅器作废，硬件路由段必须一起作废（从父节点摘除 + 清 `m_hwFallback`
+  缓存），否则段留在场景里画旧光栅器冻结的索引表（`onScenePass` 因 `m_pendingFrame` 为空
+  不再派发）。画布尺寸一变（全屏切换、改窗口）就触发。主仓 `HW_CAPACITY` 仍 1<<16，
+  容量需用修后的构建重评。
+- **测试页软/硬 A/B 调试台**（`nanite-test`，面板 `#nanite-ab-panel`）：`Tab` 硬件↔软件、
+  `1/2/3` 硬件/混合/纯软件、`, .` 混合阈值、`B` 闪烁对比、`V` 分屏对比（左冻结快照右实时）、
+  `S` 存 PNG；URL `?mode=hw|hybrid|pure`、`?ab=<ms>`、`?blink=1`。面板诊断行每 300ms 读
+  光栅器诊断槽（`getArrayBufferAsync(attr, null, 0, 96)`，offset/count 单位字节）。抗锯齿
+  默认 smaa，`?aa=taa` 才开（TAA 拖影严重，用户裁定）。
+- **相机转动掉帧的测法（用户指定：记机位 → 静止 fps → 转 heading fps）**：再做逐部件消融
+  （关光栅内核 / 隐藏 nanite / 关清屏上传）和误差目标扫描。定案（近正射 335m、372 棵、
+  err 1px、447 万三角形/帧）：静止与纯悬停 60fps；转向混合与硬件都 44fps；err 2px 都回
+  60——瓶颈=每帧三角形数，割集/HZB/清屏/拾取排除。rAF 间隔被 vsync 量化；逐帧串行 +
+  `onSubmittedWorkDone` 的 GPU 计时无效。注入页面的探针脚本必须整体 try/catch：一抛错就
+  进 `__pageErrors` 并触发 dev server 的 "Uncaught runtime errors" 浮层盖住整页。
+- **UE 模块对账清单（2026-12-04，按"打折=欺诈"裁定逐项标注；同日晚按当前代码复核更正）**：
+  - **割集输出结构：非 UE 结构（底层差异，最先要改）**。UE = 剔除发射"可见簇列表"（`EmitVisibleCluster` → `OutVisibleClusters`）+ 按材质分箱的 SW/HW 簇表（`NaniteRasterBinning.usf`），光栅器按簇读页数据；本仓 = 把三角形索引压成**全局压实流**（每材质一段）+ 间接绘制命令，光栅器一线程一个压实三角形。这是下面几条"未移植"的共同根因。
+  - `NaniteRasterizer.usf` 簇内结构（工作组=簇、顶点缓存、每簇一次变换矩阵）：**当前代码未移植**（2026-12-04 复核：主仓与副本都是一线程一压实三角形、每三角形取 3 顶点解码+变换+查材质段）。副本曾做出 per-run 工作组内核并验证运行，当晚回退逐簇路由时被一并回退丢失。UE 有 groupshared `StoreVertexToLDS/LoadVertexFromLDS` 与 wave 寄存器 `WaveReadLaneAt`（`bGroupsharedCache = !COMPILER_DXC`）两个分支；本机 WebGPU 支持 subgroups、three 有 `subgroupBroadcast` → 可按 wave 分支移植。
+  - `NaniteClusterCulling.usf` `SmallEnoughToDraw` → `bUseHWRaster` 逐簇路由：**未移植**（当前仍逐三角形路由+索引表）。
+  - `NaniteRasterBinning.usf` 按材质分箱/每箱 SW、HW 计数：**未完整移植**（只有工作项队列 + 每材质间接绘制）。
+  - `NaniteRasterClear.usf`：**当前代码未移植**（仍是 CPU 上传清屏，2560×1440 约 28MB/帧）。tiled 4×4 内核曾在副本验证（writeBuffer 29.4MB→32.7KB/帧），回退时丢失；`VisualizeClearTilesCS` 可视化部分未做。
+  - `NaniteRasterizer.ush` 的 `RasterizeTri_Rect/RectSingle/Scanline/Adaptive`：当前只用 Scanline 语义；其余分支未移植（UE 平台分支）。
+- **补齐顺序（用户裁定）**：① 逐簇路由（culling 侧）② 簇内顶点缓存（wave 分支）③ 分箱 ④ 再回来测 fps。任何未移植项必须单独列出并请裁定，不许默认跳过或自造替代。
+
+## 2026-12-04 晚·用户 82.6m 机位的真实成本分解与 UE 事实更正
+
+- **UE 事实更正（原文 + 5.8.4 源码核对，旧说法作废）**：
+  - UE 小三角形软件光栅器就是**一线程一三角形**扫矩形包围盒（Karis《Nanite: A Deep Dive》Micropoly SW rasterizer）；scanline（波内协作）是给较大三角形的分支。原文：像素写入分工"测过，不划算"。
+  - 原文指标："3x faster than hardware on average"；边长 <32px 的簇走软件，SW/HW 按簇选。
+  - 原文承认弱项：无逐三角形剔除、HZB 是上一帧的且只剔簇，过绘来源含 "aggregates / **fast motion**"，"like leaves and grass. Overdraw is one of many reasons Nanite doesn't perform as well with those."
+  - **masked = 像素可编程光栅**（`NaniteSceneProxy.h:273-278`；`PrimitiveSceneInfo.cpp:975,983`）：默认 `HWRasterizeVS/PS` 逐像素评估遮罩（真导数 + `GetDitheredMaterialMask`）再 64 位原子写可见性缓冲；`NanitePixelProgrammableDistance` 默认 0 不按距离回退。另有软件像素可编程路径（`NaniteRasterBinning.usf:415-425` + `NaniteRasterizationCommon.ush:607-633` `EvaluatePixel`）。
+  - 构建器 LOD 误差 = 位置+属性混合量纲（`NaniteBuilder/Private/Cluster.cpp:945-1107`）。
+- **用户机位（fov 40，k=1978，≈24.5 px/m）实测**：可见 124 棵，GPU 割集 26,020 簇 / 3,258,974 三角形**全是 L0**；软光栅 2,635,143 三角形，像素写入 44,836,585（满屏 12.1×），包围盒扫描 174,547,670（满屏 47×），硬件路由 10,430。
+- **每帧成本**：混合 ≈44ms；纯硬件 ≈30ms；不画 nanite ≤16ms；软件模式每帧 CPU 上传 ≈28MB（`flipAndClear` 半区），硬件 ≈0.2MB。→ 硬件路径本身就超预算（全 L0 叶片 + 12× 过绘的 PBR）；软件光栅比硬件画同样三角形还慢 ~1.5×，与 UE 的"快 3×"差约 6×。
+- **误差旋钮在该机位 5px 以下无效的原因**：hornbeam LOD 阶梯扁（L1 误差 0.159–0.180m … L8 0.997m；三角形少 111 倍误差只涨 5.9 倍）。24 px/m 下 2.5px=10cm < 17cm。选层公式本身与 UE 同形，不是 bug；阶梯是否等于 UE 构建器实跑结果未对拍。
+- ~~**移植缺口清单（当前仍未做，均有 UE 出处）**~~ **2026-12-05 已落地**：簇内顶点缓存、
+  逐簇路由 + 按材质分箱、GPU 清屏、单遍 64 位原子（见文末）。仍未做：阴影光栅 + WPO、遮挡第二轮。
+  原清单留档：簇内顶点缓存（每簇顶点只变换一次）；逐簇路由 + 按材质分箱（现为逐三角形 + 每三角形线性查材质段）；GPU 清屏 `NaniteRasterClear.usf`（现 CPU 上传 28MB/帧）；单遍 64 位原子仅在浏览器暴露 `atomic-vec2u-min-max` 时生效；masked 材质按 `IsPixelProgrammableRaster` 的路由策略（UE 默认硬件逐像素评估；本资产 3 个材质全 MASK，现在 100% 进软件内核做逐像素 alpha）。
+- **测量方法（这轮踩出来的）**：串行帧窗口里引擎自己的循环仍按 rAF 渲染，须数 LensGlare compute 次数换算单帧；页面加载后第一次转动有瓦片加载瞬态，先 ±3° 预热；`GPUQueue.writeBuffer` 的 `size` 单位是元素数；别在 `GPUCommandEncoder.prototype` 注入 timestampWrites（读数全 0 且刷 GPUValidationError）；自己的隔离 Chrome 与用户标签页共用 GPU。副本服务器 8084 必须带 `NO_HARD_SOURCE_CACHE=1` 启动（否则与主仓共用 webpack 缓存，KTX2/basis 资源冲突页面不起）。
+
+
+## UE 数据流移植落地（2026-12-05）——当前权威结构
+
+参照物 UE 5.8.4 `Engine/Shaders/Private/Nanite/`（源码在 `~/github/UnrealEngine`）。运行时文件：
+
+| 文件 | 内容 |
+|------|------|
+| `NaniteCutPipeline.ts` | GPU 割：`EmitVisibleCluster` 两段（软件自下 / 硬件自顶）、`RasterBinBuild` COUNT→RESERVE→FINALIZE→SCATTER、逐簇路由 `SmallEnoughToDraw`、实例表（`INSTANCE_STRIDE 40`：k/target/loadedPages/maxScale/minScale/model(RTE)/uvp 列向量） |
+| `NaniteRasterizerTriangle.ts`（TSL） | UE `NaniteRasterizer.ush` 的 `SetupTriangle`/`RasterizeTri_Rect`/`RasterizeTri_Scanline`、`CalculateSubpixelCoordinates`、像素可编程路径的 wave 滚动顶点缓存 `pullRollingVertex`、`SubgroupUniformityDiagnostic`。经 `index.ts` 以 `export * as NaniteRasterizerTriangle` 导出（与 CPU 孪生同名） |
+| `NaniteRasterRules.ts`（纯 TS） | 上面每个函数的 CPU 孪生 + `simulateRollingCache` / `findConstraintViolation`；karma 单测基准 |
+| `NaniteCullingRules.ts`（纯 TS） | `GetProjectedEdgeScales` / `SmallEnoughToDraw` / `BoxCullFrustumPerspective` + 镜像割 `mirrorClusterDecision` |
+| `NaniteSoftwareRaster.ts` | 光栅内核（两条置换）+ `TNaniteWritePixel` + 清屏内核 + resolve |
+| `NaniteSystem.ts` | CPU 镜像割（流式需求），消费 `pipeline.cullInputs()` |
+
+### 光栅内核（UE `ClusterRasterize`，NaniteRasterizer.usf:429-883）
+
+一个 workgroup 处理分箱里的**一个条目 = 一个簇的一个材质区间**，一线程一三角形，按材质是否
+像素可编程（`IsPixelProgrammableRaster` = masked）分两条置换：
+
+- **不透明**：`THREADGROUP_SIZE = 64`，先把整簇顶点（≤256）变换成子像素坐标写进
+  `workgroupArray('vec4', 256)`，`workgroupBarrier()`，再每轮 64 个三角形从缓存取顶点
+  （NaniteRasterizer.usf:751-883）。**这条路径只有全不透明资产才编译**（truck），单测必须带上它。
+- **masked**：`THREADGROUP_SIZE = 32`（`NANITE_VERT_REUSE_BATCH` → `CFLAG_Wave32`），每轮
+  32 个三角形，顶点滚动缓存 = 每线程最近两批（`subgroupShuffle` 读任意 lane），
+  `while (subgroupAny(max(y,z) >= NumCachedVerts))` 整批补顶点（:600-749）。
+- 三角形阶段（`NaniteRasterizerTriangle.ts`）：`CalculateSubpixelCoordinates`（1/256 像素整数码、
+  帧缓冲左上原点 y 向下）→ `SetupTriangle`（边取反换绕序、`(Min+127)/256`/`(Max−129)/256` 取整、
+  钳视口、`MaxPixel = MinPixel + 63`、重基到 MinPixel 中心、半平面常数、左上填充约定
+  `C -= saturate(Edge.y + saturate(1 − Edge.x))`、深度平面、重心导数）→ `RasterizeTri_Adaptive`
+  （`bScanline = 像素可编程 || WaveActiveAnyTrue(宽 > 4)`）。
+- 像素写入（`TNaniteWritePixel`）：`DeviceZ = DepthPlane.x + y·C.y + z·C.z`，`saturate`，
+  `asuint`；两遍回退的 depth 遍做 `EarlyDepthTest`（`atomicLoad(depth) < DepthInt`）；
+  masked 材质用 `CalculateBarycentrics(Tri, C, false)` 的重心与 **屏幕线性**导数
+  （`Tri.Barycentrics_dx/dy`）算 mip 做 alpha 剪枝（UE 原注释："Perspective correct derivatives
+  are not worth the effort"）。这使混合 vs 硬件的叶缘散点比旧实现（透视校正导数）多：
+  >30 的差异像素 4.1%（旧 1.9%）——是 UE 行为，不是 bug。
+- 融合遍（`atomic<vec2u>`）**省略 EarlyDepthTest**：该扩展没有 load 内建，同一缓冲也不能再按
+  `atomic<u32>` 绑第二次（WebGPU `Writable storage buffer binding aliasing`）。只省掉必然落选
+  像素的材质求值，裁决不变。
+
+### 平台适配（各有实测依据，不是 UE 原样，改动前先读）
+
+1. **无 64 位原子 → 两遍 32 位回退**（已裁定，不再问）。
+2. **硬件路径直接带材质画进主 pass**（已裁定保留；UE 是片元 64 位图像原子写可见性缓冲）。
+3. `subgroupBroadcast` 的 lane 在 Metal/Tint 上必须是常量 → 用 `subgroupShuffle`，且分量与
+   lane 都转 f32（three 的类型推断缺陷，见 [[three-tsl-r187-gpgpu-pitfalls]]）。
+4. Tint 的一致性分析不承认 wave 一致性（本机无 `subgroup_uniformity` 扩展）→ 像素可编程内核
+   带 `diagnostic( off, subgroup_uniformity )`，经 `SubgroupUniformityDiagnostic` 从
+   `enableDirective` 槽发出。非一致控制流里的 `WaveActiveAnyTrue` 要先把谓词并进每 lane 的值再求。
+5. UE 的 `while(true)+break` 写成按 `[Min, Max]` 计数的循环（逐像素浮点运算序列相同）；
+   扫描线起点钳到 0（UE 对负 x 的越界写入被丢弃，WGSL 负浮点转 uint 是不确定值）。
+
+### 资产硬前提（运行时不兜底，UE 也没有）
+
+每簇 ≤256 顶点；材质区间在簇内连续且顺序 = UE `BuildMaterialRanges`（**区间三角形数降序、
+材质号升序**，运行时 `buildGpuCutData` 保持资产顺序）；每区间 ≤128 三角形；顶点号满足
+`ConstrainClusterFIFO` 的 32 尾随窗口。页内用例 `rollingCache` 逐簇检查，红了先怀疑资产没按
+新链重建。构建命令、各资产源与 up-axis、crack 报告判读法见记忆
+`nanite-asset-conformance-and-crack`。滚动缓存有 0.01~0.03% 的固有读错（x 角是唯一新顶点且
+恰在 32 批边界，UE 自身行为）。
+
+### GPU 清屏（UE `NaniteRasterClear.usf` / `FRasterClearCS`）
+
+`buildRasterClearKernel(clearMaxX, clearMaxY, tiled, clearPixelPos)`（`NaniteSoftwareRaster.ts`，
+可见性缓冲与深度专用缓冲共用）：默认 8×8 线程组一线程一像素（`r.Nanite.FastVisBufferClear=1`），
+`=2` 为一线程 4×4 像素；`NaniteVisibilityBuffer.flipAndClear(renderer)` 翻 parity 后清当前半区
+（UE `AddClearVisBufferPass` 的 `bClearTarget`）。只在"本帧确有割集消费"时调。清屏内核历史上出过静默失效（`.compute(N)`
+直连派发），所以有 `rasterClear` 用例：往下一帧要清的半区写哨兵，翻转后必须零残留。
+
+### CPU 镜像割（流式需求）必须与 GPU 割同构
+
+UE 的 `RequestPageRange` 是剔除遍历顺手做的；本仓在 CPU 上重放，输入**只能**取
+`pipeline.cullInputs()`（相机在原点、RTE 模型矩阵、k/target、minScale/maxScale）。曾经用
+`mesh.matrixWorld`(ECEF) 求逆推相机位置 → 相机被放到 6370 km 外、所有簇判"够细"、页请求形同
+虚设（测试页全部页已加载，肉眼看不出）。**禁止混乘 ECEF matrixWorld 与重基相机**。判定 =
+`NaniteCullingRules.mirrorClusterDecision`（组级 `ShouldVisitChildInternal` 用消费组
+`ParentLODError` → 簇级 `SmallEnoughToDraw`），球心过实例矩阵、半径乘 maxScale，逐实例求值。
+页内 `mirrorCut` 用例：GPU 画的每个簇镜像割都判 drawn。
+
+### 测试入口
+
+- karma：`cd <repo> && KARMA_SCOPE=mapview pnpm karma-headless`（2026-12-05：769 全过；`NaniteRasterRulesTest`
+  17 条、`NaniteCullingRulesTest` 含镜像割 6 条 + HZB 足迹 10 条、`NaniteVisibleClusterTest`）。
+- 页内 GPU 对账：`node @flywave/flywave-examples/scripts/nanite-gpu-tests.mjs "<url>"`
+  （`?test=1` + `sw=1` / `vis32=1` 两遍回退 / `mode=pure` 纯软 / `url=/nanite/truck.nanite.json`
+  不透明路径 / `assets=hornbeam,dracaena` 多资产 / `shadows=1` 开阴影 / `wpo=static|sway` / `wpodist=<米>`
+  / `pose=far`），21 条用例：visibleClusters×4、binning、culling、raster×2、rasterRules、rollingCache、
+  rasterClear、mirrorCut、occlusionPost、shadowCut、shadowDepth、shadowEmit（阴影三条只在 `shadows=1`
+  时跑；shadowDepth 需要不透明资产 = 卡车）、wpoFlags、wpoBounds、hzbExact、hzbPrevView、shadowHzb、
+  shadowOcclusion、shadowHzbExact（见 `hzb-kernel-tests.ts`）。全矩阵脚本：`/tmp/nanite-wind/hzb/matrix/run.sh`
+  （23 配置，日志在同级 `summary.log`；失败配置修复后用 `rerun.sh` 复跑）。
+- 测试页调试旋钮（`index.ts`）：`?nooccl=1` 整体关遮挡判定、`?nopc=1` 跳过像素中心剔除（两者是 A/B
+  像素对拍的参照，uniform / 模块级开关，运行时可切）；`naniteTest.hzbAudit()`（像素中心剔除审计，
+  `hzb-debug.ts`）、`naniteTest.hzbForge({ prev, post } | null)`（伪造阴影视图同址金字塔）。
+- 语法检查只用 `node /tmp/nanite-wind/syntax.mjs <files>`（babel parser）；禁止 tsc/build。
+- 改完必看错误日志（隔离无界面 Chrome：`/tmp/nanite-wind/errdump.mjs <url>`），零错误才继续。
+
+### 阴影光栅 pass（UE `RenderShadowDepthAtlasNanite` 非 VSM 路径，2026-12-05 落地）
+
+UE 每个阴影视图建自己的 `FPackedView`（`MaxPixelsPerEdge × 2^r.Shadow.NaniteLODBias`、正交级联关闭
+近裁剪 = 深度钳制）→ 剔除（`PrevAtlasHZB` + `bTwoPassOcclusion = true`）+ 分箱 → `RasterMode = DepthOnly`
+光栅（只有 `OutDepthBuffer`）→ `NaniteEmitShadow` 全屏 pass 把深度图搬进阴影图。本仓对应：
+
+- **入口** = `NaniteRenderer` 挂在帧场景的 `scene.onBeforeRender` 链上；three 的阴影 pass 是
+  `renderer.render(scene, shadowCamera)`（每个级联一次，引擎 CSM 4 级联），覆盖材质带
+  `isShadowPassMaterial`。在钩子里跑该视图的实例过滤（`mesh.castShadow`）→ 包围盒剔除
+  （`boxCullFrustumOrtho`）→ 各阴影视图割管线 prepare/清深度/main/binning → `raster.onScenePass(shadowCamera)`
+  → 点亮阴影专用物体。`renderer.compute()` 每次调用立即提交，阴影 pass 的绘制在其 `render()`
+  末尾才提交，所以"先 compute 后绘制"成立。
+- **独立管线**：每资产 `m_shadowPipelines`（按投射物顺序每 256 个实例一条，不借主割池槽位）、
+  `m_shadowShared`（同址多槽：每个级联相机一座 PrevAtlasHZB，见下"HZB 判定与视图槽"）、
+  `NaniteDepthBuffer`（随阴影图尺寸重建）。主视图管线不能复用：主视图割集要到主 pass 绘制才被消费。
+  阴影视图管线被各级联轮流使用——视图指纹里带槽号，所以**每个阴影帧每个级联都重跑割**（没有跨帧缓存）。
+- **`NaniteDepthBuffer`**（`NaniteSoftwareRaster.ts`）：UE DepthOnly 的单缓冲，`clearForRaster` =
+  `RASTER_CLEAR_DEPTH` 置换；`NaniteSoftwareRaster` 以它构造时 `passes=["depth"]`、不建 resolve 网格。
+- **深度写出三角**（NaniteEmitShadow）：`NodeMaterial`，`depthNode = bitcast(depthRead[pixel])`、0 处
+  `Discard`；`shadowSide = side`（three 阴影 pass 默认把正面材质翻成画背面，全屏三角会被剔）；
+  顶点裁剪 z 取 0.5（UE `NaniteEmitShadow.usf:64`；取 0 会因矩阵往返的 float32 误差落到远平面外被裁）。
+- **硬件深度钳制**（UE `NaniteRasterizer.usf:2699-2705 / :3295-3310`）：阴影批处理材质
+  `castShadowPositionNode` 把顶点放到 `clip.z = 0.5·w` 的平面、`depthNode` 写插值设备深度（saturate），
+  `shadowSide = side`。three 无深度钳制光栅状态，这是 UE 自己的着色器变通。
+- **软件路径的阴影接收**：resolve 网格 `receiveShadow = true`，且
+  `material.receivedShadowPositionNode` = 透视校正的真实表面位置——`positionNode` 给 three 的是
+  "像素射线上 NDC 深度 z0 平面"的点（每帧常量），直接拿它查阴影图位置不对（曾经软件路径收不到
+  真实阴影、与硬件段受影差 4 倍）。
+- **镜像割正交分支**：`MirrorView.ortho` → `GetProjectedEdgeScales` 恒 (1,1)
+  （`NaniteCullingCommon.ush:114-118`）；缺它时阴影视图 10% 的簇与 GPU 割不一致。
+- **测试页旋钮**：实例 `castShadow`（`?castshadow=0` 关）、`?shadowbias=`/N·M 键（阴影视图 LOD bias）、
+  `?shnbias=`/`;`·`'` 键（阴影查找 normalBias，引擎默认 0.02 对叶卡不够，斜面自遮挡）、
+  `await naniteTest.dumpShadowMaps(512)`（各级联阴影图的覆盖 + 深度分段，比较采样——深度纹理
+  直接回读是全 0）。
+- **回读原子性**：页面持续出帧，每帧 4 个级联轮流重写阴影视图缓冲；用例必须在同一同步段里发出
+  全部回读（three 的 `getArrayBufferAsync` 调用时同步提交拷贝），否则读到不同级联的拼接。
+- **开销**：每级联各自完整跑一遍（单视图管线）；UE 是一个图集的全部视图合在一次多视图剔除里
+  （`FMultiViewDim`）。无界面粗测：每帧中位 18ms → 30（软件）/37（硬件）。
+- **阴影视图两遍遮挡**（`renderShadowView` 内一气完成）：主遍（读本槽上一帧终态金字塔）→ 主遍光栅 →
+  帧中 HZB（同址原地建）→ `dispatchPost` + `dispatchPostBinning` → 后遍光栅 + 后遍硬件段
+  （`ensureShadowPostSegments`）→ 帧末 `dispatchHzb` 用最终深度（主遍 + 后遍）原地重建 = 下一帧的
+  PrevAtlasHZB（UE `"Shadow.AtlasHZB"`，ShadowDepthRendering.cpp:1640-1653）。首帧 `built == null` =
+  UE 的 `PrevAtlasHZB == nullptr`，主遍不做遮挡判定。引擎**隔帧更新阴影**：用例等待必须数"阴影帧"
+  （`ctx.shadow.shadowFrames()`），伪造开关之后要等两个阴影帧才读（`settleShadow`）。
+- **未做**：每材质 `castShadow`、多视图合批（`FMultiViewDim`）。
+
+### 两遍遮挡（UE bTwoPassOcclusion，2026-12-05 落地，主视图）
+
+UE 顺序（NaniteCullRaster.cpp:7003-7084）：OCCLUSION_MAIN（上一帧 HZB）→ 主遍光栅 →
+`BuildPreviousOccluderHZB`（本帧光栅深度的 HZB）→ OCCLUSION_POST → PostPassBinning → 后遍光栅。本仓：
+
+- **节点级剔除**：`cullBounds`（Frustum + HZB）同时用于簇级 ProcessCluster 与内部节点的
+  ShouldVisitChild（此前只在簇发射处做）。主遍把判遮挡的节点写进 `occludedCandidatesAttr`
+  （实例<<24 | 节点，计数 `[M+4]`）；`buildVisitor(v)` 是主遍 / 后遍共用的访问门，差别只在
+  `v.hz`（上一帧 / 帧中金字塔读取器）、`v.prevUvpRows`（主遍 = 上一帧视图投影，后遍 = null）与
+  `v.onOccluded`（记候选 / 丢弃）。
+- **帧中 HZB** = `NaniteSharedCutResources.hzbPost`，从光栅目标的 `depthWordAt(pixel)` 起算
+  （`setPostHzbSource` + `dispatchPostHzb`）；只含软件光栅深度（硬件段直画场景）。
+- **后遍**：`GpuCutPipeline.dispatchPost`（候选重测）→ `dispatchPostBinning`（第二套分箱缓冲
+  `*PostAttr`，只给主遍计数之后的记录分箱：偏移取 `mainCountsAttr`）→ `NaniteSoftwareRaster.dispatchPost`
+  （后遍组内核，惰性构建）+ 后遍硬件段（`hwDrawArgsPostAttr`）。
+- **帧内编排（NaniteRenderer.runPostOcclusion，最后一个光栅器派发完主遍时触发）**：剔除 + 分箱只在
+  "本帧割重跑"的管线上做（结果随割集缓存）；**后遍光栅每帧都跑**（可见性缓冲逐帧翻转清屏）。
+  `dispatchMain` 一开始就 `hasPostCut = false`：新一轮主遍从头改写可见簇缓冲，上一轮后遍结果随之作废
+  （否则遮挡被关掉后的重跑帧会用陈旧的后遍分箱画一遍旧割集）。
+- 用例 `occlusionPost`：把上一帧 HZB 写成全遮挡 → 主遍记候选；帧内后遍找回的割集 == 无遮挡 GPU 割集
+  （金字塔写 1e9 的参照）；上一帧视图里不可见 / 碰近平面的节点不做遮挡判定，仍由主遍发射。
+- 分箱 = UE `AddPass_Binning` 的 5 次派发：COUNT → `RasterGroupReserve`（一线程一组）→
+  `RasterGroupFinalize`（一线程一组、**一次派发**，NaniteRasterBinning.usf:181-220；此前按材质各派发
+  一次单线程内核）→ SCATTER（外加 `safeArgs`）。主遍 / 后遍各一套。
+- 坑：后遍分箱线程号要加起始偏移、软件/硬件段按"后遍局部下标"判别再各加主遍段基数；惰性构建组内核前
+  必须设 `m_groupIndex`；回读的硬件段记录是**缓冲序 = 发射序的逆序**（最后发射的在最前），取"主遍前
+  N 条"要取末尾 N 条。
+
+### HZB 判定（UE 原式）与视图槽（2026-12-05 下午落地——此前是自拟的"球投影正方形 + 1.02×/5cm 余量"）
+
+UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`GpuCutPipeline.cullBounds` 逐步对应：
+
+1. **Frustum**（:528-541）：`BoxCullFrustum`（正交 / 关近裁剪 → `BoxCullFrustumOrtho`）出 `RectMin/RectMax`
+   （xy = NDC，z = 设备深度）；`bNeedsClipping = crossesNear || crossesFar`。
+2. **像素中心矩形**（`GetScreenRect`，:69-105）：`RectUV = saturate((Min.xy, Max.xy)·(0.5,−0.5)+0.5).xwzy`
+   = `(min.x′, max.y′, max.x′, min.y′)` ⟹ **`Rect.Pixels` = (左, 上, 右, 下)**，`+0.5 / −0.5` 只把中心被
+   盖住的像素算进覆盖；钳到视图；`bOverlapsPixelCenter = all(zw >= xy)` → 不重叠即不可见（中心采样光栅
+   下精确：盖不到任何像素中心的簇本来就画不出像素）。**坑**：`.xwzy` 读错分量顺序（把"下边行"当 x1）会
+   误剔 65% 的可见簇——GPU 与 CPU 孪生同错，一致性用例查不出来，只有像素对拍（`?nopc=1` 参照）能抓。
+   左 / 上缘外的盒子在这里退化成 `0 >= 0`（向零截断 `int4(−0.5) = 0`），由 Frustum 的侧面剔除负责。
+3. **遮挡**：主遍（OCCLUSION_MAIN，:625-644）"HZB occlusion test against previous frame"——包围盒用
+   **上一帧视图**投影（`PrevLocalToTranslatedWorld × PrevTranslatedWorldToClip`，`bSkipPrevCullFrustum = true`），
+   上一帧可见且不碰近平面才测；后遍（OCCLUSION_POST，:645-659）用当前帧矩形对帧中金字塔，不碰近平面才测。
+4. **`MipLevelForRect`**（:42-66）：`level = max(firstbithigh(span − 1) − 1, 0)`，`any((zw >> level) −
+   (xy >> level) > 3)` 再进一级（`firstbithigh = 31 − countLeadingZeros`，TSL `countLeadingZeros`）。
+5. **足迹**（`GetMinDepthFromHZB` 逐采样分支 :167-201）：所选级 x ∈ [x0, min(x0+3, x1)]、y 同理，全部纹素
+   取最远表面；`visible ⟺ Rect.Depth >= MinDepth`。本仓金字塔存视轴距离 W（`BuildHZBFurthest` 的 furthest），
+   同一投影下与设备深度单调对应：`visible ⟺ W_near <= max(W_footprint)`。无余量、无"投影过大不判"。
+   包围盒 = LOD 球外接立方体（保守包含 UE 的 `Cluster.BoxBounds`，本仓资产格式没有簇包围盒）。
+
+- **金字塔**：最细一级 = **半分辨率 2×2 像素**（UE HZB mip 0，`Rect.HZBTexels >> 1`），之上逐级 ×2 到 1×1
+  （2560×1440 = 12 级，2048² 阴影图 = 11 级）。**16px 基底在正射林地净剔除为 0**：格子越粗越容易混进一个
+  更远的像素（树冠缝里的地面 / 天空），furthest 金字塔判不了遮挡。每格 = `max` 的视轴距离；空像素（清屏 0，
+  UE `EmitShadowMap` 的 `DepthInt != 0`）= `HZB_EMPTY_FAR`(1e9)。
+- **建塔**（`NaniteSharedCutResources.buildHzbChain`）：UE = base pass + 每 mip 一次 `AddHZBMipmapPass`；本仓
+  同样的归约、每 `log2(HZB_GROUP_SIDE)+1` 级一次派发（一线程一个方块：`side² × 4` 次独立读进寄存器后块内
+  取 max）。`side = 8`（256 读 / 14,400 线程）比每级一派发还慢（3.6ms vs 2.16ms，寄存器压力 + 线程太少），
+  `side = 4` 持平或略好。**派发数才是主要成本**：本机一次 compute 派发约 30–60µs（GPU 侧），
+  `renderer.compute` 的 CPU 侧只有 5µs。
+- **深度 → W**（three r187 的 reversed / 非 reversed 投影矩阵都成立）：透视 `W = e14 / (depth + e10)`，
+  正交 `W = (e14 − depth) / e10`；盒最近点：透视 = 8 角点最小 clip.w，正交 = `(z − e14) / (−e10)` 取 z 两端小的。
+- **视图槽**：`NaniteSharedCutResources` 一份合并缓冲 `[槽 (w,h,base)×级数 + 格子][下一槽…]`，内核经
+  `uHzbOffset` 读激活槽（切槽只改 uniform，不重编内核）。槽 0 = 主视图（**纹理来源**：上一帧场景深度，
+  每帧重建）；阴影视图 = 级联相机 → 槽 1..N（**光栅深度来源**：`PostHzbSource.depthWord`），`postInPlace = true`
+  ——帧中 HZB 与主遍读的金字塔**同址**（UE 阴影图集的 `PreviousOccluderHZB` 与 `AtlasHZB` 同出
+  `RasterContext.DepthBuffer`）。`slot.built` = 最近一次建成时的深度约定（主遍必须用建成时的投影），
+  缓冲重建（新槽登记）会清掉全部槽的 `built` → 阴影首帧不做遮挡。
+- **上一帧视图**：实例表 `INSTANCE_PREV_UVP`（步长 45 → 61）= 本槽上次运行时该实例的 LocalToClip，按
+  `matrixWorld` 对象身份对应（`m_prevUvpBySlot`：阴影视图管线被各 cascade 轮流使用，上一帧视图必须按槽
+  分开记）；没有历史的实例取本帧的。
+- **坑**：①`prepareInstances(..., occlusion = null)` 的"宿主已选槽"不能靠传 `undefined`——缺省参数会把
+  显式 `undefined` 换成默认值，阴影视图每帧被重置到槽 0、级联金字塔永远建不起来（用导出的哨兵
+  `OCCLUSION_FROM_ACTIVE_SLOT`）；②像素矩形的视图尺寸取自 `GpuCutPipeline.m_uViewSize`（`prepareInstances`
+  的 `viewportWidth/Height`），不取 HZB 来源——遮挡关闭 / 纯硬件阴影视图也要按像素中心剔除，取自来源会在
+  遮挡关闭时留下 (1,1) 把右半屏剔光；③帧中 HZB 基础内核像素下标曾写成 `py·height + px`（非正方形视口下
+  整座塔读错位、在界内不越界所以静默）；④深度写出三角的行Stride 同理用宽度；⑤`readbackForTest` 的
+  `hzbAttr` 开头是 `levelCount × 3` 个 float 的表，伪造 / 改写格子要跳过它。
+- 用例（`hzb-kernel-tests.ts`）：`hzbExact`（主视图上一帧金字塔伪造常量 72m：1147 候选 + 40948 主遍记录
+  与 CPU 重算逐条一致；再对真实金字塔复核）、`hzbPrevView`（相机俯仰 1.5° 后的第一次重跑：判定必须与
+  "上一帧视图"一致，且与"当前视图"的判定有差异）、`shadowHzb`（阴影金字塔 11 级全部 == 深度缓冲的 CPU
+  归约）、`shadowOcclusion`（伪造上一帧全遮挡 + 帧中全不遮挡：主遍零发射、后遍找回 == 无遮挡参照割集）、
+  `shadowHzbExact`（正交级联相机下真实金字塔 + 伪造常量 3451m 两轮逐条一致）。karma
+  `NaniteCullingRulesTest` 钉 CPU 孪生：`mipLevelForRect`（手算 + 穷举 / 随机"最低可覆盖级"性质）、
+  `getScreenRect`（(左,上,右,下)、像素中心、钳制与左右缘不对称）、`hzbVisible`。
+- **开销**（无界面粗测，2560×1440，`sw=1&shadows=1`，295 帧）：不开遮挡约 70–107 帧超 25ms；全开约
+  88–148 帧（阴影帧每级联多 5 次分箱 + 4 次建塔 + 后遍）。本机这个场景里阴影视图候选为 0（稀疏树木沿
+  光方向互不遮挡）、主视图约 31 个候选——两遍遮挡在这里是纯开销，但结构是 UE 的。
+
+### WPO（UE 材质 World Position Offset，2026-12-05 落地）
+
+- 依据：实例级 `bEnableWPO = bEvaluateWPO && bIsVisible`、带距离关闭（NaniteCullingCommon.ush:486-505）；
+  根候选节点带 `NANITE_CULLING_FLAG_ENABLE_WPO`（1<<3）子节点继承（NaniteInstanceCulling.usf:429-432）；
+  节点 / 簇的 `Bounds.BoxExtent += LocalWPOExtent`（= |MaxWPOExtent × InvNonUniformScale|，只在启用时，
+  NaniteClusterCulling.usf:168-169、:459-465——**节点级也要外扩**）；光栅 `bEvaluateWPO = Flags & ENABLE_WPO`，
+  `TranslatedWorld = LocalToTranslatedWorld × pos; += WPO; clip = TranslatedWorldToClip × TranslatedWorld`
+  （NaniteRasterizer.usf:446-450/:795-820，硬件 :2623-2645）。位移是**世界空间**、加在模型变换之后。
+- API：`NaniteSystem.setWorldPositionOffset(asset, NaniteWpoDefinition | null)`（`{ offset(vertex) => vec3,
+  maxExtent }`，`vertex = { positionLocal, positionWorld, instanceIndex, time }`，`NaniteWorldPositionOffset.ts`）；
+  实例级 `NaniteMesh.worldPositionOffset` / `worldPositionOffsetDisableDistance`；实例表 `INSTANCE_WPO_*`
+  （外扩量、距离²、上限²：−1 不求值 / 1e30 不限 / 禁用距离²）。
+- 三处求值同一张 TSL 图：软件内核 `If(wpoOn)` 分支（`clip = uViewProj × (model × pos + wpo)`）、硬件 /
+  阴影 / 后遍批处理材质的顶点阶段（`castShadowPositionNode` 同用位移后位置）、resolve 的片元阶段
+  （`worldPosAt` → 裁剪坐标 = `cameraProjectionMatrix × cameraViewMatrix × world`、阴影查找位置）。
+- **语义要点**：外扩盒以**未位移**的簇为中心（位移方向任意，盒要覆盖两种可能）→ 贴边外一个外扩量之内的
+  簇都会被保守发射、由光栅裁掉；"位移背离视锥"不等于"不发射"，只有图元不求值才不发射。
+- 坑：被 WPO 图多次消费的节点要 `.toVar()`；测试里移动 NaniteMesh 的 `position` 在父节点（锚点）坐标系，
+  世界位移要用 `parent.worldToLocal`；实例按距离重排会改变表下标（奇偶类钩子按重排后的下标判定）；
+  `cameraProjectionMatrix` 在 `NaniteSoftwareRaster` 里原本没导入。
