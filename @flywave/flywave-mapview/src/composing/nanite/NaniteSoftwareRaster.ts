@@ -1546,6 +1546,7 @@ export class NaniteSoftwareRaster {
                     const offset = this.m_wpo.definition.offset({
                         positionLocal,
                         positionWorld,
+                        instanceTranslation: model.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                         instanceIndex: record.inst,
                         time: this.m_wpo.time
                     });
@@ -1808,6 +1809,7 @@ export class NaniteSoftwareRaster {
                 const offset = this.m_wpo.definition.offset({
                     positionLocal: local,
                     positionWorld: world,
+                    instanceTranslation: modelVar.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                     instanceIndex: record.inst,
                     time: this.m_wpo.time
                 });

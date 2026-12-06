@@ -43,6 +43,15 @@ export class NaniteMesh extends Mesh<BufferGeometry, Material | Material[]> {
      */
     worldPositionOffsetDisableDistance = 0;
 
+    /**
+     * windSway 预设参数（UE SpeedTree GlobalWind 层的引擎内置风动，见 compileWindSway）：
+     * 非 null 时渲染器自动为该资产的材质图挂上风动（图元自动接线，用户无需手写
+     * NaniteWpoDefinition），并把本实例的 WPO 求值开关置真。null（默认）= 不参与风动——
+     * 硬表面/精确放置的资产保持不动。
+     */
+    windSway: { swayMagnitude?: number; fullSwayHeight?: number; shapeExponent?: number; adherence?: number } | null =
+        null;
+
     constructor(asset: NaniteAsset) {
         super(new BufferGeometry(), []);
         this.asset = asset;

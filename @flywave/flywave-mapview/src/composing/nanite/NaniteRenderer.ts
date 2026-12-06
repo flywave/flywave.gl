@@ -130,6 +130,7 @@ import { createNaniteMaterials } from "./NaniteMaterialFactory";
 import type { NaniteAsset } from "./NaniteLoader";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteFrameState, NaniteRenderBackend } from "./NaniteSystem";
+import { compileWindSway, type NaniteWindSwayParams, type NaniteWindUniforms } from "./NaniteWorldPositionOffset";
 
 interface AttributeSet {
     position: BufferAttribute;
@@ -253,6 +254,25 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_wpo = new WeakMap<NaniteAsset, NaniteWpoBinding>();
     /** 全部资产、全部路径共用的时间（秒）uniform：WPO 材质图的 VertexParameters.Time */
     readonly uTime = uniform(0, 'float');
+    /** 全局风（UE WindDirectionalSource + SpeedTree uniform 的对应物）：风向×风强 / 相位 / 摆幅 / 高度归一 / 指数 / 依附 */
+    readonly uWindDirStrength = uniform(new Vector2(0, 0));
+    readonly uWindPhase = uniform(0);
+    readonly uWindSway = uniform(0);
+    readonly uWindHeightFactor = uniform(1 / 12);
+    readonly uWindShapeExponent = uniform(1);
+    readonly uWindAdherence = uniform(0);
+    private m_windSpeed = 1.3;
+    private m_windLastAt = -1;
+    /** 已编译风动的资产 → 参数指纹（图元自动接线；参数变了才重编译） */
+    private readonly m_windSwayCompiled = new WeakMap<NaniteAsset, string>();
+    private readonly m_windUniforms: NaniteWindUniforms = {
+        dirStrength: this.uWindDirStrength,
+        phase: this.uWindPhase,
+        sway: this.uWindSway,
+        heightFactor: this.uWindHeightFactor,
+        shapeExponent: this.uWindShapeExponent,
+        adherence: this.uWindAdherence
+    };
     private readonly m_attributes = new WeakMap<NaniteAsset, AttributeSet>();
     private readonly m_materials = new WeakMap<NaniteAsset, Material[]>();
     private readonly m_pipelines = new WeakMap<NaniteAsset, GpuCutPipeline[]>();
@@ -442,6 +462,63 @@ export class NaniteRenderer implements NaniteRenderBackend {
      *   距离² = 实例包围盒中心（LocalBoundsCenter × LocalToTranslatedWorld）到剔除视图原点（RTE 原点）的距离²；
      *   图元不求值 → limitDistanceSq = −1；不按距离关闭 → +∞；否则 = 禁用距离²。
      */
+    /**
+     * 设置全局风（UE WindDirectionalSource 的对应物）：风向（度）/ 风强（米，摆幅全开时的
+     * 位移上限）/ 相位推进速度。风强为 0 = 全部风动分量归零（与未参与风动逐像素一致）。
+     * 作用范围 = 显式声明 `mesh.windSway` 的资产（图元自动接线），见 applyWindSwayIfPresent。
+     */
+    setWind(params: { directionDeg?: number; strength?: number; speed?: number }): void {
+        if (params.directionDeg !== undefined || params.strength !== undefined) {
+            const angle = ((params.directionDeg ?? this.m_windDirectionDeg) * Math.PI) / 180;
+            this.m_windDirectionDeg = params.directionDeg ?? this.m_windDirectionDeg;
+            const strength = Math.min(
+                Math.max(params.strength ?? this.m_windStrength, 0),
+                1
+            );
+            this.uWindDirStrength.value.set(
+                Math.cos(angle) * strength,
+                Math.sin(angle) * strength
+            );
+            this.m_windStrength = strength;
+            // 风强为 0 = 关风：摆幅与依附一并归零（UE WindVector = 0 + WindGlobal.y = 0 的组合）
+            this.uWindSway.value = strength > 0 ? this.m_windSwayMagnitude : 0;
+            this.uWindAdherence.value = strength > 0 ? this.m_windAdherence : 0;
+        }
+        if (params.speed !== undefined) {
+            this.m_windSpeed = params.speed;
+        }
+    }
+    private m_windDirectionDeg = 0;
+    private m_windStrength = 0;
+    private m_windSwayMagnitude = 0.35;
+    private m_windAdherence = 0.01;
+
+    /**
+     * 图元自动接线：实例声明了 windSway 就为它的资产编译（或复用）风动材质图并置求值开关——
+     * 用户从加载到出效果不需要手写 NaniteWpoDefinition。
+     */
+    private applyWindSwayIfPresent(mesh: NaniteMesh): void {
+        const params = mesh.windSway;
+        if (params == null) {
+            return;
+        }
+        // 开关跟随全局风强：强度 0 时实例走非 WPO 路径（裁剪坐标与未参与逐位一致）；
+        // 每帧刷新——运行时改风强立即生效
+        mesh.worldPositionOffset = this.m_windStrength > 0;
+        mesh.worldPositionOffsetDisableDistance = mesh.worldPositionOffsetDisableDistance || 150;
+        const asset = mesh.asset;
+        const fingerprint = JSON.stringify(params);
+        if (this.m_windSwayCompiled.get(asset) === fingerprint) {
+            return;
+        }
+        const { definition } = compileWindSway(this.m_windUniforms, params, {
+            min: asset.meta.boundsMin,
+            max: asset.meta.boundsMax
+        });
+        this.setWorldPositionOffset(asset, definition);
+        this.m_windSwayCompiled.set(asset, fingerprint);
+    }
+
     private instanceWpo(mesh: NaniteMesh): NaniteInstanceWpo | null {
         const definition = this.m_wpo.get(mesh.asset)?.definition;
         if (!definition || !mesh.worldPositionOffset) {
@@ -488,6 +565,19 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_instances = instances;
         this.m_mainCamera = camera;
         this.hookScene(frame.scene);
+
+        // windSway 图元自动接线（在批处理编译前）；全局相位按 dt 推进（UE WindGlobal.x）
+        {
+            const now = performance.now() / 1000;
+            if (this.m_windLastAt < 0) {
+                this.m_windLastAt = now;
+            }
+            const dt = Math.min(0.1, now - this.m_windLastAt);
+            this.m_windLastAt = now;
+            if (this.m_windStrength > 0) {
+                this.uWindPhase.value += dt * this.m_windSpeed;
+            }
+        }
         // 上一帧点亮的阴影专用物体全部熄灭（引擎 CSM 的投射物闸门按"可见投射物"统计：
         // 没有实例投射阴影的帧不能让闸门空开）；本帧的阴影视图会重新点亮提交了的分块
         for (const segments of this.m_shadowSegmentList) {
@@ -543,6 +633,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const distances = new Map<NaniteMesh, number>();
         for (const mesh of instances) {
             mesh.updateWorldMatrix(true, false);
+            this.applyWindSwayIfPresent(mesh);
             const sphere = this.worldSphere(mesh);
             if (frustum.intersectsSphere(sphere)) {
                 visible.push(mesh);
@@ -1000,6 +1091,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 const offset = wpo.definition.offset({
                     positionLocal: localPos,
                     positionWorld: worldPos,
+                    instanceTranslation: model.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                     instanceIndex: inst,
                     time: wpo.time
                 });

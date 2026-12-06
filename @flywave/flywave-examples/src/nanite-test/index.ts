@@ -509,6 +509,10 @@ async function main(): Promise<void> {
         // （见下方 setWorldPositionOffset），别的资产的实例开关无意义。
         instance.worldPositionOffset = wpoMode !== null;
         instance.worldPositionOffsetDisableDistance = wpoDist;
+        // ?wind=1：windSway 预设（UE GlobalWind 层）图元自动接线——风强/风向走全局风旋钮
+        if (params.get("wind") === "1") {
+            instance.windSway = { swayMagnitude: 0.3 };
+        }
         group.add(instance);
     }
 
@@ -562,6 +566,30 @@ async function main(): Promise<void> {
             }
         };
         applyWpo();
+    }
+
+    // `?wind=1`：全局风（UE WindDirectionalSource 语义）。`?windstrength=`（0~1）调风强，
+    // 强度 0 = 与未参与风动逐像素一致。
+    if (params.get("wind") === "1") {
+        const windStrength = Number.parseFloat(params.get("windstrength") ?? "1");
+        const applyWind = (): void => {
+            const sys = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        setWind: (params: { directionDeg?: number; strength?: number; speed?: number }) => void;
+                    };
+                }
+            ).m_naniteSystem;
+            if (sys) {
+                sys.setWind({
+                    directionDeg: 30,
+                    strength: Number.isFinite(windStrength) ? Math.min(Math.max(windStrength, 0), 1) : 1
+                });
+            } else {
+                setTimeout(applyWind, 200);
+            }
+        };
+        applyWind();
     }
 
     // `?src=1`：原始 GLB 对照树（引擎 glTF 管线，Y-up 自动转正），原尺寸

@@ -33,6 +33,8 @@ export interface NaniteRenderBackend {
     setOcclusionSource?(source: OcclusionSource | null): void;
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer?: "hardware" | "software";
+    /** 全局风（UE WindDirectionalSource）：作用范围 = 显式声明 mesh.windSway 的资产 */
+    setWind?(params: { directionDeg?: number; strength?: number; speed?: number }): void;
     /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件） */
     hardwareRasterEdgePx?: number;
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
@@ -169,6 +171,11 @@ export class NaniteSystem {
      */
     setWorldPositionOffset(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void {
         this.m_backend?.setWorldPositionOffset?.(asset, definition);
+    }
+
+    /** 全局风（UE WindDirectionalSource 的对应物）：作用范围 = 显式声明 mesh.windSway 的资产 */
+    setWind(params: { directionDeg?: number; strength?: number; speed?: number }): void {
+        this.m_backend?.setWind?.(params);
     }
 
     /** Last frame's scene depth; null disables HZB occlusion culling. */

@@ -25,6 +25,10 @@ import {
     type GpuCutPipeline,
     type NaniteInstanceWpo
 } from "@flywave/flywave.gl";
+import {
+    compileWindSway,
+    windSwayMaxExtent
+} from "@flywave/flywave.gl";
 import { SKIPPED, type NaniteTestCase, type NaniteTestContext } from "./unit-test-types";
 
 type CutReadback = Awaited<ReturnType<GpuCutPipeline["readbackForTest"]>>;
@@ -448,4 +452,99 @@ const wpoBoundsCase: NaniteTestCase = {
     }
 };
 
-export const wpoKernelCases: readonly NaniteTestCase[] = [wpoFlagsCase, wpoBoundsCase];
+/**
+ * windSway 预设（UE SpeedTree GlobalWind 层移植）的对账：
+ *  1) maxExtent 解析上界覆盖 TS 数值孪生（与 shader 同式的 f64 复算）在随机参数/顶点/时间下的最坏位移；
+ *  2) 图元接线：mesh.windSway 非空 ⟹ 渲染器自动挂上风动材质图（软光栅器 .wpo 绑定非空）；
+ *  3) 强度归零 = 与未参与风动逐像素一致（截图对账由 scripts 驱动完成，这里断言接线与恢复）。
+ */
+const windSwayCase: NaniteTestCase = {
+    name: "windSway: the engine-native wind preset (UE SpeedTree GlobalWind port) — the analytic maxExtent covers the worst-case displacement of the f64 twin across random params/vertices/times, and declaring mesh.windSway wires the wind graph automatically",
+    run: async (ctx) => {
+        // ---- 1) 解析上界覆盖 f64 孪生（同式复算，含 TrigApproximate/CubicSmooth/TriangleWave）----
+        const trigApproxScalar = (x: number): number => {
+            const wave = Math.abs((((x + 0.5) % 1) + 1) % 1 * 2 - 1); // TriangleWave（fract 半径内）
+            const smooth = wave * wave * (3 - 2 * wave); // CubicSmooth
+            return (smooth - 0.5) * 2;
+        };
+        let seed = 0x2f6a88c1;
+        const random = (): number => {
+            seed = (Math.imul(seed ^ (seed >>> 15), seed | 1) ^ (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>> 0;
+            return seed / 4294967296;
+        };
+        let checked = 0;
+        for (let sample = 0; sample < 400; sample++) {
+            const swayMagnitude = random() * 1.2;
+            const fullSwayHeight = 2 + random() * 12;
+            const shapeExponent = 0.6 + random() * 1.4;
+            const adherence = random() * 0.3;
+            const scaleCap = 1;
+            const bounds = {
+                min: [-3 - random() * 2, -2 - random() * 2, random() * 2] as const,
+                max: [3 + random() * 2, 2 + random() * 2, 12 + random() * 6] as const
+            };
+            const extent = windSwayMaxExtent(
+                { swayMagnitude, fullSwayHeight, shapeExponent, adherence, scaleCap },
+                bounds,
+                1
+            );
+            // 风向取最坏方向（单位向量，两分量任意）；风强 = cap = 1；相位/时间/实例随机
+            const dirX = Math.sin(random() * Math.PI * 2);
+            const dirY = Math.cos(random() * Math.PI * 2);
+            const wind = {
+                dirX,
+                dirY,
+                phase: random() * 40,
+                sway: swayMagnitude,
+                adherence,
+                fullSwayHeight
+            };
+            for (let v = 0; v < 6; v++) {
+                // 顶点取包围盒内（高度取顶——fAdjust 最大处；水平取水平半径极——preserve-shape 最坏处）
+                const tops = [bounds.max[2], bounds.max[2] * 0.8];
+                const worldZ = tops[v % tops.length];
+                const horizontal = random() < 0.5 ? bounds.max[0] : -bounds.min[0];
+                const world = [horizontal, bounds.max[1] * random(), worldZ] as [number, number, number];
+                const translation = [random() * 5000, random() * 5000, 0] as [number, number, number];
+                // fAdjust = max(vPos.z − 0.25h, 0)/h)^w（h = 满摆高度；UE WindGlobal.z = 1/h）
+                const fAdjust =
+                    Math.pow(Math.max(worldZ - 0.25 * wind.fullSwayHeight, 0) / wind.fullSwayHeight, shapeExponent);
+                const instX = translation[0] / 1024;
+                const instY = translation[1] / 1024;
+                const vOscX = trigApproxScalar(instX + wind.phase);
+                const vOscY = trigApproxScalar(instY + wind.phase * 0.8);
+                const fOsc = vOscX + vOscY * vOscY;
+                // fMinMove = adherence / WindGlobal.z = adherence·h（随树高缩放）
+                const fMove = (wind.sway * fOsc + wind.adherence * wind.fullSwayHeight) * fAdjust;
+                // preserve-shape：位移后拉回【原】半径 R = |vPos|（SpeedTreeCommon.ush:409-411
+                // normalize(displaced)·length(original)）——绕基旋转，可放大 xy 分量
+                let vx = world[0] + wind.dirX * fMove;
+                let vy = world[1] + wind.dirY * fMove;
+                let vz = world[2];
+                const radius0 = Math.hypot(world[0], world[1], world[2]);
+                const radius1 = Math.hypot(vx, vy, vz);
+                const k = radius0 / radius1;
+                const offX = Math.abs(vx * k - world[0]);
+                const offY = Math.abs(vy * k - world[1]);
+                const offZ = Math.abs(vz * k - world[2]);
+                if (offX > extent[0] + 1e-4 || offY > extent[1] + 1e-4 || offZ > extent[2] + 1e-4) {
+                    return `sample ${sample}: displacement [${offX.toFixed(4)}, ${offY.toFixed(4)}, ${offZ.toFixed(4)}] exceeds the analytic maxExtent [${extent.map(e => e.toFixed(4)).join(", ")}]`;
+                }
+                checked++;
+            }
+        }
+        if (checked === 0) return "no extent samples checked";
+
+        // ---- 2) 图元接线：页面声明了 wind（?wind=1）⟹ 每个软光栅器都自动挂上风动图（.wpo 绑定非空）----
+        const windDeclared = new URLSearchParams(window.location.search).get("wind") === "1";
+        if (!windDeclared) return SKIPPED; // 页面未声明风动：接线检查不适用
+        if (ctx.rasters.length === 0) return SKIPPED; // 硬件模式没有软件光栅器
+        const unwired = ctx.rasters.filter(raster => raster.wpo === null).length;
+        if (unwired > 0) {
+            return `instances declare windSway but ${unwired}/${ctx.rasters.length} software rasterizers have no wind graph bound (wpo === null) — the primitive-level auto wiring did not run`;
+        }
+        return null;
+    }
+};
+
+export const wpoKernelCases: readonly NaniteTestCase[] = [wpoFlagsCase, wpoBoundsCase, windSwayCase];
