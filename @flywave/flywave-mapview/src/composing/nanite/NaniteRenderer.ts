@@ -130,12 +130,21 @@ import { createNaniteMaterials } from "./NaniteMaterialFactory";
 import type { NaniteAsset } from "./NaniteLoader";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteFrameState, NaniteRenderBackend } from "./NaniteSystem";
-import { compileWindSway, type NaniteWindSwayParams, type NaniteWindUniforms } from "./NaniteWorldPositionOffset";
+import {
+    compileSpeedTreeWind,
+    compileWindSway,
+    type NaniteSpeedTreeUniforms,
+    type NaniteSpeedTreeParams,
+    type NaniteWindSwayParams,
+    type NaniteWindUniforms
+} from "./NaniteWorldPositionOffset";
 
 interface AttributeSet {
     position: BufferAttribute;
     normal: BufferAttribute;
     uv: BufferAttribute | null;
+    /** SpeedTree 风通道镜像（8 f32/顶点，布局 = 池 wind）；无风资产 null */
+    wind: BufferAttribute | null;
 }
 
 interface InstanceRenderables {
@@ -261,6 +270,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
     readonly uWindHeightFactor = uniform(1 / 12);
     readonly uWindShapeExponent = uniform(1);
     readonly uWindAdherence = uniform(0);
+    /** 枝/叶层距离/依附旋钮（UE SH_* 分量；频率在编译期进 time 表达式） */
+    readonly uWindBranchDistance = uniform(0);
+    readonly uWindBranchWhip = uniform(0);
+    readonly uWindBranchDirAdherence = uniform(0);
+    readonly uWindLeafRippleDistance = uniform(0);
     private m_windSpeed = 1.3;
     private m_windLastAt = -1;
     /** 已编译风动的资产 → 参数指纹（图元自动接线；参数变了才重编译） */
@@ -273,6 +287,20 @@ export class NaniteRenderer implements NaniteRenderBackend {
         shapeExponent: this.uWindShapeExponent,
         adherence: this.uWindAdherence
     };
+    /** SpeedTree 枝/叶层 STData（compileSpeedTreeWind 消费；时间分量 = uTime × 频率旋钮） */
+    private readonly m_speedTreeUniforms: NaniteSpeedTreeUniforms = {
+        branch: vec4(this.uTime.mul(0), this.uWindBranchDistance, 0, 0),
+        branchTwitch: vec4(0.75, 0.3, 0, 0),
+        branchWhip: vec4(this.uWindBranchWhip, 0, 0, 0),
+        branchAnchor: vec4(0, 0, 0, 0),
+        branchAdherences: vec4(this.uWindAdherence, this.uWindBranchDirAdherence, 0, 0),
+        turbulences: vec4(0.3, 0, 0, 0),
+        animation: this.uTime,
+        leafRipple: vec4(this.uTime.mul(0), this.uWindLeafRippleDistance, 0, 0),
+        leafTumble: vec4(this.uTime.mul(0), 0, 0, 0),
+        leafTwitch: vec4(0, 0, this.uTime.mul(0), 0)
+    };
+
     private readonly m_attributes = new WeakMap<NaniteAsset, AttributeSet>();
     private readonly m_materials = new WeakMap<NaniteAsset, Material[]>();
     private readonly m_pipelines = new WeakMap<NaniteAsset, GpuCutPipeline[]>();
@@ -511,10 +539,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (this.m_windSwayCompiled.get(asset) === fingerprint) {
             return;
         }
-        const { definition } = compileWindSway(this.m_windUniforms, params, {
-            min: asset.meta.boundsMin,
-            max: asset.meta.boundsMax
-        });
+        // 烘焙了 SpeedTree 风通道的资产走全层预设（Global+Branch+Leaf，UE 调度）；
+        // 普通资产保持 Global-only 的 windSway（GlobalWind 是唯一不需要通道的层）
+        const bounds = { min: asset.meta.boundsMin, max: asset.meta.boundsMax };
+        const definition = asset.meta.hasWind
+            ? compileSpeedTreeWind(
+                  this.m_windUniforms,
+                  this.m_speedTreeUniforms,
+                  params as NaniteSpeedTreeParams,
+                  bounds
+              ).definition
+            : compileWindSway(this.m_windUniforms, params, bounds).definition;
         this.setWorldPositionOffset(asset, definition);
         this.m_windSwayCompiled.set(asset, fingerprint);
     }
@@ -1068,6 +1103,23 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 positions.element(v.mul(uint(3)).add(uint(1))),
                 positions.element(v.mul(uint(3)).add(uint(2)))
             ).toVar();
+            // SpeedTree 风通道（8 f32/顶点；无风资产 windNode 为 null → 通道 undefined）
+            const windCh = vertex.wind
+                ? {
+                      a: vec4(
+                          vertex.wind.element(v.mul(uint(8))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(1))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(2))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(3)))
+                      ),
+                      b: vec4(
+                          vertex.wind.element(v.mul(uint(8)).add(uint(4))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(5))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(6))),
+                          vertex.wind.element(v.mul(uint(8)).add(uint(7)))
+                      )
+                  }
+                : null;
             const localNormal = normalize(
                 vec3(
                     normals.element(v.mul(uint(3))),
@@ -1093,7 +1145,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     positionWorld: worldPos,
                     instanceTranslation: model.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                     instanceIndex: inst,
-                    time: wpo.time
+                    time: wpo.time,
+                    windA: windCh?.a,
+                    windB: windCh?.b,
+                    instanceLinear: model
                 });
                 worldPosFinal = select(wpoOn, worldPos.add(offset), worldPos).toVar();
             }
@@ -2067,6 +2122,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const positions = resource.positions();
         const normals = resource.normals();
         const uvs = resource.uvs();
+        const wind = resource.wind();
         const positionAttr = new StorageBufferAttribute(
             positions as unknown as number,
             1
@@ -2075,10 +2131,12 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const uvAttr = uvs
             ? new StorageBufferAttribute(uvs as unknown as number, 1)
             : null;
+        const windAttr = wind ? new StorageBufferAttribute(wind as unknown as number, 1) : null;
         const set: NaniteVertexStorage = {
             positions: storage(positionAttr, "float", positions.length),
             normals: storage(normalAttr, "float", normals.length),
-            uvs: uvAttr ? storage(uvAttr, "float", uvs.length) : null
+            uvs: uvAttr ? storage(uvAttr, "float", uvs.length) : null,
+            wind: windAttr ? storage(windAttr, "float", wind!.length) : null
         };
         // storage 属性不像顶点属性会被动上传：必须显式触发首次上传，否则 GPU 缓冲恒为 0
         positionAttr.needsUpdate = true;
@@ -2086,16 +2144,23 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (uvAttr) {
             uvAttr.needsUpdate = true;
         }
+        if (windAttr) {
+            windAttr.needsUpdate = true;
+        }
         asset.onPageDecoded(ranges => {
             for (const range of ranges) {
                 positionAttr.addUpdateRange(range.start * 3, range.count * 3);
                 normalAttr.addUpdateRange(range.start * 3, range.count * 3);
                 uvAttr?.addUpdateRange(range.start * 2, range.count * 2);
+                windAttr?.addUpdateRange(range.start * 8, range.count * 8);
             }
             positionAttr.needsUpdate = true;
             normalAttr.needsUpdate = true;
             if (uvAttr) {
                 uvAttr.needsUpdate = true;
+            }
+            if (windAttr) {
+                windAttr.needsUpdate = true;
             }
         });
         this.m_vertexStorage.set(asset, set);
@@ -2148,12 +2213,14 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
         const resource = asset.resource;
         const uvs = resource.uvs();
+        const wind = resource.wind();
         const attributes: AttributeSet = {
             // Live arrays owned by the resource: page decoding updates them in
             // place, and the attributes only need partial uploads.
             position: new BufferAttribute(resource.positions(), 3),
             normal: new BufferAttribute(resource.normals(), 3),
-            uv: uvs ? new BufferAttribute(uvs, 2) : null
+            uv: uvs ? new BufferAttribute(uvs, 2) : null,
+            wind: wind ? new BufferAttribute(wind, 8) : null
         };
         this.m_attributes.set(asset, attributes);
         // Upload what the loader already decoded (root page), then track the
@@ -2164,6 +2231,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
         attributes.normal.needsUpdate = true;
         if (attributes.uv) {
             attributes.uv.needsUpdate = true;
+        }
+        if (attributes.wind) {
+            attributes.wind.needsUpdate = true;
         }
         asset.onPageDecoded(ranges => this.applyVertexRanges(attributes, ranges));
         return attributes;
@@ -2179,11 +2249,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
             if (attributes.uv) {
                 attributes.uv.addUpdateRange(range.start * 2, range.count * 2);
             }
+            if (attributes.wind) {
+                attributes.wind.addUpdateRange(range.start * 8, range.count * 8);
+            }
         }
         attributes.position.needsUpdate = true;
         attributes.normal.needsUpdate = true;
         if (attributes.uv) {
             attributes.uv.needsUpdate = true;
+        }
+        if (attributes.wind) {
+            attributes.wind.needsUpdate = true;
         }
     }
 

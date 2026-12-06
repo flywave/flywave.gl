@@ -299,6 +299,26 @@ function vertexNormal(normals: StorageNode | null, index: Node): Node {
     );
 }
 
+/** SpeedTree 风通道 8 f32 读取：a=(枝权重,枝打包,锚x,锚y)、b=(锚z,叶缩放,生长打包,涟漪打包) */
+function vertexWind(wind: StorageNode | null, index: Node): { a: Node; b: Node } | null {
+    if (!wind) return null;
+    const base = index.mul(uint(8));
+    return {
+        a: vec4(
+            wind.element(base),
+            wind.element(base.add(uint(1))),
+            wind.element(base.add(uint(2))),
+            wind.element(base.add(uint(3)))
+        ),
+        b: vec4(
+            wind.element(base.add(uint(4))),
+            wind.element(base.add(uint(5))),
+            wind.element(base.add(uint(6))),
+            wind.element(base.add(uint(7)))
+        )
+    };
+}
+
 function vertexUv(uvs: StorageNode | null, index: Node): Node {
     if (!uvs) return vec2(0.0);
     return vec2(
@@ -695,6 +715,8 @@ export interface NaniteVertexStorage {
     positions: StorageNode;
     normals: StorageNode | null;
     uvs: StorageNode | null;
+    /** SpeedTree 风通道（8 f32/顶点）；无风资产 null */
+    wind: StorageNode | null;
 }
 
 /**
@@ -1536,6 +1558,7 @@ export class NaniteSoftwareRaster {
                         .add(uint(16))
                 ).toVar();
                 const positionLocal = vertexPosition(positions, arenaBase.add(slot)).toVar();
+                const vertexWindCh = vertexWind(this.m_vertex.wind, arenaBase.add(slot));
                 // float3 PointTranslatedWorld = mul( float4( InputVert.Position, 1 ), LOCAL_TO_TRANSLATED_WORLD ).xyz;
                 // BRANCH if (bEvaluateWPO) PointTranslatedWorld += MaterialShader.EvaluateWorldPositionOffset();
                 // const float4 PointClip = mul( float4( PointTranslatedWorld, 1 ), TRANSLATED_WORLD_TO_CLIP );
@@ -1548,7 +1571,10 @@ export class NaniteSoftwareRaster {
                         positionWorld,
                         instanceTranslation: model.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                         instanceIndex: record.inst,
-                        time: this.m_wpo.time
+                        time: this.m_wpo.time,
+                        windA: vertexWindCh?.a,
+                        windB: vertexWindCh?.b,
+                        instanceLinear: model
                     });
                     clip.assign(this.m_uViewProj.mul(vec4(positionWorld.add(offset), 1.0)));
                 }).Else(() => {
@@ -1801,7 +1827,10 @@ export class NaniteSoftwareRaster {
                 this.m_wpo ?
                     record.flags.bitAnd(uint(NANITE_CULLING_FLAG.ENABLE_WPO)).notEqual(uint(0))
                 :   null;
-            const worldPosAt = (local: Node): Node => {
+            const wind0 = vertexWind(this.m_vertex.wind, v0Var);
+            const wind1 = vertexWind(this.m_vertex.wind, v1Var);
+            const wind2 = vertexWind(this.m_vertex.wind, v2Var);
+            const worldPosAt = (local: Node, windCh: { a: Node; b: Node } | null): Node => {
                 const world = modelVar.mul(vec4(local, 1.0)).xyz;
                 if (!this.m_wpo) {
                     return world;
@@ -1811,13 +1840,16 @@ export class NaniteSoftwareRaster {
                     positionWorld: world,
                     instanceTranslation: modelVar.mul(vec4(0.0, 0.0, 0.0, 1.0)).xyz,
                     instanceIndex: record.inst,
-                    time: this.m_wpo.time
+                    time: this.m_wpo.time,
+                    windA: windCh?.a,
+                    windB: windCh?.b,
+                    instanceLinear: modelVar
                 });
                 return select(wpoOn, world.add(offset), world).toVar();
             };
-            const worldPos0 = worldPosAt(local0);
-            const worldPos1 = worldPosAt(local1);
-            const worldPos2 = worldPosAt(local2);
+            const worldPos0 = worldPosAt(local0, wind0);
+            const worldPos1 = worldPosAt(local1, wind1);
+            const worldPos2 = worldPosAt(local2, wind2);
             // 裁剪坐标：非 WPO 资产保持 MVP × 局部位置；WPO 资产 = TranslatedWorldToClip × 位移后位置
             const clipAt = (local: Node, world: Node): Node =>
                 this.m_wpo ?

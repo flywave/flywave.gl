@@ -27,8 +27,13 @@
  * 纯函数，且只能用 compute 里合法的节点（uniform / storage / 显式 level 的纹理采样；没有导数）。
  */
 
-import { abs, float, fract, length, max, normalize, pow, select, step, vec2, vec3 } from "three/tsl";
+import { abs, float, fract, length, max, normalize, pow, select, step, vec2, vec3, vec4 } from "three/tsl";
 import type { Node } from "three/tsl";
+import {
+    SPEEDTREE_WIND_TYPE,
+    branchWind,
+    leafWind
+} from "./NaniteSpeedTreeWind";
 
 /** WPO 钩子的顶点输入（UE FMaterialVertexParameters 里本仓提供的子集） */
 export interface NaniteWpoVertex {
@@ -42,6 +47,18 @@ export interface NaniteWpoVertex {
     instanceIndex: Node;
     /** 时间（秒） */
     time: Node;
+    /**
+     * SpeedTree 风通道（烘焙顶点数据，布局 = 池 wind 8 f32；无风资产为 null）：
+     * windA = (枝权重, 枝方向打包, 锚 x, 锚 y)、windB = (锚 z, 叶缩放, 生长向打包, 涟漪向打包)
+     * —— UE 对应 TexCoords[2].xy / [4].y+5.xy / [6].xy / [7].x（SpeedTreeImportFactory 导入表）。
+     */
+    windA?: Node;
+    windB?: Node;
+    /**
+     * 实例的 LocalToTranslatedWorld（mat4 节点）：叶层世界锚点 = R·s·锚点局部
+     * （MaterialTemplate:2995 `mul(Anchor, LocalToWorld) / TreeScale` 的本仓对应）。
+     */
+    instanceLinear?: Node;
 }
 
 /** UE GetMaterialWorldPositionOffset：返回平移后世界空间的位移（vec3） */
@@ -244,4 +261,236 @@ export function windSwayMaxExtent(
     const delta = Math.min(fMoveMax * fAdjustMax, radius * 0.9);
     const total = Math.sqrt(2 * radius * (radius - Math.sqrt(radius * radius - delta * delta)));
     return [total, total, total];
+}
+
+/* ---------- SpeedTree 全层风预设（Global + Branch + Leaf，MaterialTemplate 调度） ---------- */
+
+/**
+ * 枝/叶层 STData uniform 束（渲染器持有；打包语义见 NaniteSpeedTreeWind.ISpeedTreeWindData）。
+ * windVector/windGlobal 由既有 NaniteWindUniforms 装配（风向/风强/相位/摆幅全局旋钮复用）。
+ */
+export interface NaniteSpeedTreeUniforms {
+    /** (枝振荡时间, 枝距离, 0, 0) */
+    branch: Node;
+    /** (twitch, twitch 频率缩放, 0, 0) */
+    branchTwitch: Node;
+    /** (whip, 0, 0, 0) */
+    branchWhip: Node;
+    /** (锚 x, 锚 y, 锚 z, 0)——资源局部系，shader 内经 instanceLinear 变换 */
+    branchAnchor: Node;
+    /** (全局方向依附, 枝方向依附, 0, 0) */
+    branchAdherences: Node;
+    /** (枝湍流, 0, 0, 0) */
+    turbulences: Node;
+    /** (全局推进时间, 0, 0, 0) */
+    animation: Node;
+    /** (叶 ripple 时间, 叶 ripple 距离, 0, 0) */
+    leafRipple: Node;
+    /** (tumble 时间, flip, twist, 方向依附) */
+    leafTumble: Node;
+    /** (twitch throw, twitch sharpness, twitch 时间, 0) */
+    leafTwitch: Node;
+}
+
+/**
+ * SpeedTree 全层风旋钮（UE .srt 的宿主对应物）。默认值 = UE 构造器默认
+ * （SpeedTreeWind.cpp:71-107/:32-44/:49-65）：曲线距离/依附/whip 全 0 = 枝叶层静止
+ * （UE 的运动来自 .srt 数据；全局层沿用 windSway 的引擎默认）。
+ */
+export interface NaniteSpeedTreeParams extends NaniteWindSwayParams {
+    /** UE WindType；本仓支持 BEST（默认）与 BEST_PLUS / PALM */
+    windType?: number;
+    /** 枝距离（米，UE SH_BRANCH_1_DISTANCE）。默认 0 */
+    branchDistance?: number;
+    /** 枝振荡频率（Hz，UE m_afFrequencies[OSC_BRANCH_1]）。默认 0 */
+    branchFrequency?: number;
+    /** 枝湍流。默认 0.3（UE SBranchWindLevel） */
+    branchTurbulence?: number;
+    /** 枝 twitch。默认 0.75 */
+    branchTwitch?: number;
+    /** 枝 twitch 频率缩放。默认 0.3 */
+    branchTwitchFreqScale?: number;
+    /** 枝 whip。默认 0 */
+    branchWhip?: number;
+    /** 枝方向依附（米，PALM 档用）。默认 0 */
+    branchDirectionalAdherence?: number;
+    /** 叶 ripple 距离（米）。默认 0 */
+    leafRippleDistance?: number;
+    /** 叶 ripple 频率（Hz）。默认 0 */
+    leafRippleFrequency?: number;
+    /** 叶 tumble 频率（Hz）。默认 0 */
+    leafTumbleFrequency?: number;
+    /** 叶 tumble flip。默认 0 */
+    leafTumbleFlip?: number;
+    /** 叶 tumble twist。默认 0 */
+    leafTumbleTwist?: number;
+    /** 叶 tumble 方向依附（米）。默认 0 */
+    leafTumbleAdherence?: number;
+    /** 叶 twitch throw。默认 0 */
+    leafTwitchThrow?: number;
+    /** 叶 twitch 频率（Hz）。默认 0（频率 0 时 sharpness 按 UE 守卫归 0） */
+    leafTwitchFrequency?: number;
+    /** 枝锚（资源局部系 xyz；UE SetTreeValues/ComputeWindAnchor）。默认 (0,0,0) */
+    branchAnchor?: readonly [number, number, number];
+}
+
+/** UE 构造器默认的枝/叶旋钮（文档见 NaniteSpeedTreeParams） */
+export const SPEEDTREE_WIND_DEFAULTS: Required<Omit<NaniteSpeedTreeParams, keyof NaniteWindSwayParams | "scaleCap">> = {
+    windType: SPEEDTREE_WIND_TYPE.BEST,
+    branchDistance: 0,
+    branchFrequency: 0,
+    branchTurbulence: 0.3,
+    branchTwitch: 0.75,
+    branchTwitchFreqScale: 0.3,
+    branchWhip: 0,
+    branchDirectionalAdherence: 0,
+    leafRippleDistance: 0,
+    leafRippleFrequency: 0,
+    leafTumbleFrequency: 0,
+    leafTumbleFlip: 0,
+    leafTumbleTwist: 0,
+    leafTumbleAdherence: 0,
+    leafTwitchThrow: 0,
+    leafTwitchFrequency: 0,
+    branchAnchor: [0, 0, 0]
+};
+
+/**
+ * SpeedTree 全层风预设：UE MaterialTemplate.GetSpeedTreeVertexOffsetInner（:2863-3030）的
+ * 本仓对应——叶层（leafScale > 0 门控，几何类型的数据驱动判定）→ 枝层（全部几何）→
+ * 全局层（compileWindSway 同款 GlobalWind，preserveShape 作用于层叠后的位置）。
+ * 顶点风通道（windA/windB/instanceLinear）必须由三处求值点供给。
+ */
+export function compileSpeedTreeWind(
+    global: NaniteWindUniforms,
+    st: NaniteSpeedTreeUniforms,
+    params: NaniteSpeedTreeParams = {},
+    bounds: { min: readonly number[]; max: readonly number[] }
+): { definition: NaniteWpoDefinition } {
+    const p = { ...SPEEDTREE_WIND_DEFAULTS, ...params } as Required<NaniteSpeedTreeParams>;
+    const fullSwayHeight = params.fullSwayHeight ?? 12;
+    const sway = params.swayMagnitude ?? 0.35;
+    const w = params.shapeExponent ?? 1.3;
+    const adherence = params.adherence ?? 0.01;
+    if (!(fullSwayHeight > 0)) {
+        throw new Error(`windSway: fullSwayHeight 必须大于 0（UE WindGlobal.z = 1/该值）`);
+    }
+    const heightFactor = float(1.0 / fullSwayHeight);
+
+    // STData 装配（ISpeedTreeWindData 消费端形状；windVector.w = whip 强度）
+    const windVectorNode = vec4(
+        global.dirStrength.x,
+        global.dirStrength.y,
+        0.0,
+        float(p.branchWhip)
+    );
+    const stData = {
+        windVector: windVectorNode,
+        windGlobal: vec4(global.phase, global.sway, heightFactor, global.shapeExponent),
+        windBranch: st.branch,
+        windBranchTwitch: st.branchTwitch,
+        windBranchWhip: st.branchWhip,
+        windBranchAnchor: st.branchAnchor,
+        windBranchAdherences: st.branchAdherences,
+        windTurbulences: st.turbulences,
+        windAnimation: st.animation,
+        windLeafRipple: st.leafRipple,
+        windLeafTumble: st.leafTumble,
+        windLeafTwitch: st.leafTwitch
+    };
+
+    const definition: NaniteWpoDefinition = {
+        offset: (vertex) => {
+            const { positionWorld, instanceTranslation, instanceLinear, windA, windB } = vertex;
+            if (!windA || !windB || !instanceLinear) {
+                throw new Error(
+                    "speedTreeWind: 该预设要求烘焙风通道（windA/windB）与 instanceLinear 顶点输入"
+                );
+            }
+            // vLocal = R·s·局部（windSway 同款世界去平移系 = UE OriginalPosition 变体）
+            const vLocal = positionWorld.sub(instanceTranslation).toVar();
+            let pos = vLocal;
+
+            // ---- 叶层（:2994-3009）：leafScale > 0 = 叶几何（数据驱动的 GeometryType 判定）----
+            const leafScale = windB.y;
+            // 锚点局部 → 实例系（= UE mul(Anchor, LocalToWorld)/TreeScale 的 R·s 部分）
+            const anchorLocal = vec3(windA.z, windA.w, windB.x);
+            const anchorInstance = instanceLinear.mul(vec4(anchorLocal, 1.0)).xyz.sub(instanceTranslation);
+            const leaf = leafWind(
+                stData,
+                pos,
+                vec3(0.0, 0.0, 1.0), // vDirection：位置数学不消费（仅旋转输出供光照用）
+                leafScale,
+                anchorInstance,
+                windB.z, // 打包生长向（UV6.y）
+                windB.w, // 打包涟漪向（UV7.x）
+                anchorInstance.x.add(anchorInstance.y), // LeafWindTrigOffset = 世界锚 xy（:3002-3003）
+                p.windType
+            );
+            pos = select(leafScale.greaterThan(0.0), leaf.position, pos).toVar();
+
+            // ---- 枝层（:3013-3018）：applies to all geometry ----
+            pos = branchWind(
+                stData,
+                pos,
+                instanceTranslation, // vInstancePos = TreePosOffset（RTE 米级，不除 1024——windSway 先例）
+                vec4(windA.x, windA.y, 0.0, 0.0),
+                p.windType
+            ).toVar();
+
+            // ---- 全局层（GlobalWind :344-412，compileWindSway 同体但 vPos = 层叠后位置）----
+            // fAdjust（:355-358）
+            const fAdjust = pow(
+                max(pos.z.sub(float(0.25).mul(fullSwayHeight)), 0.0).div(fullSwayHeight),
+                float(w)
+            ).toVar();
+            // 主振荡（:363-366）
+            const vOscX = trigApproximateScalar(instanceTranslation.x.add(global.phase)).toVar();
+            const vOscY = trigApproximateScalar(instanceTranslation.y.add(global.phase.mul(0.8))).toVar();
+            const fOsc = vOscX.add(vOscY.mul(vOscY)).toVar();
+            const fMove = global.sway
+                .mul(fOsc)
+                .add(global.adherence.div(global.heightFactor))
+                .mul(fAdjust)
+                .toVar();
+            const displaced = pos.add(
+                vec3(global.dirStrength.x.mul(fMove), global.dirStrength.y.mul(fMove), 0.0)
+            ).toVar();
+            // bPreserveShape（:409-411，fLength = 入口长度）：关风 = 逐位一致（windSway 同款门）
+            const hasWind = step(length(global.dirStrength), 0.0).oneMinus();
+            const finalPos = select(
+                hasWind.greaterThan(0.5),
+                normalize(displaced).mul(length(pos)),
+                displaced
+            ).toVar();
+            return finalPos.sub(vLocal);
+        },
+        maxExtent: speedTreeMaxExtent(p, bounds)
+    };
+    return { definition };
+}
+
+/** {@link compileSpeedTreeWind} 的 maxExtent：全局（windSwayMaxExtent）+ 枝 + 叶逐层保守复合 */
+export function speedTreeMaxExtent(
+    params: NaniteSpeedTreeParams = {},
+    bounds: { min: readonly number[]; max: readonly number[] }
+): [number, number, number] {
+    const p = { ...SPEEDTREE_WIND_DEFAULTS, ...params } as Required<NaniteSpeedTreeParams>;
+    const globalExtent = windSwayMaxExtent(params, bounds);
+    const scaleCap = params.scaleCap ?? 1;
+    // 枝层：|unpack(dir)| ≤ √3、weight ≤ 1、|Oscillate| ≤ 1（BEST：bWhip=false，
+    // fBroad 双重 lerp 后 |·|≤1、fFine∈[−1,1] → fOsc ≤ max(twitch, 1−twitch) ≤ 1）
+    const branchExtent = Math.sqrt(3) * p.branchDistance;
+    // 叶层：ripple ≤ √3·距离；tumble 旋转把点移出 ≤ 2×叶半径（对任意轴角）——叶半径按
+    // 树冠半径（包围盒水平半跨）保守取
+    const crownRadius =
+        Math.max(Math.abs(bounds.max[0]), Math.abs(bounds.min[0]), Math.abs(bounds.max[1]), Math.abs(bounds.min[1])) *
+        scaleCap;
+    const rippleExtent = Math.sqrt(3) * p.leafRippleDistance;
+    const tumbleExtent = 2 * crownRadius * (Math.abs(p.leafTumbleFlip) + Math.abs(p.leafTumbleTwist) + Math.abs(p.leafTumbleAdherence) > 0 ? 1 : 0);
+    return [
+        globalExtent[0] + branchExtent + Math.max(rippleExtent, tumbleExtent),
+        globalExtent[1] + branchExtent + Math.max(rippleExtent, tumbleExtent),
+        globalExtent[2] + branchExtent + Math.max(rippleExtent, tumbleExtent)
+    ];
 }
