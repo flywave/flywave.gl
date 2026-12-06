@@ -4,32 +4,34 @@
  * Projected-decals showcase (public API only).
  *
  * Decals are a MapView-level post effect (ViewRenderManager chain, same home
- * as bloom/SSAO/SSR) — this page is their primary demo/test host, decoupled
- * from the nanite rig: a plaza + pillars scene renders the depth that the
- * decal layer reconstructs, so occlusion (a decal hidden behind a pillar)
- * is directly visible. Three decals demonstrate multi-slot blending, tint
- * and yaw; the panel drives postEffects.decals.enabled and the per-decal
- * knobs through patchTheme / addDecal-removeDecal.
+ * as bloom/SSAO/SSR). The bench is a flat-topped mesa with a pillar ring
+ * (see ./scene): decals lie on the plaza top, and the pillars in front of
+ * them prove the depth occlusion (a decal behind a pillar stays hidden).
+ * Three decals show the per-decal knobs — tint, opacity, emissive, yaw — and
+ * the stacking order (registration order = paint order); the panel drives
+ * `postEffects.decals.enabled` and the primary decal through the public
+ * MapView.addDecal/removeDecal API.
  *
- * `?test=1` runs the decal coverage kernel case (same window.__naniteTestResults
+ * `?test=1` runs the in-page decal cases (same window.__naniteTestResults
  * convention as the nanite page; scripts/nanite-gpu-tests.mjs drives it by URL).
  */
 
 import {
     ArcGISTileProvider,
-    GeoCoordinates,
-    type MapAnchor,
+    type IDecalDef,
     type MapView,
     type Theme
 } from "@flywave/flywave.gl";
 
-import { BoxGeometry, Color, Mesh, MeshBasicNodeMaterial } from "three/webgpu";
-
 import { applyPanelStyle, createExampleGui, createExampleMap, demoTerrain, logExampleInfo } from "../common";
-
-/** Scene center (Shandong, China; same plateau trick as the post-effects lab). */
-const CENTER = { lat: 36.4902, lng: 118.1742 };
-const PLATEAU_ALT = 500;
+import {
+    CENTER,
+    DEFAULT_VIEW,
+    addScene,
+    makeDecalTexture,
+    plazaGeo,
+    PLATEAU_ALT
+} from "./scene";
 
 /** Theme: daylight globe + the decal stage switched on. */
 function buildTheme(): Theme {
@@ -47,61 +49,49 @@ function buildTheme(): Theme {
     };
 }
 
-/** High-contrast decal texture: 45° stripes + border + U corner (canvas → data URL). */
-function makeDecalTexture(label = "U"): string {
-    const c = document.createElement("canvas");
-    c.width = 256;
-    c.height = 256;
-    const g = c.getContext("2d")!;
-    g.fillStyle = "#d8d8d8";
-    g.fillRect(0, 0, 256, 256);
-    g.fillStyle = "#ff7f27";
-    for (let i = -256; i < 256; i += 64) {
-        g.save();
-        g.translate(i, 0);
-        g.rotate(Math.PI / 4);
-        g.fillRect(0, -400, 24, 800);
-        g.restore();
-    }
-    g.strokeStyle = "#111";
-    g.lineWidth = 10;
-    g.strokeRect(5, 5, 246, 246);
-    g.fillStyle = "#111";
-    g.fillRect(0, 0, 60, 60);
-    g.fillStyle = "#fff";
-    g.font = "bold 40px monospace";
-    g.fillText(label, 14, 44);
-    return c.toDataURL("image/png");
-}
-
-/** Plaza + pillars: the depth scene the decals land on (pillars = occluders). */
-function addScene(mapView: MapView): void {
-    const plaza: MapAnchor<Mesh> = new Mesh(
-        // [VIS-TEST] 纯红广场——不可能与地形色混淆
-        new BoxGeometry(420, 420, 8),
-        new MeshBasicNodeMaterial({ color: new Color(0xff0000) })
-    );
-    plaza.position.setZ(4);
-    plaza.anchor = new GeoCoordinates(CENTER.lat, CENTER.lng, PLATEAU_ALT - 2);
-    mapView.mapAnchors.add(plaza);
-
-    // [VIS-TEST] 柱子全部纯绿/纯蓝交替
-    const pillarColors = [0x00ff00, 0x0000ff, 0x00ff00, 0x0000ff, 0x00ff00, 0x0000ff];
-    pillarColors.forEach((color, i) => {
-        const angle = (i / pillarColors.length) * Math.PI * 2;
-        const height = 120 + i * 18;
-        const pillar: MapAnchor<Mesh> = new Mesh(
-            new BoxGeometry(55, 55, height),
-            new MeshBasicNodeMaterial({ color: new Color(color) })
-        );
-        pillar.position.setZ(height / 2);
-        pillar.anchor = new GeoCoordinates(
-            CENTER.lat + Math.sin(angle) * 0.0009,
-            CENTER.lng + Math.cos(angle) * 0.0012,
-            PLATEAU_ALT
-        );
-        mapView.mapAnchors.add(pillar);
-    });
+/** The three demo decals, in paint order (first registered = bottom). */
+function addDecals(mapView: MapView): IDecalDef[] {
+    const fade = { fadeStart: 1200, fadeEnd: 2400 };
+    const primary: IDecalDef = {
+        position: plazaGeo(mapView, 0, 0),
+        yaw: 0,
+        size: [4, 70, 70],
+        texture: makeDecalTexture("A"),
+        tint: 0xffffff,
+        opacity: 1,
+        emissive: 0,
+        ...fade
+    };
+    // Registered after the primary, so it lies ON TOP of it where the two
+    // overlap (registration order = stacking order): its north-west corner
+    // covers the primary's north-east corner, semi-transparent.
+    const stacked: IDecalDef = {
+        position: plazaGeo(mapView, 55, 55),
+        yaw: Math.PI / 4,
+        size: [4, 40, 40],
+        texture: makeDecalTexture("B"),
+        tint: 0xffd24a,
+        opacity: 0.85,
+        emissive: 0,
+        ...fade
+    };
+    // The pillar south of it stands between the decal and the default camera:
+    // the strip of the decal behind the pillar is not drawn (depth occlusion).
+    const occluded: IDecalDef = {
+        position: plazaGeo(mapView, -125, -20),
+        yaw: 0,
+        size: [4, 40, 40],
+        texture: makeDecalTexture("C"),
+        tint: 0x7fc4ff,
+        opacity: 1,
+        emissive: 0.4,
+        ...fade
+    };
+    mapView.addDecal(primary);
+    mapView.addDecal(stacked);
+    mapView.addDecal(occluded);
+    mapView.update();
+    return [primary, stacked, occluded];
 }
 
 interface IDecalState {
@@ -117,98 +107,67 @@ async function main(): Promise<void> {
     const { mapView } = await createExampleMap(canvas, {
         themeObject: buildTheme(),
         lookAt: {
-            // 靶点在场景上方 400m（lab 同款）：相机在广场板之上俯视，
-            // 贴花与柱子遮挡关系直接可见
-            // lab 同款成熟构图（靶点在场景上方，相机俯视整个贴花场）；
-            // target 用普通对象（lab 同款）——GeoCoordinates 实例在 lookAt 里走另一条
-            // 处理路径，机位会变（实测相机 1.8km vs lab 2.7km，场景出框）
-            target: { lat: CENTER.lat, lng: CENTER.lng, alt: PLATEAU_ALT + 400 },
-            zoomLevel: 16,
-            tilt: 40,
-            heading: 1.2
+            // The plaza top center, with an explicit distance: `zoomLevel` maps
+            // to a distance through the viewport height, a distance does not.
+            // `target.alt` is honored here (createExampleMap wraps the target
+            // in a GeoCoordinates) — a plain {lat, lng, alt} handed to
+            // mapView.lookAt later would DROP the altitude (LatLngLike has no
+            // alt), putting the camera below the plaza.
+            target: { lat: CENTER.lat, lng: CENTER.lng, alt: PLATEAU_ALT },
+            ...DEFAULT_VIEW
         }
     });
     logExampleInfo("fx-decal", mapView);
 
-    // 场景先于地形接线（lab 同款顺序——mapAnchors 的落位在 add 时按当前状态定，
-    // 顺序不同会落错半球，实测 7 个锚点全被甩到南太平洋）
+    // Scene before the elevation source (mapAnchors placement is settled in
+    // this order; the SSAO probe does the same).
     addScene(mapView);
+
     const terrain = demoTerrain();
+    // The demo camera must hold its framing: the terrain raycast collision
+    // would slide it off the lookAt.
+    terrain.enableCameraCollision = false;
     mapView.setElevationSource(terrain);
     terrain.addWebTileDataSource(new ArcGISTileProvider({ minDataLevel: 0, maxDataLevel: 18 }));
 
-    // 主贴花（橙条纹）+ 叠放的第二张（黄 tint、yaw 90°、半透明）+ 柱子后面
-    // 的一张（默认被柱子挡住 = 遮挡正确性的直接参照；GUI 里可拖出来）
-    const primaryDef = {
-        position: new GeoCoordinates(CENTER.lat, CENTER.lng, PLATEAU_ALT),
-        yaw: 0,
-        size: [3, 60, 60],
-        texture: makeDecalTexture(),
-        tint: 0xffffff,
-        opacity: 1,
-        emissive: 0,
-        fadeStart: 2000,
-        fadeEnd: 8000
-    };
-    const stackedDef = {
-        position: new GeoCoordinates(CENTER.lat + 0.00008, CENTER.lng + 0.00008, PLATEAU_ALT),
-        yaw: Math.PI / 2,
-        size: [3, 30, 30],
-        texture: makeDecalTexture(),
-        tint: 0xffe066,
-        opacity: 0.85,
-        emissive: 0,
-        fadeStart: 2000,
-        fadeEnd: 8000
-    };
-    const occludedDef = {
-        position: new GeoCoordinates(CENTER.lat + Math.sin(Math.PI / 3) * 0.0009, CENTER.lng + Math.cos(Math.PI / 3) * 0.0012, PLATEAU_ALT),
-        yaw: 0,
-        size: [3, 40, 40],
-        texture: makeDecalTexture("V"),
-        tint: 0x66ccff,
-        opacity: 1,
-        emissive: 0.4,
-        fadeStart: 2000,
-        fadeEnd: 8000
-    };
-    mapView.addDecal(primaryDef);
-    mapView.addDecal(stackedDef);
-    mapView.addDecal(occludedDef);
-    mapView.update();
+    const [primaryDef, stackedDef] = addDecals(mapView);
 
-    // ---- 控制面板：开关 + 逐贴花旋钮 + 增删 ----
+    // ---- 控制面板：开关 + 主贴花旋钮 + 移除叠放贴花 ----
     const gui = createExampleGui();
     applyPanelStyle(gui.domElement);
     const state: IDecalState = {
         enabled: true,
-        opacity: 1,
-        emissive: 0,
-        fadeEnd: 8000,
+        opacity: primaryDef.opacity ?? 1,
+        emissive: primaryDef.emissive ?? 0,
+        fadeEnd: primaryDef.fadeEnd ?? 2400,
         yawDeg: 0
     };
     const apply = (): void => {
         mapView.patchTheme({ postEffects: { decals: { enabled: state.enabled } } });
-        (primaryDef as unknown as { opacity: number }).opacity = state.opacity;
-        (primaryDef as unknown as { emissive: number }).emissive = state.emissive;
-        (primaryDef as unknown as { fadeEnd: number }).fadeEnd = state.fadeEnd;
-        (primaryDef as unknown as { yaw: number }).yaw = (state.yawDeg * Math.PI) / 180;
-        mapView.removeDecal(primaryDef);
-        mapView.addDecal(primaryDef);
+        // opacity / emissive / fade are read off the def every frame; only the
+        // placement (yaw) needs the def re-registered — re-adding a registered
+        // def updates it in place and keeps its paint order.
+        primaryDef.opacity = state.opacity;
+        primaryDef.emissive = state.emissive;
+        primaryDef.fadeEnd = state.fadeEnd;
+        const yaw = (state.yawDeg * Math.PI) / 180;
+        if (primaryDef.yaw !== yaw) {
+            primaryDef.yaw = yaw;
+            mapView.addDecal(primaryDef);
+        }
         mapView.update();
     };
     const folder = gui.addFolder("Decals / 贴花");
     folder.add(state, "enabled").name("enabled").onChange(apply);
     folder.add(state, "opacity", 0, 1, 0.05).name("主贴花 opacity").onChange(apply);
     folder.add(state, "emissive", 0, 2, 0.1).name("主贴花 emissive").onChange(apply);
-    folder.add(state, "fadeEnd", 2000, 20000, 500).name("fadeEnd (m)").onChange(apply);
+    folder.add(state, "fadeEnd", 100, 3000, 50).name("主贴花 fadeEnd (m)").onChange(apply);
     folder.add(state, "yawDeg", 0, 360, 5).name("主贴花 yaw (°)").onChange(apply);
     folder
         .add(
             {
                 removeStacked: () => {
                     mapView.removeDecal(stackedDef);
-                    mapView.update();
                 }
             },
             "removeStacked"
@@ -216,7 +175,7 @@ async function main(): Promise<void> {
         .name("移除叠放贴花");
     folder.open();
 
-    // ---- ?test=1：贴花内核用例（与 nanite 页同一 __naniteTestResults 约定）----
+    // ---- ?test=1：贴花页内用例（与 nanite 页同一 __naniteTestResults 约定）----
     const params = new URLSearchParams(window.location.search);
     if (params.get("test") === "1") {
         void (async () => {
@@ -264,7 +223,7 @@ async function main(): Promise<void> {
         })();
     }
 
-    // 自动化/调试钩子（nanite 页同款约定；贴花内核用例从这里取 mapView）
+    // 自动化/调试钩子（nanite 页同款约定；贴花用例从这里取 mapView）
     Object.assign(window, { naniteTest: { mapView } });
 }
 
