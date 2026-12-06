@@ -711,6 +711,12 @@ export class MapRenderingManager implements IMapRenderingManager {
             def.texture,
             texture => {
                 texture.colorSpace = THREE.SRGBColorSpace;
+                // UE's decal UV formula (DeferredDecal.usf DecalUVs =
+                // SwizzlePos.xy) assumes a TOP-LEFT texture origin, the D3D
+                // convention UE samples with. three's default is bottom-left
+                // (GL flipY); leaving it would mirror V, i.e. mirror the
+                // whole pattern along its diagonal.
+                texture.flipY = false;
                 this.m_decalTextures.set(def, texture);
                 if (vrm.decalTextures.has(def) || vrm.decals.has(def)) {
                     vrm.decalTextures.set(def, texture);

@@ -1819,9 +1819,14 @@ export class MapView extends EventDispatcher {
      * through the active projection's surface normal, so the box's "down"
      * is the LOCAL down (on a globe projection that is the ellipsoid normal,
      * not world -Z) — and the texture loads asynchronously into a persistent
-     * uniform slot; add/remove/move never rebuild the node graph. Decals
+     * uniform slot; add/remove/move never rebuilds the node graph. Decals
      * beyond the fixed capacity (14, in bands of 4/8/12/14) are ignored. To
      * move a decal, update the def's `position`/`yaw` and call this again.
+     *
+     * Pattern orientation: `yaw = 0` shows the texture the way it is
+     * authored — its top edge pointing north, read upright by a viewer
+     * standing south of the decal; `yaw` turns the pattern counter-clockwise
+     * seen from above.
      */
     addDecal(def: IDecalDef): void {
         const world = this.projection.projectPoint(def.position, new THREE.Vector3());
@@ -1841,14 +1846,23 @@ export class MapView extends EventDispatcher {
         const yaw = def.yaw ?? 0;
         const cos = Math.cos(yaw);
         const sin = Math.sin(yaw);
+        // The box frame IS UE's decal-component frame (OSPosition = WorldToDecal
+        // * position, DecalRenderingShared.cpp:247): the layer shader samples
+        // UV = (OSPosition.z, OSPosition.y) * 0.5 + 0.5 — DeferredDecal.usf
+        // DecalUVs = SwizzlePos.xy with SwizzlePos = DecalVector.zyx — with a
+        // top-left-origin texture (see MapRenderingManager.addDecal). So:
+        //   X = projection axis (local down), Y = texture V (image "down"),
+        //   Z = texture U (image "right").
+        // At yaw 0 that is X = down, Y = south, Z = east — the UE rotator
+        // (Pitch -90, Yaw 90, Roll 0): image-right -> east, image-down ->
+        // south, i.e. the authored image upright for a viewer in the south.
+        // The three axes keep UE's left-handed order (Y x Z = -X); any frame
+        // that breaks it mirrors the pattern.
         this.mapRenderingManager.addDecal(def, {
             position: world,
-            // UE decal convention: projection along the box local X axis;
-            // here that axis is the local DOWN, so the pattern (U along
-            // local Z, V along local Y) lies flat on the surface.
             axisX: up.clone().negate(),
-            axisY: east.clone().multiplyScalar(cos).addScaledVector(north, sin),
-            axisZ: north.clone().multiplyScalar(cos).addScaledVector(east, -sin)
+            axisY: east.clone().multiplyScalar(sin).addScaledVector(north, -cos),
+            axisZ: east.clone().multiplyScalar(cos).addScaledVector(north, sin)
         });
         this.update();
     }

@@ -75,7 +75,10 @@ export interface IFogLightConfig {
  * sticker). Plain data — registered at runtime via `mapView.addDecal`;
  * add/remove/move only touch uniform slots and never rebuild the node
  * graph. To move a decal, update `position`/`yaw` and call `addDecal`
- * again. Capacity grows in bands (4/8/12/14, max 14 — WebGPU's per-stage
+ * again (a registered def is updated in place, keeping its slot).
+ * Overlapping decals composite in registration order — one registered
+ * later lies on top (UE's ascending SortOrder list). Capacity grows in
+ * bands (4/8/12/14, max 14 — WebGPU's per-stage
  * sampled-texture limit): only a band crossing rebuilds the graph, decals
  * beyond 14 are ignored.
  */
@@ -84,9 +87,11 @@ export interface IDecalDef {
     position: GeoCoordinates;
     /**
      * Orientation of the decal pattern on the surface: rotation around the
-     * world-up axis (radians, CCW seen from above). The projection axis
-     * always points straight down (world -Z), so ground/terrain decals are
-     * the natural placement; walls need a route-B normal-projected variant.
+     * LOCAL up axis — the projection's surface normal at `position`
+     * (radians, CCW seen from above). At `yaw = 0` the texture lies as
+     * authored: its top edge points north. The projection axis always points
+     * along the local down, so ground/terrain decals are the natural
+     * placement; walls need a route-B normal-projected variant.
      */
     yaw?: number;
     /**

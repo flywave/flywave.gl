@@ -150,8 +150,8 @@ export const createDecalUniforms = (capacity: number): IDecalUniforms => ({
 
 /**
  * Decal layer body: evaluates every registered decal box at the current
- * pixel and accumulates the premultiplied "over" contribution —
- * rgb = sum(color_i * a_i * behind_i), a = 1 - prod(1 - a_i). Rendered into
+ * pixel and composites the decals source-over in slot order (= registration
+ * order, a decal registered later lies on top). Rendered into
  * a dedicated HalfFloat RTT ({@link decalComposite}); the main chain then
  * composites that layer over the scene color.
  *
@@ -169,7 +169,10 @@ export const createDecalUniforms = (capacity: number): IDecalUniforms => ({
  *  3. DecalVector = OSPosition * 0.5 + 0.5, SwizzlePos = DecalVector.zyx,
  *     DecalUVs = SwizzlePos.xy (DeferredDecal.usf:152-158) — projection
  *     direction is the box local X axis, U runs along local Z, V along
- *     local Y.
+ *     local Y. The formula presumes UE's top-left texture origin, so decal
+ *     textures load with flipY = false (MapRenderingManager.addDecal) —
+ *     three's default bottom-left origin mirrors the pattern. Which way Y
+ *     and Z point at yaw 0 is MapView.addDecal's (the box frame).
  *  4. Mip-edge technique: the decal UV gradients are evaluated by finite
  *     differences against the four neighbor texels' own depth-reconstructed
  *     UVs, keeping whichever one-sided difference is SHORTER
@@ -301,17 +304,15 @@ export const decalLayer = (
                     float(1)
                 );
 
-                const alpha = tex.a
-                    .mul(tintData.a)
-                    .mul(boxFade)
-                    .mul(distFade)
-                    .mul(layerAlpha.oneMinus());
-                // "over" accumulation: this decal is occluded by the decals
-                // accumulated before it (slot order = paint order).
-                layerRgb.addAssign(
-                    tex.rgb.mul(tintData.rgb).add(tex.rgb.mul(params.x)).mul(alpha)
-                );
-                layerAlpha.addAssign(alpha);
+                // Per-decal coverage (UE's opacity × the two fades).
+                const alpha = tex.a.mul(tintData.a).mul(boxFade).mul(distFade);
+                const color = tex.rgb.mul(tintData.rgb).add(tex.rgb.mul(params.x));
+                // Source-over in slot order. UE draws every decal as its own
+                // blended pass, in SortDecalList order (DecalRenderingShared.cpp:
+                // ascending SortOrder — later = on top); folding the same
+                // sequence into one layer is `layer = over(layer, decal)`.
+                layerRgb.assign(layerRgb.mul(alpha.oneMinus()).add(color.mul(alpha)));
+                layerAlpha.assign(layerAlpha.mul(alpha.oneMinus()).add(alpha));
             });
         }
 
