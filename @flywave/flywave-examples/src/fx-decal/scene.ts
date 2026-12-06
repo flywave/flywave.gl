@@ -10,7 +10,7 @@
  * plaza +y = north).
  */
 
-import { GeoCoordinates, type MapAnchor, type MapView } from "@flywave/flywave.gl";
+import { type IDecalDef, GeoCoordinates, type MapAnchor, type MapView } from "@flywave/flywave.gl";
 import {
     BoxGeometry,
     Color,
@@ -18,14 +18,12 @@ import {
     Matrix4,
     Mesh,
     MeshStandardNodeMaterial,
+    Vector2,
     Vector3
 } from "three/webgpu";
 
 /** Bench site (Shandong, China; the post-effects bench area). */
 export const CENTER = { lat: 36.4902, lng: 118.1742 };
-
-/** Default camera: the plaza's top center from the south, close enough to read the decals (`distance` — not `zoomLevel` — so the framing does not depend on the viewport height). */
-export const DEFAULT_VIEW = { distance: 640, tilt: 50, heading: 15 };
 
 /**
  * Altitude of the plaza's top surface (m). The terrain under the footprint
@@ -61,6 +59,25 @@ export const PILLARS: readonly IPillar[] = [
     { x: 120, y: 110, half: 20, height: 130, color: 0x8e99a4 },
     { x: 0, y: 150, half: 20, height: 100, color: 0xb3a894 },
     { x: -120, y: 110, half: 20, height: 150, color: 0x8e99a4 }
+];
+
+/**
+ * The terrain decals: square footprints on the natural ground around the
+ * mesa, in plaza-local meters. D straddles the gully east of the mesa (about
+ * 120 m of relief under one decal), E lies on the slope west of it.
+ */
+export interface ITerrainDecalSpec {
+    label: string;
+    x: number;
+    y: number;
+    /** Half-extent of the square footprint (m). */
+    half: number;
+    tint: number;
+}
+
+export const TERRAIN_DECALS: readonly ITerrainDecalSpec[] = [
+    { label: "D", x: 430, y: -60, half: 150, tint: 0xffffff },
+    { label: "E", x: -360, y: 40, half: 100, tint: 0x9fe0ff }
 ];
 
 /** The plaza frame in the world frame (origin = plaza top center). */
@@ -146,17 +163,20 @@ export function addScene(mapView: MapView): MapAnchor<Group> {
     return group;
 }
 
+/** Decal pattern: hazard stripes (the plaza decals) or a checkerboard (the terrain decals — draping over relief is easiest to read on a grid). */
+export type DecalPattern = "stripes" | "checker";
+
 /**
- * Decal texture: light stone base, orange hazard stripes over the WHOLE
- * square (45°), a dark border, a north-pointing arrow badge in the center and
- * a labeled corner tag. The arrow points at the texture's top edge — north at
- * `yaw = 0` — which makes a decal's orientation readable at a glance.
+ * Decal texture: light stone base, a pattern over the WHOLE square, a dark
+ * border, a north-pointing arrow badge in the center and a labeled corner
+ * tag. The arrow points at the texture's top edge — north at `yaw = 0` —
+ * which makes a decal's orientation readable at a glance.
  *
  * Stripes: rotated +45°, a band through (d, 0) is the line `x + y = d`, so
  * `d` has to sweep the full 0..512 range of the square's anti-diagonal.
  * (Sweeping 0..256 only paints the top-left triangle.)
  */
-export function makeDecalTexture(label = "A"): string {
+export function makeDecalTexture(label = "A", pattern: DecalPattern = "stripes"): string {
     const size = 256;
     const canvas = document.createElement("canvas");
     canvas.width = size;
@@ -166,12 +186,23 @@ export function makeDecalTexture(label = "A"): string {
     g.fillRect(0, 0, size, size);
 
     g.fillStyle = "#f0862a";
-    for (let d = -17; d <= size * 2; d += 64) {
-        g.save();
-        g.translate(d, 0);
-        g.rotate(Math.PI / 4);
-        g.fillRect(0, -size * 2, 24, size * 4);
-        g.restore();
+    if (pattern === "stripes") {
+        for (let d = -17; d <= size * 2; d += 64) {
+            g.save();
+            g.translate(d, 0);
+            g.rotate(Math.PI / 4);
+            g.fillRect(0, -size * 2, 24, size * 4);
+            g.restore();
+        }
+    } else {
+        const cell = size / 8;
+        for (let j = 0; j < 8; j++) {
+            for (let i = 0; i < 8; i++) {
+                if ((i + j) % 2 === 1) {
+                    g.fillRect(i * cell, j * cell, cell, cell);
+                }
+            }
+        }
     }
 
     g.strokeStyle = "#1c1c1c";
@@ -201,4 +232,153 @@ export function makeDecalTexture(label = "A"): string {
     g.textBaseline = "middle";
     g.fillText(label, 41, 43);
     return canvas.toDataURL("image/png");
+}
+
+/** Edge samples per side of the footprint's height grid. */
+const RELIEF_SAMPLES = 8;
+
+/**
+ * UE's box fade keeps the full decal weight only inside this fraction of the
+ * box depth (DeferredDecal.usf:185 `saturate(4 - 4·|os.x|)`), fading out over
+ * the outer quarter toward both caps.
+ */
+const BOX_FULL_WEIGHT = 0.75;
+
+/** Extra box depth (m) beyond the sampled relief: the rendered mesh's LOD may differ from the elevation provider's tile. */
+const BOX_MARGIN = 10;
+
+/** Terrain relief under a square footprint. */
+export interface IRelief {
+    min: number;
+    max: number;
+}
+
+/**
+ * Min/max terrain height under a square footprint (plaza-local), sampled on a
+ * 9×9 grid through the elevation provider — the numbers a terrain decal's box
+ * has to hold. `null` while the footprint's elevation data is not loaded: the
+ * provider answers 0 for a missing tile, and the bench sits ~300 m above sea
+ * level, so a non-positive sample means "no data yet".
+ */
+export function terrainRelief(mapView: MapView, x: number, y: number, half: number): IRelief | null {
+    const provider = mapView.elevationProvider;
+    if (provider === undefined) {
+        return null;
+    }
+    let min = Infinity;
+    let max = -Infinity;
+    for (let j = 0; j <= RELIEF_SAMPLES; j++) {
+        for (let i = 0; i <= RELIEF_SAMPLES; i++) {
+            const geo = plazaGeo(
+                mapView,
+                x - half + (2 * half * i) / RELIEF_SAMPLES,
+                y - half + (2 * half * j) / RELIEF_SAMPLES
+            );
+            const height = provider.getHeight(geo);
+            if (!(height > 0)) {
+                return null;
+            }
+            min = Math.min(min, height);
+            max = Math.max(max, height);
+        }
+    }
+    return { min, max };
+}
+
+/** Box half-depth that holds a relief inside the box's full-weight zone, plus the mesh-LOD margin. */
+const boxDepth = (relief: IRelief): number => (relief.max - relief.min) / 2 / BOX_FULL_WEIGHT + BOX_MARGIN;
+
+/**
+ * The box a terrain decal needs for a relief: centered on the terrain's mid
+ * height, deep enough to hold the whole relief.
+ */
+export function terrainBox(relief: IRelief, half: number): { altitude: number; size: [number, number, number] } {
+    return { altitude: (relief.min + relief.max) / 2, size: [boxDepth(relief), half, half] };
+}
+
+/**
+ * A decal on the natural terrain under `spec`'s footprint, with the box the
+ * terrain calls for. `null` until the footprint's elevation data is loaded.
+ */
+export function terrainDecal(mapView: MapView, spec: ITerrainDecalSpec, texture: string): IDecalDef | null {
+    const relief = terrainRelief(mapView, spec.x, spec.y, spec.half);
+    if (relief === null) {
+        return null;
+    }
+    const box = terrainBox(relief, spec.half);
+    return {
+        position: plazaGeo(mapView, spec.x, spec.y, box.altitude),
+        yaw: 0,
+        size: box.size,
+        texture,
+        tint: spec.tint,
+        opacity: 1,
+        emissive: 0,
+        fadeStart: 3000,
+        fadeEnd: 8000
+    };
+}
+
+/**
+ * Whether a terrain decal's box still holds a relief. Elevation data refines
+ * as tiles stream in (and with the camera's zoom), so the box has to be
+ * re-derived whenever the ground outgrows it.
+ */
+export function terrainDecalHolds(def: IDecalDef, relief: IRelief): boolean {
+    const mid = def.position.altitude ?? 0;
+    const fullWeight = def.size[0] * BOX_FULL_WEIGHT;
+    return relief.min >= mid - fullWeight && relief.max <= mid + fullWeight;
+}
+
+/** A camera view of the bench. `target` is in plaza-local meters. */
+export interface IView {
+    target: { x: number; y: number; altitude: number };
+    tilt: number;
+    heading: number;
+    /** Fixed camera distance to the target (m). */
+    distance?: number;
+    /** Ground width (m) framed across the viewport width; the distance follows from the camera's FOV and the viewport's aspect. */
+    width?: number;
+}
+
+const view = (definition: IView): IView => definition;
+
+export const VIEWS = {
+    /**
+     * The whole bench: the mesa with its plaza decals between the two terrain
+     * decals. From the south; the target sits east of and above the bench so
+     * the group lands below the top-right GUI panel. The ground width frames
+     * the same span in every aspect ratio (a portrait pane gets a wider
+     * horizontal field by backing off).
+     */
+    overview: view({ target: { x: 120, y: 0, altitude: 640 }, width: 1250, tilt: 50, heading: 8 }),
+    /** The plaza decals up close. */
+    plaza: view({ target: { x: 0, y: 0, altitude: PLATEAU_ALT }, distance: 640, tilt: 50, heading: 15 }),
+    /** Terrain decal D over the gully. */
+    gully: view({ target: { x: 430, y: -60, altitude: 440 }, distance: 800, tilt: 52, heading: -25 }),
+    /** Terrain decal E on the west slope. */
+    slope: view({ target: { x: -360, y: 40, altitude: 355 }, distance: 650, tilt: 55, heading: 25 })
+};
+
+export type ViewName = keyof typeof VIEWS;
+
+/** Camera distance at which `width` meters of ground span the viewport width (the vertical FOV is fixed, so the horizontal one follows the aspect). */
+function frameWidthDistance(mapView: MapView, width: number): number {
+    const size = mapView.renderer.getDrawingBufferSize(new Vector2());
+    const fov = (mapView.camera as { fov: number }).fov;
+    return width / (2 * Math.tan((fov * Math.PI) / 360) * (size.x / size.y));
+}
+
+/** Move the camera to a view. */
+export function applyView(mapView: MapView, view: IView): void {
+    if (view.distance === undefined && view.width === undefined) {
+        throw new Error("a view needs a camera distance or a framed ground width");
+    }
+    const target = plazaGeo(mapView, view.target.x, view.target.y, view.target.altitude);
+    mapView.lookAt({
+        target: { latitude: target.latitude, longitude: target.longitude, altitude: target.altitude },
+        distance: view.distance ?? frameWidthDistance(mapView, view.width ?? 0),
+        tilt: view.tilt,
+        heading: view.heading
+    });
 }

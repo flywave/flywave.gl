@@ -16,13 +16,24 @@
  *     yaw 0 时贴图按原样铺在地面——俯视（北朝上）下贴图左上→西北、右上→东北、
  *     左下→西南、右下→东南（不镜像；UE 的左上原点贴图约定）；yaw +90° 图案
  *     逆时针转 90°。
+ *  decalTerrain      地形上的贴花：盒深由足迹内的高程数据推导时，倾斜地形上
+ *     足迹内处处全权重（内缩足迹 ≥90% 被覆盖）；同位置换 5 m 浅盒则漏掉大半
+ *     （盒剔除对起伏有效——也证明本场地确实有起伏，量测有区分力）。
  */
 
 import type { IDecalDef, MapView } from "@flywave/flywave.gl";
 
 // 共享测试类型（页内单元测试架；nanite-test 是宿主目录）
 import { SKIPPED, type NaniteTestCase } from "../nanite-test/unit-test-types";
-import { CENTER, DEFAULT_VIEW, PLATEAU_ALT, plazaGeo } from "./scene";
+import {
+    CENTER,
+    PLATEAU_ALT,
+    plazaGeo,
+    TERRAIN_DECALS,
+    terrainBox,
+    terrainRelief,
+    VIEWS
+} from "./scene";
 
 /** 正上方机位到广场顶的距离（m）。 */
 const OVERHEAD_DISTANCE = 560;
@@ -41,6 +52,18 @@ const TEXTURE_TIMEOUT_MS = 10000;
 
 /** 每次改动后让画面稳定的时间（ms；按需渲染的静态页要留出重绘帧）。 */
 const SETTLE_MS = 1500;
+
+/** 地形贴花用例：机位到足迹中心（地形中位高度处）的距离（m）。 */
+const TERRAIN_OVERHEAD_DISTANCE = 700;
+
+/** 足迹屏幕方框的内缩比例：地形高低让各点到相机的距离变化约 ±10%，内缩后框内每个像素必然落在水平足迹内。 */
+const FOOTPRINT_INSET = 0.82;
+
+/** 对照用的浅盒半深（m）：只罩住中位高度附近一条窄带。 */
+const SHALLOW_DEPTH = 5;
+
+/** 高程数据（瓦片流式加载）的等待上限（ms）。 */
+const TERRAIN_DATA_TIMEOUT_MS = 20000;
 
 /** IViewRenderManager 的贴花面（decalLayerTarget 是实现类上的 getter，接口未暴露）。 */
 interface IDecalLayerHost {
@@ -219,7 +242,9 @@ const DEFAULT_POSE: IPose = {
     latitude: CENTER.lat,
     longitude: CENTER.lng,
     altitude: PLATEAU_ALT,
-    ...DEFAULT_VIEW
+    distance: VIEWS.plaza.distance ?? 640,
+    tilt: VIEWS.plaza.tilt,
+    heading: VIEWS.plaza.heading
 };
 
 /** 正上方机位：广场顶中心正上方 `OVERHEAD_DISTANCE` 处俯视，北朝上。 */
@@ -233,11 +258,11 @@ const OVERHEAD_POSE: IPose = {
 };
 
 /**
- * 把相机钉到广场顶正上方执行 `body`，结束后原样还原机位。还原用引擎自己的机位
+ * 把相机钉到一个正上方机位执行 `body`，结束后原样还原机位。还原用引擎自己的机位
  * 描述（target + targetDistance + tilt + heading，`MapView.tilt = …` 这类 setter
  * 内部走的就是同一条 lookAt 路径）；描述不可用时退回页面默认机位。
  */
-async function withOverheadPose<T>(mapView: MapView, body: () => Promise<T>): Promise<T> {
+async function withOverheadPose<T>(mapView: MapView, pose: IPose, body: () => Promise<T>): Promise<T> {
     const target = mapView.target;
     const { targetDistance } = mapView;
     const restorable =
@@ -254,7 +279,7 @@ async function withOverheadPose<T>(mapView: MapView, body: () => Promise<T>): Pr
               heading: mapView.heading
           }
         : null;
-    lookFrom(mapView, OVERHEAD_POSE);
+    lookFrom(mapView, pose);
     try {
         await sleep(SETTLE_MS);
         return await body();
@@ -263,13 +288,13 @@ async function withOverheadPose<T>(mapView: MapView, body: () => Promise<T>): Pr
     }
 }
 
-/** 正上方机位下广场顶上的米/像素。 */
-function metersPerPixel(mapView: MapView, layer: ILayer): number {
+/** 正上方机位下、距离相机 `distance` 处的平面上的米/像素。 */
+function metersPerPixel(mapView: MapView, layer: ILayer, distance: number): number {
     const fov = (mapView.camera as { fov?: number }).fov;
     if (typeof fov !== "number") {
         throw new Error("the page camera has no vertical field of view");
     }
-    return (2 * OVERHEAD_DISTANCE * Math.tan((fov * Math.PI) / 360)) / layer.height;
+    return (2 * distance * Math.tan((fov * Math.PI) / 360)) / layer.height;
 }
 
 function pageMapView(): MapView | null {
@@ -286,7 +311,7 @@ const decalCoverageCase: NaniteTestCase = {
             return SKIPPED; // 页面没有开贴花
         }
 
-        return withOverheadPose(mapView, async () => {
+        return withOverheadPose(mapView, OVERHEAD_POSE, async () => {
             // 贴花层是活的（页面自己的贴花在贡献）
             const live = await readLayer(mapView);
             if (live === null) {
@@ -296,7 +321,7 @@ const decalCoverageCase: NaniteTestCase = {
             if (baseline === 0) {
                 return "the decal layer is entirely zero above the plaza with the page's own decals registered";
             }
-            const mpp = metersPerPixel(mapView, live);
+            const mpp = metersPerPixel(mapView, live, OVERHEAD_DISTANCE);
             const sidePx = (PROBE_HALF * 2) / mpp;
             const expected = sidePx * sidePx;
             const texture = solidTexture("#ff00ff");
@@ -397,7 +422,7 @@ const decalOrientationCase: NaniteTestCase = {
             return SKIPPED; // 页面没有开贴花
         }
 
-        return withOverheadPose(mapView, async () => {
+        return withOverheadPose(mapView, OVERHEAD_POSE, async () => {
             const calibration = decalAt(mapView, PLATEAU_ALT, CALIBRATION_HALF, quadrantTexture());
             mapView.addDecal(calibration);
             try {
@@ -413,7 +438,7 @@ const decalOrientationCase: NaniteTestCase = {
                     }
                     const cx = Math.floor(layer.width / 2);
                     const cy = Math.floor(layer.height / 2);
-                    const off = Math.round((QUADRANT_SAMPLE * CALIBRATION_HALF * 2) / metersPerPixel(mapView, layer));
+                    const off = Math.round((QUADRANT_SAMPLE * CALIBRATION_HALF * 2) / metersPerPixel(mapView, layer, OVERHEAD_DISTANCE));
                     const samples = {
                         NW: layer.pixel((cy - off) * layer.width + (cx - off)),
                         NE: layer.pixel((cy - off) * layer.width + (cx + off)),
@@ -456,4 +481,109 @@ const decalOrientationCase: NaniteTestCase = {
     }
 };
 
-export const decalKernelCases: readonly NaniteTestCase[] = [decalCoverageCase, decalOrientationCase];
+const decalTerrainCase: NaniteTestCase = {
+    name: "decalTerrain: on the sloped terrain, a decal whose box depth is derived from the elevation data covers the whole footprint (≥90% of the inset footprint at full alpha), while a 5 m deep box at the same spot misses more than half of it (box culling against relief)",
+    run: async () => {
+        const mapView = pageMapView();
+        const host = mapView === null ? null : layerHost(mapView);
+        if (mapView === null || host === null || !host.config.decals.enabled) {
+            return SKIPPED; // 页面没有开贴花
+        }
+        // 高程数据随可见瓦片流式加载：等到足迹内采得到为止
+        const spec = TERRAIN_DECALS[0];
+        const deadline = Date.now() + TERRAIN_DATA_TIMEOUT_MS;
+        let relief = terrainRelief(mapView, spec.x, spec.y, spec.half);
+        while (relief === null && Date.now() < deadline) {
+            await sleep(500);
+            relief = terrainRelief(mapView, spec.x, spec.y, spec.half);
+        }
+        if (relief === null) {
+            return SKIPPED; // 高程数据没到（离线 / 瓦片源不可用）
+        }
+        const box = terrainBox(relief, spec.half);
+        const center = plazaGeo(mapView, spec.x, spec.y, box.altitude);
+        const pose: IPose = {
+            latitude: center.latitude,
+            longitude: center.longitude,
+            altitude: box.altitude,
+            distance: TERRAIN_OVERHEAD_DISTANCE,
+            tilt: 0,
+            heading: 0
+        };
+        return withOverheadPose(mapView, pose, async () => {
+            const probe: IDecalDef = {
+                position: center,
+                yaw: 0,
+                size: box.size,
+                texture: solidTexture("#ff00ff"),
+                tint: 0xffffff,
+                opacity: 1,
+                emissive: 0,
+                fadeStart: 2000,
+                fadeEnd: 8000
+            };
+            mapView.addDecal(probe);
+            try {
+                if (!(await waitForTexture(mapView, probe))) {
+                    return "the terrain probe decal texture did not load within 10 s (data URL decode stalled)";
+                }
+                /** 内缩足迹方框内被洋红探针覆盖的像素比例。 */
+                const covered = async (): Promise<number | string> => {
+                    await sleep(SETTLE_MS);
+                    const layer = await readLayer(mapView);
+                    if (layer === null) {
+                        return "the decal layer RTT is missing although decals are enabled";
+                    }
+                    const mpp = metersPerPixel(mapView, layer, TERRAIN_OVERHEAD_DISTANCE);
+                    const cx = Math.floor(layer.width / 2);
+                    const cy = Math.floor(layer.height / 2);
+                    const halfPx = Math.round((spec.half * FOOTPRINT_INSET) / mpp);
+                    let covered = 0;
+                    let total = 0;
+                    for (let y = cy - halfPx; y <= cy + halfPx; y++) {
+                        for (let x = cx - halfPx; x <= cx + halfPx; x++) {
+                            total++;
+                            if (isMagenta(layer.pixel(y * layer.width + x))) {
+                                covered++;
+                            }
+                        }
+                    }
+                    return covered / total;
+                };
+
+                // ---- 1) 盒深盖住起伏：足迹内处处全权重 ----
+                const deep = await covered();
+                if (typeof deep === "string") {
+                    return deep;
+                }
+                if (deep < 0.9) {
+                    return `a box ${box.size[0].toFixed(0)} m deep (derived from a ${(
+                        relief.max - relief.min
+                    ).toFixed(0)} m relief) covers only ${(deep * 100).toFixed(1)}% of the footprint on the terrain`;
+                }
+
+                // ---- 2) 对照：同一位置换成 5 m 浅盒 → 只剩中位高度附近一条窄带 ----
+                probe.size = [SHALLOW_DEPTH, spec.half, spec.half];
+                mapView.addDecal(probe); // 已注册的 def 原地更新
+                const shallow = await covered();
+                if (typeof shallow === "string") {
+                    return shallow;
+                }
+                if (shallow > 0.5) {
+                    return `a ${SHALLOW_DEPTH} m deep box still covers ${(shallow * 100).toFixed(
+                        1
+                    )}% of the footprint — either box culling ignores relief or the site is flat`;
+                }
+                return null;
+            } finally {
+                mapView.removeDecal(probe);
+            }
+        });
+    }
+};
+
+export const decalKernelCases: readonly NaniteTestCase[] = [
+    decalCoverageCase,
+    decalOrientationCase,
+    decalTerrainCase
+];
