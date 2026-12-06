@@ -628,6 +628,10 @@ export class ViewRenderManager implements IViewRenderManager {
     decalTextures = new Map<IDecalDef, THREE.Texture>();
     /** Def per live uniform slot, refreshed by updateDecals. */
     private decalSlotDefs: IDecalDef[] = [];
+    /** 贴花层 RTT（诊断/对账读回；每图谱重建换实例——用前先取）。 */
+    get decalLayerTarget(): THREE.RenderTarget | undefined {
+        return this.m_decalLayerNode?.renderTarget ?? undefined;
+    }
     /** Persistent decal uniform slots; reused across graph rebuilds. */
     private m_decalUniforms?: IDecalUniforms;
     /** Decal layer RTT of the CURRENT graph build (recreated per rebuild). */

@@ -30,6 +30,7 @@ import { shadowKernelCases } from "./shadow-kernel-tests";
 import { occlusionKernelCases } from "./occlusion-kernel-tests";
 import { wpoKernelCases } from "./wpo-kernel-tests";
 import { hzbKernelCases } from "./hzb-kernel-tests";
+import { decalKernelCases } from "./decal-kernel-tests";
 import {
     SKIPPED,
     type NaniteTestCase,
@@ -430,7 +431,8 @@ const CASES: NaniteTestCase[] = [
     ...shadowKernelCases,
     ...occlusionKernelCases,
     ...wpoKernelCases,
-    ...hzbKernelCases
+    ...hzbKernelCases,
+    ...decalKernelCases
 ];
 
 /**
