@@ -42,6 +42,7 @@ import {
     Vector4,
     type Camera,
     type Color,
+    type DirectionalLight,
     type IndirectStorageBufferAttribute,
     type Material,
     type Node,
@@ -100,6 +101,7 @@ import {
     NaniteSharedCutResources,
     RASTERIZER_ARG_COUNT,
     type ComputeRenderer,
+    type ICullViewInput,
     type OcclusionSource,
     type PostHzbSource
 } from "./NaniteCutPipeline";
@@ -211,6 +213,26 @@ interface ShadowWork {
     pipeline: GpuCutPipeline;
     meshes: NaniteMesh[];
     /** 本视图的割是否重新跑了（false = 视图指纹未变，复用该管线上一次的割集） */
+    cut: boolean;
+}
+
+/**
+ * 阴影多视图合批（UE FMultiViewDim 同构）的本帧分块：行 = (实例 × 视图) view-major。
+ * prepare 在帧首钩子一次跑全部视图；每视图的光栅 / 后遍 / 硬件绘制在各自钩子切片。
+ */
+interface ShadowChunk {
+    asset: NaniteAsset;
+    pipeline: GpuCutPipeline;
+    /** 本分块的投射物并集（按到主相机距离排序，同旧分块规则） */
+    meshes: NaniteMesh[];
+    /** 每视图可见的实例（行序） */
+    perView: Matrix4[][];
+    /** 每视图行段在 view-major 行布局里的起点 */
+    rowBases: number[];
+    /** 实例 → WPO 输入（逐实例一次；distanceSq 到 RTE 原点，视图无关，同旧路径） */
+    wpo: Map<NaniteMesh, NaniteInstanceWpo | null>;
+    parent: Object3D;
+    /** 本帧 prepareViews 是否重跑（false = 指纹命中，复用割集） */
     cut: boolean;
 }
 
@@ -365,6 +387,25 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private readonly m_shadowShared = new NaniteSharedCutResources(true);
     /** 级联相机 → 共享资源里的槽号（首次出现的顺序；槽 0 留空） */
     private readonly m_shadowSlots = new Map<Camera, number>();
+    /**
+     * 阴影视图提供者（多视图合批，UE FShadowSceneRenderer 在 DrawGeometry 前显式建全部
+     * FPackedView 的等价物）：返回本帧全部阴影视图的 CSM 级联灯（灯序 = 级联序）。设置后
+     * 帧首钩子一次合并剔除全部级联、每钩只做本视图的光栅/后遍/绘制；null = 旧版逐视图路径。
+     * 灯（而非相机）：hook(0) 时其他级联 shadow 相机的矩阵还是上一帧的（three 逐灯刷新
+     * LightShadow.updateMatrices），灯与 target 的世界矩阵是新鲜的——位姿从灯现推（同式）。
+     */
+    private m_shadowViewsProvider: (() => readonly DirectionalLight[]) | null = null;
+    /** 本帧合并的视图（灯序）与每视图槽号（帧首钩子填写；slice 按钩子相机查视图号） */
+    private m_mergedLights: readonly DirectionalLight[] = [];
+    private m_mergedSlots: number[] = [];
+    /** 本帧合并 prepare 过的分块（slice 逐视图消费） */
+    private m_mergedChunks: ShadowChunk[] = [];
+    /** 本帧合并割是否重跑了（slice 的后遍门控，同旧 per-view 的 cut 语义） */
+    private m_mergedCut = false;
+    /** 合并路径本帧失败（回退旧路径；下一帧帧首钩子重试） */
+    private m_mergedFallback = false;
+    /** 级联数变化的告警（每次 provider 设置只告一次） */
+    private m_mergedWarned = false;
     private readonly m_shadowPipelines = new WeakMap<NaniteAsset, GpuCutPipeline[]>();
     private m_shadowRasters = new WeakMap<GpuCutPipeline, NaniteSoftwareRaster>();
     private readonly m_shadowRasterList: NaniteSoftwareRaster[] = [];
@@ -394,6 +435,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private m_hookedScene: Object3D | null = null;
     private m_hookedPrevious: ((...args: unknown[]) => void) | null = null;
     private readonly m_scratchViewProjection = new Matrix4();
+    /** 合并剔除的相机位姿推导用临时量（three LightShadow.updateMatrices 的 _lookTarget 等价物） */
+    private readonly m_lookTarget = new Vector3();
     private readonly m_scratchLocalToClip = new Matrix4();
     /**
      * 阴影视图观测（HUD / 单元测试）：本帧渲染的阴影视图数与提交的实例数；frames = 渲染过阴影视图的
@@ -1338,19 +1381,344 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 让后跑的阴影视图割集覆盖主视图割集。所有阴影视图管线共用 m_shadowShared（每个级联一个 HZB 槽，
      * 各级联轮流使用同一批管线：槽号在视图指纹里，换级联必重跑割）。
      */
-    private getShadowPipeline(asset: NaniteAsset, chunk: number): GpuCutPipeline {
+    private getShadowPipeline(asset: NaniteAsset, chunk: number, views?: number): GpuCutPipeline {
         let pool = this.m_shadowPipelines.get(asset);
         if (!pool) {
             pool = [];
             this.m_shadowPipelines.set(asset, pool);
         }
         while (pool.length <= chunk) {
-            const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_shadowShared);
+            // 多视图合批管线按级联数建行容量（行 = 实例 × 视图）；旧路径保持单视图
+            const pipeline = new GpuCutPipeline(
+                asset.resource,
+                this.m_maxInstances,
+                this.m_shadowShared,
+                views !== undefined ? { views } : undefined
+            );
             pipeline.setNearClip(true);
             pipeline.setParams(this.shadowErrorTargetPx(), this.m_hwEdgePx);
             pool.push(pipeline);
         }
         return pool[chunk];
+    }
+
+    /**
+     * 阴影视图提供者（多视图合批的接线点）：返回本帧全部阴影视图的 CSM 级联灯。持有 CSM
+     * 的组合层（示例页 / 宿主）把 `csm.lights` 交给 nanite；null = 旧版逐视图路径
+     * （每级联各跑一遍完整剔除+分箱+光栅）。
+     */
+    setShadowViewsProvider(provider: (() => readonly DirectionalLight[]) | null): void {
+        this.m_shadowViewsProvider = provider;
+        this.m_mergedFallback = false;
+        this.m_mergedLights = [];
+        this.m_mergedChunks = [];
+    }
+
+    /**
+     * 帧首钩子的合并剔除（UE RenderShadowDepthAtlasNanite：全部阴影视图各建一个 FPackedView
+     * 后一次 DrawGeometry；NaniteInstanceCulling.usf:322-327 逐视图循环贯穿候选队列）：
+     * CPU 逐视图投射物剔除 → 每资产并集分块 → 每管线一次 prepareViews（行 = 实例 × 视图，
+     * view-major）→ 一次 dispatchMain + dispatchBinning（全部视图的记录一起分箱，
+     * 组键 = 视图 × 材质）。每视图的光栅 / 后遍 / 绘制由 renderShadowViewSlice 在各自钩子做。
+     * 失败（视图集不可用 / 管线视图数不符）返回 false，本帧回退旧逐视图路径。
+     */
+    private prepareShadowViewsMerged(
+        compute: ComputeRenderer,
+        width: number,
+        height: number,
+        ortho: boolean,
+        clampToNearPlane: boolean,
+        nearClip: boolean,
+        projection: ArrayLike<number>,
+        software: boolean
+    ): boolean {
+        const lights = this.m_shadowViewsProvider?.() ?? null;
+        if (!lights || lights.length === 0 || lights.length > 8) {
+            return false;
+        }
+        // 相机位姿从灯现推（three LightShadow.updateMatrices :46964-46969 同式）：
+        // hook(0) 时其他级联 shadow 相机的矩阵是上一帧的，灯与 target 的是新鲜的
+        const cameras: Camera[] = [];
+        for (const light of lights) {
+            const shadowCam = light.shadow.camera as Camera;
+            shadowCam.position.setFromMatrixPosition(light.matrixWorld);
+            this.m_lookTarget.setFromMatrixPosition(light.target.matrixWorld);
+            shadowCam.lookAt(this.m_lookTarget);
+            shadowCam.updateMatrixWorld();
+            cameras.push(shadowCam);
+        }
+        if (!cameras.includes(this.lastShadowView?.camera ?? null)) {
+            return false;
+        }
+        const slots = cameras.map(camera => this.shadowSlotOf(camera));
+        const slotStates = slots.map(slot => this.m_shadowShared.slotState(slot));
+        const useOrthoCull = ortho || clampToNearPlane;
+        const clipZ: [number, number] = [-projection[10], projection[14]];
+        // CPU 逐视图投射物剔除（UE NaniteInstanceCulling.usf:301-309 IsPrimitiveShown +
+        // BoxCullFrustumOrtho）→ 每资产并集 + 视图位掩码
+        const viewProjections = cameras.map(camera =>
+            new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
+        );
+        const viewClipZ = cameras.map(
+            camera =>
+                [-camera.projectionMatrix.elements[10], camera.projectionMatrix.elements[14]] as [
+                    number,
+                    number
+                ]
+        );
+        const byAsset = new Map<NaniteAsset, Map<NaniteMesh, number[]>>();
+        const distances = new Map<NaniteMesh, number>();
+        for (const mesh of this.m_instances) {
+            if (mesh.castShadow !== true) {
+                continue; // 阴影 pass 只画投射阴影的图元
+            }
+            mesh.updateWorldMatrix(true, false);
+            const viewsHit: number[] = [];
+            for (let v = 0; v < cameras.length; v++) {
+                if (
+                    !this.shadowViewCulls(
+                        mesh,
+                        viewProjections[v],
+                        useOrthoCull,
+                        nearClip,
+                        viewClipZ[v]
+                    )
+                ) {
+                    viewsHit.push(v);
+                }
+            }
+            if (viewsHit.length === 0) {
+                continue;
+            }
+            distances.set(mesh, this.worldSphere(mesh).center.lengthSq());
+            let list = byAsset.get(mesh.asset);
+            if (!list) {
+                list = new Map();
+                byAsset.set(mesh.asset, list);
+            }
+            list.set(mesh, viewsHit);
+        }
+        // 遮挡开关：全部视图都有上一帧金字塔才开（UE PrevAtlasHZB == nullptr 的视图不做遮挡判定；
+        // 共享门控是全有或全无——合批的同一次派发里逐视图系数已在 views 表行上）
+        const allHzb = slotStates.every(state => state !== null);
+        this.m_shadowShared.uOcclusion.value = allHzb ? 1 : 0;
+        const capacity = this.m_maxInstances * this.m_maxPipelineChunks;
+        const chunks: ShadowChunk[] = [];
+        let warned = this.m_mergedWarned;
+        for (const [asset, casters] of byAsset) {
+            const meshes = [...casters.keys()].sort(
+                (a, b) => (distances.get(a) ?? 0) - (distances.get(b) ?? 0)
+            );
+            const batches = new Map<GpuCutPipeline, NaniteMesh[]>();
+            for (let i = 0; i < meshes.length && i < capacity; i++) {
+                const pipeline = this.getShadowPipeline(asset, Math.floor(i / this.m_maxInstances), lights.length);
+                let list = batches.get(pipeline);
+                if (!list) {
+                    list = [];
+                    batches.set(pipeline, list);
+                }
+                list.push(meshes[i]);
+            }
+            for (const [pipeline, chunkMeshes] of batches) {
+                if (pipeline.viewCount !== cameras.length) {
+                    if (!warned) {
+                        console.warn(
+                            "[nanite] 阴影多视图：级联数变化（%d → %d），本帧回退逐视图路径",
+                            pipeline.viewCount,
+                            cameras.length
+                        );
+                        warned = true;
+                    }
+                    return false;
+                }
+                renderablesDeclare(pipeline, compute);
+                pipeline.loadedPages = asset.loadedPages;
+                pipeline.setParams(this.shadowErrorTargetPx(), this.m_hwEdgePx);
+                pipeline.setNearClip(nearClip);
+                pipeline.setForceHardwareRaster(!software);
+                const perView: Matrix4[][] = [];
+                const rowBases: number[] = [];
+                const wpo = new Map<NaniteMesh, NaniteInstanceWpo | null>();
+                for (const mesh of chunkMeshes) {
+                    wpo.set(mesh, this.instanceWpo(mesh));
+                }
+                const inputs: ICullViewInput[] = [];
+                let base = 0;
+                for (let v = 0; v < cameras.length; v++) {
+                    const list = chunkMeshes
+                        .filter(mesh => casters.get(mesh)?.includes(v) === true)
+                        .map(mesh => mesh.matrixWorld);
+                    perView.push(list);
+                    rowBases.push(base);
+                    base += list.length;
+                    const state = slotStates[v];
+                    inputs.push({
+                        camera: cameras[v],
+                        models: list,
+                        instanceWpo: list.map(matrix => {
+                            for (const mesh of chunkMeshes) {
+                                if (mesh.matrixWorld === matrix) {
+                                    return wpo.get(mesh) ?? null;
+                                }
+                            }
+                            return null;
+                        }),
+                        slot: slots[v],
+                        fingerprintTag: slots[v],
+                        hzbOffset: state?.offset ?? 0,
+                        hzbDepthA: state?.depthA ?? 0,
+                        hzbDepthB: state?.depthB ?? 1,
+                        hzbOrtho: state?.ortho ?? false
+                    });
+                }
+                const cut = pipeline.prepareViews(compute, inputs, width, height);
+                chunks.push({
+                    asset,
+                    pipeline,
+                    meshes: chunkMeshes,
+                    perView,
+                    rowBases,
+                    wpo,
+                    parent: chunkMeshes[0].parent as Object3D,
+                    cut
+                });
+            }
+        }
+        this.m_mergedWarned = warned;
+        // 分阶段派发（同旧路径）：全部管线的 reset（prepareViews 内）已完 → 全部 main → 全部分箱
+        let cutAny = false;
+        for (const item of chunks) {
+            if (item.cut) {
+                item.pipeline.dispatchMain(compute);
+                cutAny = true;
+            }
+        }
+        for (const item of chunks) {
+            if (item.cut) {
+                item.pipeline.dispatchBinning(compute);
+            }
+        }
+        this.m_mergedLights = lights;
+        this.m_mergedSlots = slots;
+        this.m_mergedChunks = chunks;
+        this.m_mergedCut = cutAny;
+        return true;
+    }
+
+    /**
+     * 逐视图钩子（多视图合批的视图切片）：本视图的清屏 → 软光栅（读本视图的分箱区、写行段的
+     * MVP）→ 硬件段（重绑本视图的间接区间）→ 帧中 HZB（本槽）→ 后遍剔除/分箱（候选按行视图
+     * 过滤）→ 后遍光栅 → 后遍硬件段 → 深度写出三角 → 本槽终态 HZB（下一帧的 PrevAtlasHZB）。
+     */
+    private renderShadowViewSlice(
+        renderer: WebGPURenderer,
+        compute: ComputeRenderer,
+        shadowCamera: Camera,
+        width: number,
+        height: number,
+        ortho: boolean,
+        projection: ArrayLike<number>,
+        software: boolean
+    ): void {
+        const v = this.m_mergedLights.map(light => light.shadow.camera as Camera).indexOf(shadowCamera);
+        if (v < 0) {
+            return;
+        }
+        const slot = this.m_mergedSlots[v];
+        const depth = this.ensureShadowDepth(width, height);
+        const hzbSource = this.shadowHzbSource(depth, projection, ortho);
+        let occlusion = false;
+        if (software) {
+            this.m_shadowShared.setRasterSource(slot, hzbSource);
+            occlusion = this.m_shadowShared.activateSlot(slot);
+        } else {
+            this.m_shadowShared.activateSlot(0);
+        }
+        // UE InitRasterContext：bClearTarget = true → 清本视图的深度缓冲（逐视图清 + 逐视图搬出）
+        depth.clearForRaster(renderer);
+        const rasters: NaniteSoftwareRaster[] = [];
+        for (const item of this.m_mergedChunks) {
+            const pipeline = item.pipeline;
+            const rows = item.perView[v];
+            this.shadowStats.instances += rows.length;
+            // 硬件段：组 m 的绘制参数重绑到本视图区间 [(v×M+m)×ARG_COUNT×4 字节] 再点亮
+            const segments = this.ensureShadowSegments(item.asset, pipeline, item.parent, compute);
+            for (let m = 0; m < segments.segments.length; m++) {
+                segments.segments[m].geometry.setIndirect(
+                    pipeline.hwDrawArgsAttr,
+                    (v * pipeline.materialCountValue + m) * RASTERIZER_ARG_COUNT * 4
+                );
+            }
+            this.showSegments(segments);
+            if (software && rows.length > 0) {
+                const raster = this.getShadowRaster(pipeline, item.asset);
+                if (raster) {
+                    const rowBase = item.rowBases[v];
+                    raster.raster({
+                        instanceCount: rows.length,
+                        viewportWidth: width,
+                        viewportHeight: height,
+                        nearPlane: shadowCamera.near,
+                        models: pipeline.modelsData.subarray(rowBase * 16, (rowBase + rows.length) * 16),
+                        viewIndex: v,
+                        rowBase
+                    });
+                    rasters.push(raster);
+                }
+            }
+        }
+        for (const raster of rasters) {
+            raster.onScenePass(renderer, shadowCamera);
+        }
+        // 两遍遮挡（UE CullingConfig.bTwoPassOcclusion，ShadowDepthRendering.cpp:1601）：本视图的
+        // 帧中 HZB（slot 同址）→ 后遍剔除（候选按行的视图号过滤）→ 后遍分箱（postStarts[v] 起点）
+        // → 后遍光栅。只在合并割重跑的帧做（候选只在割重跑时产生）
+        if (software && this.m_mergedCut && occlusion) {
+            this.m_shadowShared.setPostHzbSource(hzbSource);
+            this.m_shadowShared.dispatchPostHzb(compute);
+            for (const item of this.m_mergedChunks) {
+                if (!item.cut) {
+                    continue;
+                }
+                item.pipeline.uPostView.value = v;
+                item.pipeline.dispatchPost(compute);
+                item.pipeline.dispatchPostBinning(compute);
+            }
+        }
+        for (const raster of rasters) {
+            if (raster.pipeline.hasPostCut) {
+                raster.dispatchPost(renderer);
+            }
+        }
+        // 后遍硬件段（本视图的后遍间接区间）
+        for (const item of this.m_mergedChunks) {
+            if (!item.pipeline.hasPostCut) {
+                continue;
+            }
+            const segments = this.ensureShadowPostSegments(item.asset, item.pipeline, item.parent, compute);
+            for (let m = 0; m < segments.segments.length; m++) {
+                segments.segments[m].geometry.setIndirect(
+                    item.pipeline.hwDrawArgsPostAttr,
+                    (v * item.pipeline.materialCountValue + m) * RASTERIZER_ARG_COUNT * 4
+                );
+            }
+            this.showSegments(segments);
+        }
+        // NaniteEmitShadow：软件光栅写了深度图，才点亮深度写出三角（整图搬进阴影图）
+        if (rasters.length > 0 && this.m_shadowDepthMesh) {
+            this.m_uShadowMapSize.value.set(width, height);
+            this.m_uInvHost.value
+                .copy((this.m_shadowDepthMesh.parent as Object3D).matrixWorld)
+                .invert();
+            this.m_shadowDepthMesh.visible = true;
+        }
+        // "Shadow.AtlasHZB"（ShadowDepthRendering.cpp:1640-1653）：本视图终态深度重建金字塔
+        // → 下一帧该槽主遍的 PrevAtlasHZB
+        if (software) {
+            this.m_shadowShared.setPostHzbSource(hzbSource);
+            this.m_shadowShared.dispatchHzb(compute);
+        }
+        this.shadowStats.views++;
     }
 
     /** 阴影视图的目标屏幕误差 = 主视图目标 × 2^r.Shadow.NaniteLODBias（见 m_shadowLodBias） */
@@ -1478,6 +1846,35 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const software = this.rasterizer === "software";
         const compute = renderer as unknown as ComputeRenderer;
         const depth = this.ensureShadowDepth(width, height);
+        // ---- 阴影多视图合批（UE FMultiViewDim）：帧首钩子一次合并剔除全部级联，本钩子只做
+        // 本视图的光栅/后遍/绘制；provider 未设置或本帧合并失败 = 旧版逐视图路径 ----
+        if (this.m_shadowViewsProvider !== null) {
+            if (this.shadowStats.views === 0) {
+                this.m_mergedFallback = !this.prepareShadowViewsMerged(
+                    compute,
+                    width,
+                    height,
+                    ortho,
+                    clampToNearPlane,
+                    nearClip,
+                    projection,
+                    software
+                );
+            }
+            if (!this.m_mergedFallback) {
+                this.renderShadowViewSlice(
+                    renderer,
+                    compute,
+                    shadowCamera,
+                    width,
+                    height,
+                    ortho,
+                    projection,
+                    software
+                );
+                return;
+            }
+        }
         // PrevAtlasHZB（ShadowDepthRendering.cpp:1597 `PrevAtlasHZBs[AtlasIndex]`）：每个阴影视图（本仓 = 每个
         // 级联相机）一座上一帧深度的金字塔，深度 = 本图集的 Nanite 深度缓冲（RasterContext.DepthBuffer，
         // :1640-1653）。软件光栅才有深度可建；没有上一帧（首帧）= UE 的 PrevAtlasHZB == nullptr，

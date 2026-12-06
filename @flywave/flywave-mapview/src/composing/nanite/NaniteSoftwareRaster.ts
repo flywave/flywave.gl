@@ -751,6 +751,10 @@ export interface NaniteRasterFrame {
      * MVP 在 CPU f64 里预算：viewProj × RTE 模型。不得用 ECEF 的
      * matrixWorld 混乘重基视图（坐标系混乘 = 严禁项）。 */
     models: Float32Array;
+    /** 本请求的视图号（多视图合批：分箱组 / 行块按视图切片；单视图省略 = 0） */
+    viewIndex?: number;
+    /** 本请求首行的行号（多视图合批：view-major 行布局里该视图段的起点；单视图省略 = 0） */
+    rowBase?: number;
 }
 
 /**
@@ -815,6 +819,10 @@ export class NaniteSoftwareRaster {
     private readonly m_groupCount: number;
     /** 构建内核时的组号 / 背面剔除开关（emitRasterTriangle 读取） */
     private m_groupIndex = 0;
+    /** 分箱组基址（多视图 = viewIndex × 组数；单视图 0）。onScenePass / dispatchPost 每次派发前设置 */
+    private readonly m_uGroupBase = uniform(0, "uint");
+    /** 最近一次 onScenePass 的视图号（dispatchPost 同视图切片） */
+    private m_activeView = 0;
     private m_debugKernel: ComputeNode;
     /** raster() 登记的本帧请求；场景 pass 里 onScenePass 取走后派发（每帧一次） */
     private m_pendingFrame: NaniteRasterFrame | null = null;
@@ -845,8 +853,8 @@ export class NaniteSoftwareRaster {
     get wpo(): NaniteWpoBinding | null {
         return this.m_wpo;
     }
-    /** 软光栅单 pipeline 实例上限（与割池分块 256 对齐） */
-    private readonly m_maxRasterInstances = 256;
+    /** 行块容量 = 管线行上限（实例 × 视图；记录 InstanceId = 行号索引此表）。构造器首行赋值 */
+    private readonly m_maxRasterInstances: number;
     private static readonly SCRATCH_DEBUG_SLOTS = 12;
     /**
      * 诊断暂存缓冲（单绑定 atomic u32）：
@@ -866,11 +874,7 @@ export class NaniteSoftwareRaster {
      * 叶片上，树"看起来是绿的"把它盖住了；卡车大三角形直接黑底白噪。
      */
     private static readonly INSTANCE_MATRIX_STRIDE = 32;
-    readonly m_mvpAttr = new StorageBufferAttribute(
-        this.m_maxRasterInstances * NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE,
-        1,
-        Float32Array
-    );
+    readonly m_mvpAttr: StorageBufferAttribute;
     private readonly m_mvp: ReturnType<typeof storage>;
 
     constructor(
@@ -882,6 +886,13 @@ export class NaniteSoftwareRaster {
         pipelineId: number,
         wpo: NaniteWpoBinding | null = null
     ) {
+        // 行块容量先于一切依赖它的字段（mvpAttr/storage）
+        this.m_maxRasterInstances = pipeline.maxInstances * pipeline.viewCount;
+        this.m_mvpAttr = new StorageBufferAttribute(
+            this.m_maxRasterInstances * NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE,
+            1,
+            Float32Array
+        );
         this.m_wpo = wpo;
         this.m_pipeline = pipeline;
         this.m_vis = vis;
@@ -992,6 +1003,12 @@ export class NaniteSoftwareRaster {
         }
         this.m_pendingFrame = null;
         this.m_dispatched = true;
+        // 多视图切片：本请求的视图号 → 分箱组基址与行基址（单视图恒 0）
+        const viewIndex = frame.viewIndex ?? 0;
+        const vBase = viewIndex * this.m_groupCount;
+        const rowBase = frame.rowBase ?? 0;
+        this.m_activeView = viewIndex;
+        this.m_uGroupBase.value = vBase;
         // 与硬件绘制逐位同一份裁剪矩阵：投影 = 相机当帧 projectionMatrix，视 =
         // 相机 matrixWorldInverse。视矩阵不能自己用 compose(position, quaternion,
         // scale) 拼：three 的 Camera.updateMatrixWorld 会把缩放从视矩阵里剔除
@@ -1009,7 +1026,7 @@ export class NaniteSoftwareRaster {
         const stride = NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE;
         const blocks = this.m_mvpAttr.array as Float32Array;
         const models = frame.models;
-        const cap = this.m_maxRasterInstances;
+        const cap = this.m_maxRasterInstances - rowBase;
         const n = Math.min(frame.instanceCount, cap);
         for (let i = 0; i < n; i++) {
             const ob = i * 16;
@@ -1017,7 +1034,7 @@ export class NaniteSoftwareRaster {
             const m4 = models[ob + 4], m5 = models[ob + 5], m6 = models[ob + 6], m7 = models[ob + 7];
             const m8 = models[ob + 8], m9 = models[ob + 9], m10 = models[ob + 10], m11 = models[ob + 11];
             const m12 = models[ob + 12], m13 = models[ob + 13], m14 = models[ob + 14], m15 = models[ob + 15];
-            const dst = i * stride;
+            const dst = (rowBase + i) * stride;
             // 列主序 × 列主序（MVP = VP × M）
             for (let col = 0; col < 4; col++) {
                 const a0 = vp[col], a1 = vp[col + 4], a2 = vp[col + 8], a3 = vp[col + 12];
@@ -1064,12 +1081,13 @@ export class NaniteSoftwareRaster {
         r.compute(this.m_debugKernel);
         // UE DispatchRasterBins（NaniteCullRaster.cpp：逐 raster group 间接派发）：一个 workgroup
         // 处理一个分箱条目（一簇的一个材质区间），派发数 = 该组软件段条目数（分箱 finalize 写进
-        // swDispatchAttrs[g]）。硬件段的簇由硬件绘制路径消费，不进软件光栅。
+        // swDispatchAttrs[组]）。组基址 = 视图切片（多视图合批；单视图 = 0）。
+        // 硬件段的簇由硬件绘制路径消费，不进软件光栅。
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
                 const kernel = this.m_clusterKernel[g]?.[pass];
                 if (kernel) {
-                    r.compute(kernel, this.m_pipeline.swDispatchAttrs[g]);
+                    r.compute(kernel, this.m_pipeline.swDispatchAttrs[vBase + g]);
                 }
             }
         }
@@ -1092,6 +1110,9 @@ export class NaniteSoftwareRaster {
                     | IndirectStorageBufferAttribute
             ): void;
         };
+        // 与主遍同一视图切片（m_activeView = 最近一次 onScenePass 的视图）
+        const vBase = this.m_activeView * this.m_groupCount;
+        this.m_uGroupBase.value = vBase;
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
                 let kernels = this.m_postClusterKernel[g];
@@ -1103,7 +1124,7 @@ export class NaniteSoftwareRaster {
                 // 否则全部后遍内核都按最后一个组构建（实机：读到空组、零输出）
                 this.m_groupIndex = g;
                 const kernel = kernels[pass] ?? (kernels[pass] = this.buildRasterKernel(pass, true));
-                r.compute(kernel, this.m_pipeline.swDispatchPostAttrs[g]);
+                r.compute(kernel, this.m_pipeline.swDispatchPostAttrs[vBase + g]);
             }
         }
     }
@@ -1504,9 +1525,11 @@ export class NaniteSoftwareRaster {
         };
 
         return Fn(() => {
-            // FetchClusterRef<false>(GroupIndex)：本组的 ClusterOffset + 组内条目号
+            // FetchClusterRef<false>(GroupIndex)：本组的 ClusterOffset + 组内条目号。
+            // 组基址 = uGroupBase（多视图合批按视图切片，onScenePass/dispatchPost 设置）；
+            // 单视图恒 0 → 组号 = 材质号，与旧布局一致
             const entryBase = binMeta
-                .element(uint(group * BIN_META_STRIDE))
+                .element(this.m_uGroupBase.add(uint(group)).mul(uint(BIN_META_STRIDE)))
                 .add(workgroupId.x)
                 .mul(uint(BIN_DATA_STRIDE))
                 .toVar();

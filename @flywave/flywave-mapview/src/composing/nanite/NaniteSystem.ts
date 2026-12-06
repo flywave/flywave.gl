@@ -15,6 +15,7 @@ import { type Camera, type Frustum, type Object3D, type WebGPURenderer, Vector2,
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import { mirrorClusterDecision, type MirrorView } from "./NaniteCullingRules";
 import { NaniteSoftwareRaster } from "./NaniteSoftwareRaster";
+import type { DirectionalLight } from "three/webgpu";
 import type { GpuCutPipeline, OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteAsset } from "./NaniteLoader";
@@ -41,6 +42,11 @@ export interface NaniteRenderBackend {
     errorTargetPx?: number;
     /** r.Shadow.NaniteLODBias（默认 1.0）：阴影视图的目标屏幕误差 = 主视图目标 × 2^bias */
     shadowLodBias?: number;
+    /**
+     * 阴影视图提供者（多视图合批，UE FMultiViewDim）：返回本帧全部 CSM 级联灯；null = 旧版
+     * 逐视图路径。接线点 = 持有 CSM 的组合层（引擎大气系统 / 示例页）。
+     */
+    setShadowViewsProvider?(provider: (() => readonly DirectionalLight[]) | null): void;
     /** 全部割管线（CPU 镜像割从这里取与 GPU 割同一份实例表输入） */
     readonly pipelines?: readonly GpuCutPipeline[];
     /** 阴影视图的割管线（UE 阴影 pass 同样产生流式请求：CullingConfig.bUpdateStreaming） */
@@ -155,6 +161,11 @@ export class NaniteSystem {
         if (this.m_backend) {
             this.m_backend.shadowLodBias = value;
         }
+    }
+
+    /** 阴影视图提供者（多视图合批，转发给 backend；null = 旧版逐视图路径） */
+    setShadowViewsProvider(provider: (() => readonly DirectionalLight[]) | null): void {
+        this.m_backend?.setShadowViewsProvider?.(provider);
     }
 
     attachBackend(backend: NaniteRenderBackend): void {

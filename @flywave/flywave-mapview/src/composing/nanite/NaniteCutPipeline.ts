@@ -149,6 +149,27 @@ export const OCCLUSION_FROM_ACTIVE_SLOT: unique symbol = Symbol(
 );
 
 /**
+ * prepareViews 的单视图输入（≙ UE FPackedView + 该视图的实例集）：
+ * 多视图合批（UE FMultiViewDim）一次 prepare 提交全部阴影视图（级联），
+ * 行 = (实例 × 视图)，记录与分箱携带 ViewId。
+ */
+export interface ICullViewInput {
+    camera: Camera;
+    /** 该视图的实例世界矩阵（RTE；行按此列表顺序，行上限 = maxInstances） */
+    models: Matrix4[];
+    instanceWpo: readonly (NaniteInstanceWpo | null)[];
+    /** 该视图的 HZB 槽号（prevUvp 历史键；主视图 0，阴影 = 级联槽） */
+    slot: number;
+    /** 指纹附加项（主视图 = 遮挡深度纹理 id；阴影视图 = 槽号） */
+    fingerprintTag: number;
+    /** 该视图 HZB 槽的状态（共享资源 slotState(slot)；关闭遮挡时也照写，内核按共享开关门控） */
+    hzbOffset: number;
+    hzbDepthA: number;
+    hzbDepthB: number;
+    hzbOrtho: boolean;
+}
+
+/**
  * 帧中 HZB 的深度来源（UE 两遍遮挡：`BuildHZBFurthest(SceneDepth = BlackDummy, RasterizedDepth =
  * RasterContext.VisBuffer64 / DepthBuffer, "Nanite.PreviousOccluderHZB")`，NaniteCullRaster.cpp:7037-7068）：
  * 本帧主遍光栅写出的深度。与 OcclusionSource（上一帧的场景深度纹理）不同，它来自可见性缓冲 /
@@ -705,6 +726,34 @@ export class NaniteSharedCutResources {
     get levelCount(): number {
         const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
         return hzbLevels(slot.width, slot.height).length;
+    }
+
+    /**
+     * 读取某个槽的当前系数与缓冲偏移（不改变激活槽）：阴影多视图合批的 views 表行来源——
+     * 同一次合并剔除里每个级联读各自的槽，无法逐槽 activate。语义与 activateSlot 的系数
+     * 分支一致（纹理槽取来源投影、光栅槽取建成时的 built；没有可用的金字塔 = 关闭遮挡）。
+     */
+    slotState(slot: number): {
+        offset: number;
+        depthA: number;
+        depthB: number;
+        ortho: boolean;
+    } | null {
+        const current = this.m_slots[slot] ?? emptyHzbSlot();
+        const e = current.source?.projection.elements;
+        const coefficients =
+            current.source && current.kernels.length > 0 ?
+                { depthA: e?.[10] ?? 0, depthB: e?.[14] ?? 1, ortho: current.ortho }
+            :   current.built;
+        if (g_disableOcclusion || !coefficients) {
+            return null;
+        }
+        return {
+            offset: current.offset,
+            depthA: coefficients.depthA,
+            depthB: coefficients.depthB,
+            ortho: coefficients.ortho
+        };
     }
 
     /** 读激活槽金字塔的访问器（主遍内核用；槽切换靠 uniform，不换节点） */
@@ -1402,6 +1451,10 @@ export class GpuCutPipeline {
 
     /** 实例上限：可写缓冲与实例表一次分配，避免运行时扩容重绑 */
     readonly maxInstances: number;
+    /** 本管线的视图数（主管线 1；阴影合批管线 = 级联数，≤MAX_CULL_VIEWS）。行 = 实例 × 视图。 */
+    readonly viewCount: number;
+    /** 分箱组数 = 材质数 × viewCount（组键 = 视图 × 材质） */
+    readonly binGroupCount: number;
     /** 实例表（CPU 侧镜像，上传为 storage buffer） */
     private readonly m_instanceData: Float32Array;
     private readonly m_instanceTableAttr: StorageBufferAttribute;
@@ -1486,6 +1539,13 @@ export class GpuCutPipeline {
     readonly hwDrawArgsPostAttr: IndirectStorageBufferAttribute;
     /** 主遍的可见簇计数快照 [SW, HW]（UE MainRasterizeArgsSWHW 留作后遍的 ClusterOffset 偏移） */
     readonly mainCountsAttr = new StorageBufferAttribute(2, 1, Uint32Array);
+    /**
+     * 多视图后遍的逐视图记录起点 [SW, HW]×视图：后遍按视图分钩处理（钩 v 只重测视图 v 的候选），
+     * 记录接续追加——钩 v 的分箱区间 = 计数在钩 v 前的快照。uPostView 选择当前视图行。
+     */
+    readonly postStartsAttr = new StorageBufferAttribute(MAX_CULL_VIEWS * 2, 1, Uint32Array);
+    /** 后遍当前处理的视图号（renderer 在钩 v 前设置） */
+    readonly uPostView = uniform(0, 'uint');
     private m_binMetaPost: StorageNode;
     private m_binMetaPostRead: StorageNode;
     private m_binDataPost: StorageNode;
@@ -1495,6 +1555,8 @@ export class GpuCutPipeline {
     private m_hwDrawArgsPost: StorageNode;
     private m_mainCounts: StorageNode;
     private m_mainCountsRead: StorageNode;
+    private m_postStarts: StorageNode;
+    private m_postStartsRead: StorageNode;
     private m_targetsMain: BinningTargets;
     private m_targetsPost: BinningTargets;
     /** 可见簇记录的只读视图（光栅 / 材质 pass） */
@@ -1583,7 +1645,11 @@ export class GpuCutPipeline {
     private readonly m_safeArgsKernel: ComputeNode;
     /** 后遍：主遍计数快照 + 分箱间接参数（1 线程） */
     private readonly m_captureMainCountsKernel: ComputeNode;
+    private readonly m_resetPostAllocatorKernel: ComputeNode;
     private readonly m_safeArgsPostKernel: ComputeNode;
+    /** 软光栅派发参数（[SW,1,1]）按视图的小内核：每内核只绑 1+M 个缓冲（finalize 拆分，见其注释） */
+    private readonly m_swDispatchViewKernels: ComputeNode[] = [];
+    private readonly m_swDispatchPostViewKernels: ComputeNode[] = [];
     private readonly m_binCountPostKernel: ComputeNode;
     private readonly m_reservePostKernel: ComputeNode;
     private m_finalizePostKernel: ComputeNode;
@@ -1613,11 +1679,15 @@ export class GpuCutPipeline {
     constructor(
         resource: NaniteResource,
         maxInstances = 64,
-        shared?: NaniteSharedCutResources
+        shared?: NaniteSharedCutResources,
+        options?: { views?: number }
     ) {
         // 共享视口资源先于一切内核构建（main 内核要绑共享 HZB 缓冲）；不注入时
         // 自建一份 = 与旧版逐 pipeline 资源完全一致
         this.m_shared = shared ?? new NaniteSharedCutResources();
+        // 多视图（UE FMultiViewDim）：主管线恒 1 视图；阴影合批管线 = 级联数（≤MAX_CULL_VIEWS）。
+        // 行 = (实例 × 视图)，行数上限 = maxInstances × viewCount，可写缓冲全部按行扩容。
+        this.viewCount = Math.min(MAX_CULL_VIEWS, Math.max(1, Math.floor(options?.views ?? 1)));
         const maxInst = Math.max(1, Math.floor(maxInstances));
         const n = resource.clusterCount;
         const groups = resource.groupCount;
@@ -1719,20 +1789,23 @@ export class GpuCutPipeline {
         }
         this.m_floats = bufferOf(floats, 'float').toReadOnly();
 
-        // ---- 可写缓冲（按实例分段：instance-major，一个 compute 处理所有实例）----
+        // ---- 可写缓冲（按行分段：行 = (实例 × 视图)，instance-major，一个 compute 处理所有行）----
         this.maxInstances = maxInst;
         // counter：[M] 发射簇数、[M+1]/[M+2] 可见簇软件/硬件计数（UE VisibleClustersArgsSWHW）、
-        // [M+3] 分箱区间分配器（UE OutRangeAllocator）；栈区按实例紧跟其后
+        // [M+3] 分箱区间分配器（UE OutRangeAllocator）；栈区按行紧跟其后
         this.m_counterStride = SEED_CAP * SUBSTACK;
-        const counterCapacity = GpuCutPipeline.COUNTER_HEAD + data.materialCount + this.m_counterStride * maxInst;
+        const rows = maxInst * this.viewCount;
+        const counterCapacity =
+            GpuCutPipeline.COUNTER_HEAD + data.materialCount + this.m_counterStride * rows;
         this.m_counterAttr = new StorageBufferAttribute(counterCapacity, 1, Uint32Array);
         this.m_counter = storage(this.m_counterAttr, 'uint', counterCapacity).toAtomic();
-        const maskCapacity = n * maxInst;
+        const maskCapacity = n * rows;
         this.m_maskAttr = new StorageBufferAttribute(maskCapacity, 1, Uint32Array);
         // atomic：层1种子并行遍历里多个线程会争同一共享簇，visited 去重用 atomicMax 返回旧值语义
         this.m_mask = storage(this.m_maskAttr, 'uint', maskCapacity).toAtomic();
-        // 可见簇记录缓冲（UE OutVisibleClustersSWHW）：容量 = 实例上限 × 簇数
-        this.maxVisibleClusters = maxInst * n;
+        // 可见簇记录缓冲（UE OutVisibleClustersSWHW）：容量 = 行上限 × 簇数（UE 是跨视图全局池
+        // + 全局上限；本仓按行预留，容量语义等价——每 (行, 簇) 至多发射一次）
+        this.maxVisibleClusters = rows * n;
         this.visibleClustersAttr = new StorageBufferAttribute(
             this.maxVisibleClusters * VISIBLE_CLUSTER_DWORDS,
             1,
@@ -1751,13 +1824,16 @@ export class GpuCutPipeline {
         this.occludedCandidatesAttr = new StorageBufferAttribute(this.maxVisibleClusters, 1, Uint32Array);
         this.m_occluded = storage(this.occludedCandidatesAttr, 'uint', this.maxVisibleClusters).toAtomic();
         this.m_occludedRead = storage(this.occludedCandidatesAttr, 'uint', this.maxVisibleClusters).toReadOnly();
-        // 光栅组元数据（UE RasterGroupMeta）：每材质组 [ClusterOffset, SWCount, HWCount]
-        const binGroups = data.materialCount;
+        // 光栅组元数据（UE RasterGroupMeta）：每组 [ClusterOffset, SWCount, HWCount]。
+        // 组键 = 视图 × 材质（UE 组键按视图重映射，GetRemappedRasterBinFromIndex(NaniteView, …)）；
+        // 单视图 viewCount=1 时组号 = 材质号，与旧布局一致
+        const binGroups = data.materialCount * this.viewCount;
+        this.binGroupCount = binGroups;
         this.binMetaAttr = new StorageBufferAttribute(binGroups * BIN_META_STRIDE, 1, Uint32Array);
         this.m_binMeta = storage(this.binMetaAttr, 'uint', binGroups * BIN_META_STRIDE).toAtomic();
         this.m_binMetaRead = storage(this.binMetaAttr, 'uint', binGroups * BIN_META_STRIDE).toReadOnly();
         // 分箱条目（UE RasterBinData）：容量 = UE MaxClusterIndirections = 实例上限 × 全部 run 数
-        this.maxClusterIndirections = maxInst * (data.runs.length / 3);
+        this.maxClusterIndirections = maxInst * (data.runs.length / 3) * this.viewCount;
         this.binDataAttr = new StorageBufferAttribute(this.maxClusterIndirections * BIN_DATA_STRIDE, 1, Uint32Array);
         this.m_binData = storage(this.binDataAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE);
         this.m_binDataRead = storage(this.binDataAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE).toReadOnly();
@@ -1800,6 +1876,8 @@ export class GpuCutPipeline {
         this.m_hwDrawArgsPost = storage(this.hwDrawArgsPostAttr, 'uint', binGroups * RASTERIZER_ARG_COUNT);
         this.m_mainCounts = storage(this.mainCountsAttr, 'uint', 2);
         this.m_mainCountsRead = storage(this.mainCountsAttr, 'uint', 2).toReadOnly();
+        this.m_postStarts = storage(this.postStartsAttr, 'uint', MAX_CULL_VIEWS * 2).toAtomic();
+        this.m_postStartsRead = storage(this.postStartsAttr, 'uint', MAX_CULL_VIEWS * 2).toReadOnly();
         this.m_targetsPost = {
             binMeta: this.m_binMetaPost,
             binData: this.m_binDataPost,
@@ -1810,19 +1888,23 @@ export class GpuCutPipeline {
             rangeAllocatorSlot: COUNTER_POST_RANGE_ALLOCATOR
         };
 
-        // 实例表：每实例 camLocal/k/target/loadedPages/planes/uvp，kernel 按 inst 读取
-        this.m_instanceData = new Float32Array(INSTANCE_STRIDE * maxInst);
+        // 实例表：每行 k/target/loadedPages/maxScale/minScale/model/uvp/wpo/prevUvp/viewId，kernel 按行读取
+        this.m_instanceData = new Float32Array(INSTANCE_STRIDE * maxInst * this.viewCount);
         this.m_instanceTableAttr = new StorageBufferAttribute(this.m_instanceData as unknown as number, 1);
-        this.m_instanceTable = storage(this.m_instanceTableAttr, 'float', INSTANCE_STRIDE * maxInst);
+        this.m_instanceTable = storage(
+            this.m_instanceTableAttr,
+            'float',
+            INSTANCE_STRIDE * maxInst * this.viewCount
+        );
         // views 表（GetNaniteView）：每视图剔除参数；主视图恒 1 行（所有行 VIEWID=0），
-        // 阴影多视图合批时 prepareInstances 按视图填多行
+        // 阴影多视图合批时 prepareViews 按视图填多行
         this.m_viewsData = new Float32Array(VIEW_STRIDE * MAX_CULL_VIEWS);
         this.m_viewsAttr = new StorageBufferAttribute(this.m_viewsData as unknown as number, 1);
         this.m_views = storage(this.m_viewsAttr, 'float', VIEW_STRIDE * MAX_CULL_VIEWS);
-        // 每实例世界矩阵：软光栅在 compute 里把簇顶点变换到 RTE 世界
-        this.m_modelsData = new Float32Array(16 * maxInst);
+        // 每行世界矩阵：软光栅在 compute 里把簇顶点变换到 RTE 世界（记录 InstanceId = 行号）
+        this.m_modelsData = new Float32Array(16 * maxInst * this.viewCount);
         this.m_modelsAttr = new StorageBufferAttribute(this.m_modelsData as unknown as number, 1);
-        this.m_models = storage(this.m_modelsAttr, 'float', 16 * maxInst);
+        this.m_models = storage(this.m_modelsAttr, 'float', 16 * maxInst * this.viewCount);
 
         const min = resource.meta.boundsMin;
         const max = resource.meta.boundsMax;
@@ -1840,18 +1922,37 @@ export class GpuCutPipeline {
         this.m_finalizeKernel = this.buildFinalizeKernel(this.m_targetsMain);
         this.m_binScatterKernel = this.buildBinBuildKernel("scatter", this.m_targetsMain, null);
         // 后遍分箱（UE PostPassBinning）：只处理主遍计数之后的记录——偏移取自主遍 SW / HW 计数快照
-        const postOffsets: RecordOffsets = {
-            start: () =>
-                this.m_mainCountsRead.element(uint(0)).add(this.m_mainCountsRead.element(uint(1))),
-            baseSW: () => this.m_mainCountsRead.element(uint(0)),
-            baseHW: () => this.m_mainCountsRead.element(uint(1))
-        };
+        // 后遍记录的起点偏移：单视图 = 主遍计数快照（mainCounts）；多视图 = 当前视图的
+        // 逐视图快照（postStarts[uPostView]，钩 v 前由 capture 写入）——后遍按视图分钩处理，
+        // 记录接续追加，钩 v 的分箱只吃 [start_v, 当时计数) 这一段
+        const postOffsets: RecordOffsets =
+            this.viewCount > 1
+                ? {
+                      start: () =>
+                          this.m_postStartsRead
+                              .element(this.uPostView.mul(uint(2)))
+                              .add(this.m_postStartsRead.element(this.uPostView.mul(uint(2)).add(uint(1)))),
+                      baseSW: () => this.m_postStartsRead.element(this.uPostView.mul(uint(2))),
+                      baseHW: () => this.m_postStartsRead.element(this.uPostView.mul(uint(2)).add(uint(1)))
+                  }
+                : {
+                      start: () =>
+                          this.m_mainCountsRead.element(uint(0)).add(this.m_mainCountsRead.element(uint(1))),
+                      baseSW: () => this.m_mainCountsRead.element(uint(0)),
+                      baseHW: () => this.m_mainCountsRead.element(uint(1))
+                  };
         this.m_captureMainCountsKernel = this.buildCaptureMainCountsKernel();
+        this.m_resetPostAllocatorKernel = this.buildResetPostAllocatorKernel();
         this.m_safeArgsPostKernel = this.buildSafeArgsPostKernel();
         this.m_binCountPostKernel = this.buildBinBuildKernel("count", this.m_targetsPost, postOffsets);
         this.m_reservePostKernel = this.buildReserveKernel(this.m_targetsPost);
         this.m_finalizePostKernel = this.buildFinalizeKernel(this.m_targetsPost);
         this.m_binScatterPostKernel = this.buildBinBuildKernel("scatter", this.m_targetsPost, postOffsets);
+        // 软光栅派发参数按视图拆内核（finalize 只写元数据/硬件参数；见 buildSwDispatchViewKernel）
+        for (let v = 0; v < this.viewCount; v++) {
+            this.m_swDispatchViewKernels.push(this.buildSwDispatchViewKernel(v, this.m_targetsMain));
+            this.m_swDispatchPostViewKernels.push(this.buildSwDispatchViewKernel(v, this.m_targetsPost));
+        }
         // main 内核绑定【共享】HZB 缓冲，而 HZB 的尺寸随深度纹理而定：深度来源
         // 就绪/变化时共享资源重建缓冲，此处注册重建回调重绑（NaniteSharedCutResources）
         this.m_shared.onHzbRebuild(() => {
@@ -1862,7 +1963,7 @@ export class GpuCutPipeline {
         this.m_shared.onPostHzbRebuild(() => {
             this.m_postKernel = this.buildPostKernel();
         });
-        this.m_postWave = SEED_CAP * maxInst;
+        this.m_postWave = SEED_CAP * maxInst * this.viewCount;
         this.m_postKernel = this.buildPostKernel();
     }
 
@@ -2561,7 +2662,11 @@ export class GpuCutPipeline {
                                     visible
                                         .element(vb)
                                         .assign(
-                                            flags.bitOr(inst.bitAnd(uint(0x7fff)).shiftLeft(uint(17)))
+                                            flags
+                                                // ViewId(12 位)：记录自带视图（UE FVisibleCluster.ViewId；
+                                                // 多视图合批的分箱/光栅按它取各自视图）
+                                                .bitOr(viewId.bitAnd(uint(0xfff)).shiftLeft(uint(5)))
+                                                .bitOr(inst.bitAnd(uint(0x7fff)).shiftLeft(uint(17)))
                                         );
                                     visible
                                         .element(vb.add(uint(1)))
@@ -2813,7 +2918,7 @@ export class GpuCutPipeline {
         const head = M + GpuCutPipeline.COUNTER_HEAD;
         const per = Math.max(
             this.m_clusterCount,
-            Math.max(head, M * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT))
+            Math.max(head, this.binGroupCount * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT))
         );
         const counter = this.m_counter;
         const mask = this.m_mask;
@@ -2836,14 +2941,14 @@ export class GpuCutPipeline {
                 If(j.lessThan(uint(n)), () => {
                     atomicStore(mask.element(inst.mul(uint(n)).add(j)), uint(0));
                 });
-                If(j.lessThan(uint(M * BIN_META_STRIDE)), () => {
+                If(j.lessThan(uint(this.binGroupCount * BIN_META_STRIDE)), () => {
                     atomicStore(binMeta.element(j), uint(0));
                 });
-                If(j.lessThan(uint(M * RASTERIZER_ARG_COUNT)), () => {
+                If(j.lessThan(uint(this.binGroupCount * RASTERIZER_ARG_COUNT)), () => {
                     atomicStore(rasterArgs.element(j), uint(0));
                     atomicStore(rasterArgsPost.element(j), uint(0));
                 });
-                If(j.lessThan(uint(M * BIN_META_STRIDE)), () => {
+                If(j.lessThan(uint(this.binGroupCount * BIN_META_STRIDE)), () => {
                     atomicStore(binMetaPost.element(j), uint(0));
                 });
             });
@@ -2877,16 +2982,39 @@ export class GpuCutPipeline {
     }
 
     /**
-     * 后遍分箱的 ClusterOffset 偏移来源：快照主遍的可见簇计数 [SW, HW]（UE：主遍的 MainRasterizeArgsSWHW
-     * 留给后遍当 InClusterOffsetSWHW）。必须在后遍剔除发射之前调用（1 线程）。
+     * 后遍分箱的 ClusterOffset 偏移来源：快照当前可见簇计数 [SW, HW]。单视图写 mainCounts
+     * （UE：主遍的 MainRasterizeArgsSWHW 留给后遍当 InClusterOffsetSWHW）；多视图写
+     * postStarts[uPostView]（钩 v 前调用，钩 v 的分箱只吃此后新发射的记录）。必须在后遍
+     * 剔除发射之前调用（1 线程）。
      */
     private buildCaptureMainCountsKernel(): ComputeNode {
         const counter = this.m_counter;
         const M = this.m_materialCount;
         const mainCounts = this.m_mainCounts;
+        const postStarts = this.m_postStarts;
+        const uPostView = this.uPostView;
+        if (this.viewCount > 1) {
+            return Fn(() => {
+                const base = uPostView.mul(uint(2));
+                atomicStore(postStarts.element(base), atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW))));
+                atomicStore(
+                    postStarts.element(base.add(uint(1))),
+                    atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW)))
+                );
+            })().compute(1);
+        }
         return Fn(() => {
             mainCounts.element(uint(0)).assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW))));
             mainCounts.element(uint(1)).assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW))));
+        })().compute(1);
+    }
+
+    /** 后遍分箱的每钩分配器清零：多视图钩 v 的 reserve 从 0 重新分配（各视图组区间独立；单视图幂等） */
+    private buildResetPostAllocatorKernel(): ComputeNode {
+        const counter = this.m_counter;
+        const M = this.m_materialCount;
+        return Fn(() => {
+            atomicStore(counter.element(uint(M + COUNTER_POST_RANGE_ALLOCATOR)), uint(0));
         })().compute(1);
     }
 
@@ -2896,14 +3024,16 @@ export class GpuCutPipeline {
         const M = this.m_materialCount;
         const classify = storage(this.classifyPostArgsAttr, 'uint', 3);
         const mainCounts = this.m_mainCountsRead;
+        const postStarts = this.m_postStartsRead;
+        const uPostView = this.uPostView;
+        const multi = this.viewCount > 1;
         return Fn(() => {
             const sw = atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW)));
             const hw = atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW)));
-            const postRecords = sw
-                .add(hw)
-                .sub(mainCounts.element(uint(0)))
-                .sub(mainCounts.element(uint(1)))
-                .max(uint(0));
+            const base = uPostView.mul(uint(2));
+            const postRecords = multi
+                ? sw.add(hw).sub(postStarts.element(base)).sub(postStarts.element(base.add(uint(1)))).max(uint(0))
+                : sw.add(hw).sub(mainCounts.element(uint(0))).sub(mainCounts.element(uint(1))).max(uint(0));
             classify.element(uint(0)).assign(postRecords.add(uint(63)).div(uint(64)));
             classify.element(uint(1)).assign(uint(1));
             classify.element(uint(2)).assign(uint(1));
@@ -2971,12 +3101,15 @@ export class GpuCutPipeline {
                 const d0 = visible.element(vb);
                 const d1 = visible.element(vb.add(uint(1)));
                 const c = d1.shiftRight(uint(9)).toVar();
+                // 记录自带的视图号（d0 bits 5..16）：多视图合批按它把记录分进各自视图的组
+                const recView = d0.shiftRight(uint(5)).bitAnd(uint(0xfff)).toVar();
                 const runOffset = u.element(c.add(uint(uRunOffset))).toVar();
                 const runCount = u.element(c.add(uint(uRunCount))).toVar();
                 Loop({ name: 'range', start: uint(0), end: runCount, type: 'uint' }, ({ range }) => {
                     const at = runOffset.add(range).mul(uint(3)).add(uint(uRuns));
-                    // 材质 = 光栅 bin = 光栅组
-                    const rasterBin = u.element(at).toVar();
+                    // 组键 = 视图 × 材质（UE 组键按视图重映射，GetRemappedRasterBinFromIndex(NaniteView, …)）；
+                    // 单视图 recView = 0 → 组号 = 材质号，与旧布局一致
+                    const rasterBin = recView.mul(uint(M)).add(u.element(at)).toVar();
                     // TriRange（相对簇起点的三角形号）：run 的 srcStart / 3 − 簇区间起点
                     const rangeStart = u
                         .element(at.add(uint(1)))
@@ -3041,12 +3174,13 @@ export class GpuCutPipeline {
      */
     private buildReserveKernel(t: BinningTargets): ComputeNode {
         const M = this.m_materialCount;
+        const binGroups = this.binGroupCount;
         const counter = this.m_counter;
         const binMeta = t.binMeta;
         const rasterArgs = t.rasterArgs;
         return Fn(() => {
             const g = instanceIndex;
-            If(g.lessThan(uint(M)), () => {
+            If(g.lessThan(uint(binGroups)), () => {
                 const base = g.mul(uint(BIN_META_STRIDE));
                 const capacity = atomicLoad(binMeta.element(base.add(uint(1))))
                     .add(atomicLoad(binMeta.element(base.add(uint(2)))))
@@ -3063,7 +3197,7 @@ export class GpuCutPipeline {
                     }
                 );
             });
-        })().compute(M);
+        })().compute(binGroups);
     }
 
     /**
@@ -3084,10 +3218,10 @@ export class GpuCutPipeline {
         const binMeta = t.binMeta;
         const hwDrawArgs = t.hwDrawArgs;
         const maxIndirections = this.maxClusterIndirections;
-        const M = this.m_materialCount;
+        const binGroups = this.binGroupCount;
         return Fn(() => {
             const g = instanceIndex.toVar();
-            If(g.lessThan(uint(M)), () => {
+            If(g.lessThan(uint(binGroups)), () => {
                 const base = g.mul(uint(BIN_META_STRIDE));
                 const groupOffset = atomicLoad(binMeta.element(base));
                 const sw = atomicLoad(binMeta.element(base.add(uint(1))));
@@ -3107,11 +3241,32 @@ export class GpuCutPipeline {
                 hwDrawArgs.element(arg.add(uint(1))).assign(clampedHW);
                 hwDrawArgs.element(arg.add(uint(2))).assign(uint(0));
                 hwDrawArgs.element(arg.add(uint(3))).assign(uint(0));
-                // 软件光栅：一 workgroup 一簇 → [ClampedSW, 1, 1]
+            });
+        })().compute(binGroups);
+    }
+
+    /**
+     * 软件光栅派发参数（[ClampedSW, 1, 1]）按视图拆内核：finalize 原来把全部组的 swDispatch
+     * 间接缓冲逐一绑定（组 = 视图 × 材质，4 视图 × 3 材质 + 2 = 14 个 storage binding），
+     * 超 WebGPU 每阶段 10 个的上限（实机 CreateBindGroupLayout 失败）。每个视图一个小内核，
+     * 只绑 1（binMeta）+ M（本视图的派发缓冲）；clampedSW 读 finalize 写回的 binMeta。
+     */
+    private buildSwDispatchViewKernel(view: number, t: BinningTargets): ComputeNode {
+        const binMeta = t.binMeta;
+        const M = this.m_materialCount;
+        const vBase = view * M;
+        const dispatchNodes = t.swDispatch.slice(vBase, vBase + M);
+        return Fn(() => {
+            const g = instanceIndex.toVar();
+            If(g.lessThan(uint(M)), () => {
+                const clamped = atomicLoad(
+                    binMeta.element(uint(vBase).add(g).mul(uint(BIN_META_STRIDE)).add(uint(1)))
+                );
+                // 本视图的 M 个派发缓冲逐一绑定（M+1 个 storage binding，M ≤ 8 时安全）
                 for (let k = 0; k < M; k++) {
                     If(g.equal(uint(k)), () => {
-                        const dispatch = t.swDispatch[k];
-                        dispatch.element(uint(0)).assign(clampedSW);
+                        const dispatch = dispatchNodes[k];
+                        dispatch.element(uint(0)).assign(clamped);
                         dispatch.element(uint(1)).assign(uint(1));
                         dispatch.element(uint(2)).assign(uint(1));
                     });
@@ -3319,11 +3474,9 @@ export class GpuCutPipeline {
     // -------------------------------------------------------------------------
 
     /**
-     * 阶段一：CPU 实例表更新 + reset 派发（共享诊断清零也在本阶段，幂等）。
-     * 返回视图指纹是否变化——false 时后续阶段（HZB/main/copy/finalize）整段跳过。
-     * 分阶段的原因：共享 HZB 归约必须先于所有 pipeline 的 main（main 读 HZB），
-     * 而各 pipeline 的 reset 清共享计数必须先于所有 main（main 原子累加）——
-     * 单方法"reset→hzb→main"的旧顺序在多 pipeline 下会互相清掉对方的产出。
+     * 阶段一（单视图包装）：主管线与旧版阴影视图路径的入口。组装一个视图输入后走
+     * {@link prepareViews}。遮挡开关由共享资源在 setOcclusionSource 内自维护（主视图），
+     * OCCLUSION_FROM_ACTIVE_SLOT = 宿主已为该视图激活槽（阴影视图按级联选槽）。
      */
     prepareInstances(
         renderer: ComputeRenderer,
@@ -3336,19 +3489,86 @@ export class GpuCutPipeline {
     ): boolean {
         const hostSlot = occlusion === OCCLUSION_FROM_ACTIVE_SLOT;
         const count = Math.min(models.length, this.maxInstances);
-        this.m_uViewSize.value.set(viewportWidth, viewportHeight);
+        // 主视图：遮挡来源先设置（激活槽 0），再取槽状态写 views 行
+        if (!hostSlot) {
+            this.m_shared.setOcclusionSource(renderer, occlusion);
+        }
+        return this.prepareViews(
+            renderer,
+            [
+                {
+                    camera,
+                    models: models.slice(0, count),
+                    instanceWpo: instanceWpo.slice(0, count),
+                    slot: hostSlot ? this.m_shared.activeSlot : 0,
+                    // 指纹带遮挡来源（深度纹理 id）——来源变化 = 上一帧金字塔内容变化
+                    fingerprintTag: hostSlot
+                        ? this.m_shared.activeSlot
+                        : occlusion
+                          ? (occlusion.depthTexture as { id?: number }).id ?? -1
+                          : -1,
+                    hzbOffset: this.m_shared.uHzbOffset.value,
+                    hzbDepthA: this.m_shared.uDepthA.value,
+                    hzbDepthB: this.m_shared.uDepthB.value,
+                    hzbOrtho: this.m_shared.uOrthoDepth.value > 0.5
+                }
+            ],
+            viewportWidth,
+            viewportHeight
+        );
+    }
+
+    /**
+     * 阶段一：CPU 行表更新 + reset 派发（行 = 实例 × 视图；单视图 = 旧行为）。
+     * 返回视图指纹是否变化——false 时后续阶段（HZB/main/copy/finalize）整段跳过。
+     * 分阶段的原因：共享 HZB 归约必须先于所有 pipeline 的 main（main 读 HZB），
+     * 而各 pipeline 的 reset 清共享计数必须先于所有 main（main 原子累加）——
+     * 单方法"reset→hzb→main"的旧顺序在多 pipeline 下会互相清掉对方的产出。
+     *
+     * 多视图（UE FMultiViewDim 同构）：全部视图一次 prepare，任一视图变 → 一次重跑
+     * （旧结构里每个级联各 prepare 一次，槽号进指纹，每帧必重跑 V 次）。
+     */
+    prepareViews(
+        renderer: ComputeRenderer,
+        inputs: readonly ICullViewInput[],
+        viewportWidth: number,
+        viewportHeight: number
+    ): boolean {
         // 页可用性派生必须在视图指纹早退之前：页加载只改 pageBitmap、不改视图指纹，
-    // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
-    // 全关（实机：7/7 页后 drawn=0）。
+        // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
+        // 全关（实机：7/7 页后 drawn=0）。
         this.refreshAvailability();
+        const views = Math.min(inputs.length, MAX_CULL_VIEWS, this.viewCount);
+        this.m_uViewSize.value.set(viewportWidth, viewportHeight);
         // ---- 视图指纹（1/4096 精度；量化误差只会让缓存更早失效，不会漏更新）----
         let h = 2166136261 >>> 0;
         const mix = (v: number): void => {
             h ^= Math.round(v * 4096) >>> 0;
             h = Math.imul(h, 16777619) >>> 0;
         };
-        for (const e of camera.matrixWorld.elements) mix(e);
-        for (const e of camera.projectionMatrix.elements) mix(e);
+        let rowCount = 0;
+        for (let v = 0; v < views; v++) {
+            const input = inputs[v];
+            const count = Math.min(input.models.length, this.maxInstances);
+            rowCount += count;
+            for (const e of input.camera.matrixWorld.elements) mix(e);
+            for (const e of input.camera.projectionMatrix.elements) mix(e);
+            mix(input.slot);
+            mix(input.fingerprintTag);
+            mix(count);
+            for (let i = 0; i < count; i++) {
+                for (const e of input.models[i].elements) mix(e);
+                // WPO 开关 / 外扩量变化（实例标志、距离关闭随相机变化）必须让割重跑
+                const wpo = input.instanceWpo[i];
+                if (wpo) {
+                    mix(wpo.extent[0]);
+                    mix(wpo.extent[1]);
+                    mix(wpo.extent[2]);
+                    mix(wpo.distanceSq);
+                    mix(wpo.limitDistanceSq === Infinity ? 1e30 : wpo.limitDistanceSq);
+                }
+            }
+        }
         mix(viewportHeight);
         mix(viewportWidth);
         mix(this.m_errorTargetPx);
@@ -3356,167 +3576,151 @@ export class GpuCutPipeline {
         mix(this.m_forceHardwareRaster ? 1 : 0);
         mix(this.m_nearClip ? 1 : 0);
         mix(this.loadedPages);
-        mix(count);
-        for (let i = 0; i < count; i++) {
-            for (const e of models[i].elements) mix(e);
-            // WPO 开关 / 外扩量变化（实例标志、距离关闭随相机变化）必须让割重跑
-            const wpo = instanceWpo[i];
-            if (wpo) {
-                mix(wpo.extent[0]);
-                mix(wpo.extent[1]);
-                mix(wpo.extent[2]);
-                mix(wpo.distanceSq);
-                mix(wpo.limitDistanceSq === Infinity ? 1e30 : wpo.limitDistanceSq);
-            }
-        }
-        if (!hostSlot) {
-            mix(occlusion ? (occlusion.depthTexture as { id?: number }).id ?? 0 : -1);
-        }
-        // 阴影视图（OCCLUSION_FROM_ACTIVE_SLOT）的遮挡来源由宿主按级联选槽：槽号进指纹
-        mix(this.m_shared.activeSlot);
-        const viewKey = `${h.toString(16)}:${count}`;
+        const viewKey = `${h.toString(16)}:${rowCount}`;
         if (viewKey === this.m_viewKey) {
             return false;
         }
         this.m_viewKey = viewKey;
-        this.m_activeInstanceCount = count;
-        if (!this.m_hasWpo && instanceWpo.some(entry => entry && entry.limitDistanceSq >= 0)) {
+        this.m_activeInstanceCount = rowCount;
+        if (
+            !this.m_hasWpo &&
+            inputs.some(inp => inp.instanceWpo.some(entry => entry && entry.limitDistanceSq >= 0))
+        ) {
             this.m_hasWpo = true;
             this.m_mainKernel = this.buildMainKernel();
             this.m_postKernel = this.buildPostKernel();
         }
         const n = this.m_clusterCount;
         const M = this.m_materialCount;
-        const view = new Matrix4()
-            .compose(camera.position, camera.quaternion, camera.scale)
-            .invert();
-        // UE FPackedView::UpdateLODScales（NaniteShared.cpp:195-202）：
-        //   ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSize.Y
-        // 透视、正交同式（透视 [1][1] = 1/tan(fov/2)；正交 [1][1] = 2/(top − bottom) = 每世界单位的像素数）。
-        // 此前正交视图取 k = 1（当时没有正交视图的消费方）；阴影视图是正交级联相机，必须用本式。
-        const k = 0.5 * camera.projectionMatrix.elements[5] * viewportHeight;
-        // 主视图：遮挡开关由共享资源在 setOcclusionSource 内自维护；
-        // OCCLUSION_FROM_ACTIVE_SLOT = 宿主已为该视图激活了槽（阴影视图按级联选槽），这里不动共享状态
-        if (!hostSlot) {
-            this.m_shared.setOcclusionSource(renderer, occlusion);
-        }
-
-        const data = this.m_instanceData;
-        const viewModel = new Matrix4();
-        const uvp = new Matrix4();
-        const uvpRows = new Float32Array(16 * count);
         // NaniteView（FPackedView::UpdateLODScales，NaniteShared.cpp:195-202）：LODScale = ViewToPixels /
         // MaxPixelsPerEdge，LODScaleHW = ViewToPixels / MinPixelsPerEdgeHW。内核里用 k / target、
-        // k / uHwPx 现算，这里只需给出两个像素阈值。
+        // k / uHwPx 现算，这里只需给出两个像素阈值（各视图共享：同一管线的像素阈值一致）
         this.m_uHwPx.value =
             this.m_hardwareRasterEdgePx > 0 ? this.m_hardwareRasterEdgePx : Number.POSITIVE_INFINITY;
-        // NaniteView.ViewForward / NearPlane：相机 matrixWorld 第 3 列是相机 +Z，视前方向是其反向
-        const cw = camera.matrixWorld.elements;
-        this.m_uViewForward.value.set(-cw[8], -cw[9], -cw[10]);
-        this.m_uNear.value = camera.near > 0 ? camera.near : 1;
-        this.m_uOrtho.value = (camera as { isOrthographicCamera?: boolean }).isOrthographicCamera
-            ? 1
-            : 0;
-        this.m_uNearClip.value = this.m_nearClip ? 1 : 0;
-        // 本仓裁剪空间深度约定 clip.z = A·w + B（透视投影 w = 视轴距离，z_view = −w）：
-        // A = −e[10]，B = e[14]，e = 剔除相机投影矩阵
-        this.m_uClipA.value = -camera.projectionMatrix.elements[10];
-        this.m_uClipB.value = camera.projectionMatrix.elements[14];
-        // views 表行 0 = 本视图（主视图单视图：全部行 VIEWID=0）。行内 HZB 槽偏移取共享资源的
-        // 当前激活槽（OCCLUSION_FROM_ACTIVE_SLOT 时宿主已激活），与旧 uHzbOffset uniform 同源
-        const viewsRow = this.m_viewsData;
-        viewsRow[VIEW_CLIP_A] = this.m_uClipA.value;
-        viewsRow[VIEW_CLIP_B] = this.m_uClipB.value;
-        viewsRow[VIEW_NEAR] = this.m_uNear.value;
-        viewsRow[VIEW_ORTHO] = this.m_uOrtho.value;
-        viewsRow[VIEW_NEAR_CLIP] = this.m_uNearClip.value;
-        viewsRow[VIEW_FWD] = this.m_uViewForward.value.x;
-        viewsRow[VIEW_FWD + 1] = this.m_uViewForward.value.y;
-        viewsRow[VIEW_FWD + 2] = this.m_uViewForward.value.z;
-        viewsRow[VIEW_HZB_OFFSET] = this.m_shared.uHzbOffset.value;
-        viewsRow[VIEW_HZB_DEPTH_A] = this.m_shared.uDepthA.value;
-        viewsRow[VIEW_HZB_DEPTH_B] = this.m_shared.uDepthB.value;
-        viewsRow[VIEW_HZB_ORTHO] = this.m_shared.uOrthoDepth.value;
-        this.m_viewsAttr.needsUpdate = true;
-        this.m_lastViewParams = {
-            viewForward: [-cw[8], -cw[9], -cw[10]],
-            near: this.m_uNear.value,
-            ortho: this.m_uOrtho.value,
-            clipZ: [this.m_uClipA.value, this.m_uClipB.value],
-            viewSize: [viewportWidth, viewportHeight],
-            hardwareEdgePx: this.m_uHwPx.value,
-            nearClip: this.m_nearClip
-        };
-        for (let i = 0; i < count; i++) {
-            viewModel.multiplyMatrices(view, models[i]);
-            const mEl = models[i].elements;
-            const sx = Math.hypot(mEl[0], mEl[1], mEl[2]);
-            const sy = Math.hypot(mEl[4], mEl[5], mEl[6]);
-            const sz = Math.hypot(mEl[8], mEl[9], mEl[10]);
-            const base = i * INSTANCE_STRIDE;
-            // ViewToPixels：不乘实例缩放——UE 公式里的半径 / 误差 / 边长各自乘缩放分量
-            data[base + INSTANCE_K] = k;
-            // 主视图单视图：全部行指 views 表行 0（多视图合批时按行填所属视图）
-            data[base + INSTANCE_VIEWID] = 0;
-            data[base + INSTANCE_TARGET] = this.m_errorTargetPx;
-            data[base + INSTANCE_LOADED_PAGES] = this.loadedPages;
-            data[base + INSTANCE_MAXSCALE] = Math.max(sx, sy, sz); // NonUniformScale.w
-            data[base + INSTANCE_MINSCALE] = Math.min(sx, sy, sz); // min3(NonUniformScale.xyz)
-            const wpo = instanceWpo[i];
-            if (wpo) {
-                data[base + INSTANCE_WPO_EXTENT] = wpo.extent[0];
-                data[base + INSTANCE_WPO_EXTENT + 1] = wpo.extent[1];
-                data[base + INSTANCE_WPO_EXTENT + 2] = wpo.extent[2];
-                data[base + INSTANCE_WPO_DISTANCE_SQ] = wpo.distanceSq;
-                data[base + INSTANCE_WPO_LIMIT_SQ] =
-                    wpo.limitDistanceSq === Infinity ? 1e30 : wpo.limitDistanceSq;
-            } else {
-                data[base + INSTANCE_WPO_LIMIT_SQ] = -1;
+        const data = this.m_instanceData;
+        const viewsData = this.m_viewsData;
+        const viewModel = new Matrix4();
+        const uvp = new Matrix4();
+        const uvpRows = new Float32Array(16 * rowCount);
+        const prevUvpRows = new Float32Array(16 * rowCount);
+        let row = 0;
+        for (let v = 0; v < views; v++) {
+            const input = inputs[v];
+            const count = Math.min(input.models.length, this.maxInstances);
+            const camera = input.camera;
+            const view = new Matrix4()
+                .compose(camera.position, camera.quaternion, camera.scale)
+                .invert();
+            // UE FPackedView::UpdateLODScales（NaniteShared.cpp:195-202）：
+            //   ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSize.Y
+            // 透视、正交同式（透视 [1][1] = 1/tan(fov/2)；正交 [1][1] = 2/(top − bottom) = 每世界单位的像素数）。
+            const k = 0.5 * camera.projectionMatrix.elements[5] * viewportHeight;
+            // NaniteView.ViewForward / NearPlane：相机 matrixWorld 第 3 列是相机 +Z，视前方向是其反向
+            const cw = camera.matrixWorld.elements;
+            const fwdX = -cw[8];
+            const fwdY = -cw[9];
+            const fwdZ = -cw[10];
+            const near = camera.near > 0 ? camera.near : 1;
+            const ortho = (camera as { isOrthographicCamera?: boolean }).isOrthographicCamera ? 1 : 0;
+            // 本仓裁剪空间深度约定 clip.z = A·w + B（透视投影 w = 视轴距离，z_view = −w）：
+            // A = −e[10]，B = e[14]，e = 剔除相机投影矩阵
+            const clipA = -camera.projectionMatrix.elements[10];
+            const clipB = camera.projectionMatrix.elements[14];
+            // views 表行 v = GetNaniteView(ViewId)：多视图合批的同一次派发里逐行读各自的视图
+            const vr = v * VIEW_STRIDE;
+            viewsData[vr + VIEW_CLIP_A] = clipA;
+            viewsData[vr + VIEW_CLIP_B] = clipB;
+            viewsData[vr + VIEW_NEAR] = near;
+            viewsData[vr + VIEW_ORTHO] = ortho;
+            viewsData[vr + VIEW_NEAR_CLIP] = this.m_nearClip ? 1 : 0;
+            viewsData[vr + VIEW_FWD] = fwdX;
+            viewsData[vr + VIEW_FWD + 1] = fwdY;
+            viewsData[vr + VIEW_FWD + 2] = fwdZ;
+            viewsData[vr + VIEW_HZB_OFFSET] = input.hzbOffset;
+            viewsData[vr + VIEW_HZB_DEPTH_A] = input.hzbDepthA;
+            viewsData[vr + VIEW_HZB_DEPTH_B] = input.hzbDepthB;
+            viewsData[vr + VIEW_HZB_ORTHO] = input.hzbOrtho ? 1 : 0;
+            if (v === 0) {
+                // 诊断/旧字段镜像 = 视图 0（主视图路径与单视图消费方语义不变）
+                this.m_uViewForward.value.set(fwdX, fwdY, fwdZ);
+                this.m_uNear.value = near;
+                this.m_uOrtho.value = ortho;
+                this.m_uNearClip.value = this.m_nearClip ? 1 : 0;
+                this.m_uClipA.value = clipA;
+                this.m_uClipB.value = clipB;
+                this.m_lastViewParams = {
+                    viewForward: [fwdX, fwdY, fwdZ],
+                    near,
+                    ortho,
+                    clipZ: [clipA, clipB],
+                    viewSize: [viewportWidth, viewportHeight],
+                    hardwareEdgePx: this.m_uHwPx.value,
+                    nearClip: this.m_nearClip
+                };
             }
-            data.set(mEl, base + INSTANCE_MODEL); // LocalToTranslatedWorld（本仓 = RTE 世界矩阵）
-            // LocalToWorld × ViewToClip 的 4 个列向量（列主序原样）：clip = Σ 局部分量[k] · col[k]
-            uvp.multiplyMatrices(camera.projectionMatrix, viewModel);
-            // three 的 Matrix4.elements 是普通数组（没有 subarray）：逐元素拷
-            const e = uvp.elements;
-            for (let k = 0; k < 16; k++) {
-                data[base + INSTANCE_UVP + k] = e[k];
-                uvpRows[i * 16 + k] = e[k];
+            // 上一帧视图（UE PrevLocalToTranslatedWorld × PrevTranslatedWorldToClip，NaniteCullingCommon.ush:631）：
+            // 按视图槽记住每个实例上一次运行时的 LocalToClip；没有历史的实例取本帧的。
+            let history = this.m_prevUvpBySlot.get(input.slot);
+            if (!history) {
+                history = new WeakMap<Matrix4, Float32Array>();
+                this.m_prevUvpBySlot.set(input.slot, history);
+            }
+            for (let i = 0; i < count; i++, row++) {
+                const model = input.models[i];
+                viewModel.multiplyMatrices(view, model);
+                const mEl = model.elements;
+                const sx = Math.hypot(mEl[0], mEl[1], mEl[2]);
+                const sy = Math.hypot(mEl[4], mEl[5], mEl[6]);
+                const sz = Math.hypot(mEl[8], mEl[9], mEl[10]);
+                const base = row * INSTANCE_STRIDE;
+                // ViewToPixels：不乘实例缩放——UE 公式里的半径 / 误差 / 边长各自乘缩放分量
+                data[base + INSTANCE_K] = k;
+                data[base + INSTANCE_VIEWID] = v;
+                data[base + INSTANCE_TARGET] = this.m_errorTargetPx;
+                data[base + INSTANCE_LOADED_PAGES] = this.loadedPages;
+                data[base + INSTANCE_MAXSCALE] = Math.max(sx, sy, sz); // NonUniformScale.w
+                data[base + INSTANCE_MINSCALE] = Math.min(sx, sy, sz); // min3(NonUniformScale.xyz)
+                const wpo = input.instanceWpo[i];
+                if (wpo) {
+                    data[base + INSTANCE_WPO_EXTENT] = wpo.extent[0];
+                    data[base + INSTANCE_WPO_EXTENT + 1] = wpo.extent[1];
+                    data[base + INSTANCE_WPO_EXTENT + 2] = wpo.extent[2];
+                    data[base + INSTANCE_WPO_DISTANCE_SQ] = wpo.distanceSq;
+                    data[base + INSTANCE_WPO_LIMIT_SQ] =
+                        wpo.limitDistanceSq === Infinity ? 1e30 : wpo.limitDistanceSq;
+                } else {
+                    data[base + INSTANCE_WPO_LIMIT_SQ] = -1;
+                }
+                data.set(mEl, base + INSTANCE_MODEL); // LocalToTranslatedWorld（本仓 = RTE 世界矩阵）
+                // LocalToWorld × ViewToClip 的 4 个列向量（列主序原样）：clip = Σ 局部分量[k] · col[k]
+                uvp.multiplyMatrices(camera.projectionMatrix, viewModel);
+                const e = uvp.elements;
+                for (let c = 0; c < 16; c++) {
+                    data[base + INSTANCE_UVP + c] = e[c];
+                    uvpRows[row * 16 + c] = e[c];
+                }
+                const current = uvpRows.slice(row * 16, row * 16 + 16);
+                const prev = history.get(model) ?? current;
+                data.set(prev, base + INSTANCE_PREV_UVP);
+                prevUvpRows.set(prev, row * 16);
+                history.set(model, current);
+                // 软光栅用：每行 RTE 世界矩阵（列主序）
+                this.m_modelsData.set(mEl, row * 16);
             }
         }
         this.m_lastUvpRows = uvpRows;
-        // 上一帧视图（UE PrevLocalToTranslatedWorld × PrevTranslatedWorldToClip，NaniteCullingCommon.ush:631）：
-        // 取本槽上次运行时该实例的 LocalToClip 写进实例表，再用本帧的覆盖（下次运行的"上一帧"）。没有
-        // 历史的实例取本帧的（UE 没有上一帧变换的图元 PrevLocalToTranslatedWorld = LocalToTranslatedWorld）。
-        // 阴影视图管线按级联选槽（宿主已激活），主视图恒为槽 0
-        const viewSlot = hostSlot ? this.m_shared.activeSlot : 0;
-        let history = this.m_prevUvpBySlot.get(viewSlot);
-        if (!history) {
-            history = new WeakMap<Matrix4, Float32Array>();
-            this.m_prevUvpBySlot.set(viewSlot, history);
-        }
-        const prevUvpRows = new Float32Array(16 * count);
-        for (let i = 0; i < count; i++) {
-            const current = uvpRows.slice(i * 16, i * 16 + 16);
-            const prev = history.get(models[i]) ?? current;
-            data.set(prev, i * INSTANCE_STRIDE + INSTANCE_PREV_UVP);
-            prevUvpRows.set(prev, i * 16);
-            history.set(models[i], current);
-        }
         this.m_lastPrevUvpRows = prevUvpRows;
-        this.m_uInstances.value = count;
+        this.m_viewsAttr.needsUpdate = true;
+        this.m_uInstances.value = rowCount;
         this.m_instanceTableAttr.needsUpdate = true;
-        // 软光栅用：每实例 RTE 世界矩阵（列主序）
-        for (let i = 0; i < count; i++) {
-            this.m_modelsData.set(models[i].elements, i * 16);
-        }
         this.m_modelsAttr.needsUpdate = true;
 
-        // dispatch 按实际实例数精确派发（computeKernel 节点允许 dispatchSize；
+        // dispatch 按实际行数精确派发（computeKernel 节点允许 dispatchSize；
         // 单维 ≤65535，超出折 y 维，instanceIndex 线性展开等价平铺）
         // 本阶段只派发 reset（清计数/mask/共享队列计数）；main 留给 dispatchMain
         // ——共享 HZB 归约必须插在两者之间（main 读 HZB）
         const per = Math.max(n, M + GpuCutPipeline.COUNTER_HEAD);
-        const wg = Math.ceil((count * per) / 64);
+        const wg = Math.ceil((rowCount * per) / 64);
         const gx = Math.min(wg, 65535);
         const gy = Math.ceil(wg / 65535);
         renderer.compute(this.m_resetKernel, [gx, gy, 1]);
@@ -3528,7 +3732,7 @@ export class GpuCutPipeline {
         // 新一轮主遍从头改写可见簇缓冲：上一轮的后遍结果随之作废（后遍记录已不存在），
         // 后遍光栅 / 后遍硬件段要等本轮的 dispatchPost 重新点亮
         this.hasPostCut = false;
-        const count = Math.min(this.m_activeInstanceCount, this.maxInstances);
+        const count = Math.min(this.m_activeInstanceCount, this.maxInstances * this.viewCount);
         const wgMain = Math.ceil((count * SEED_CAP) / 64);
         const mgy = Math.ceil(wgMain / 65535);
         renderer.compute(this.m_mainKernel, [Math.min(wgMain, 65535), mgy, 1]);
@@ -3550,10 +3754,15 @@ export class GpuCutPipeline {
      * 的光栅派发参数）。后遍剔除之后调用。只给后遍新发射的记录分箱，写进第二套分箱缓冲。
      */
     dispatchPostBinning(renderer: ComputeRenderer): void {
+        // 多视图：钩 v 的 reserve 从 0 重新分配（各视图的组区间独立；单视图幂等）
+        renderer.compute(this.m_resetPostAllocatorKernel);
         renderer.compute(this.m_safeArgsPostKernel);
         renderer.compute(this.m_binCountPostKernel, this.classifyPostArgsAttr);
         renderer.compute(this.m_reservePostKernel);
         renderer.compute(this.m_finalizePostKernel);
+        for (const kernel of this.m_swDispatchPostViewKernels) {
+            renderer.compute(kernel);
+        }
         renderer.compute(this.m_binScatterPostKernel, this.classifyPostArgsAttr);
     }
 
@@ -3650,6 +3859,9 @@ export class GpuCutPipeline {
         renderer.compute(this.m_binCountKernel, this.classifyArgsAttr);
         renderer.compute(this.m_reserveKernel);
         renderer.compute(this.m_finalizeKernel);
+        for (const kernel of this.m_swDispatchViewKernels) {
+            renderer.compute(kernel);
+        }
         renderer.compute(this.m_binScatterKernel, this.classifyArgsAttr);
     }
 

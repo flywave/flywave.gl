@@ -17,7 +17,13 @@ import {
     setNaniteDebugFlags,
     type NaniteWpoDefinition
 } from "@flywave/flywave.gl";
-import { Group, Vector3, type Mesh, type StorageBufferAttribute } from "three/webgpu";
+import {
+    Group,
+    Vector3,
+    type DirectionalLight,
+    type Mesh,
+    type StorageBufferAttribute
+} from "three/webgpu";
 import { cos, float, normalize, select, sin, uint, vec3 } from "three/tsl";
 
 import { createExampleMap, demoTerrain, logExampleInfo } from "../common";
@@ -376,6 +382,45 @@ async function main(): Promise<void> {
         }
     };
     applyShadowBias();
+    // ---- 阴影多视图合批（UE FMultiViewDim）：把引擎 CSM 的级联灯交给 nanite——帧首钩子一次
+    // 合并剔除全部级联，每钩只做本视图的光栅/后遍/绘制；不设置 = 旧版逐视图路径。大气系统
+    // 可能重建 CSM 节点（换灯/换配置），提供者每帧重查持有灯的 shadowNode.lights。
+    // 目前 ?multiview=1 选择启用：三条阴影用例（shadowCut/shadowOcclusion/shadowHzbExact）
+    // 的单视图假设（行=实例、按激活槽伪造金字塔）还没适配多视图，默认保持旧路径全绿。
+    type CsmHolder = { shadow?: { shadowNode?: { lights?: DirectionalLight[] } } };
+    let csmHolder: CsmHolder | null = null;
+    const resolveCsmHolder = (): void => {
+        csmHolder = null;
+        mapView.scene.traverse(((object: CsmHolder) => {
+            const lights = object.shadow?.shadowNode?.lights;
+            if (Array.isArray(lights) && lights.length > 0 && csmHolder === null) {
+                csmHolder = object;
+            }
+        }) as never);
+    };
+    const wireShadowViews = (): void => {
+        if (new URLSearchParams(window.location.search).get("multiview") !== "1") {
+            return; // 选择启用：默认旧版逐视图路径（见上注释）
+        }
+        const sys = (
+            mapView as unknown as {
+                m_naniteSystem?: { setShadowViewsProvider?: (p: unknown) => void };
+            }
+        ).m_naniteSystem;
+        if (!sys?.setShadowViewsProvider) {
+            setTimeout(wireShadowViews, 200);
+            return;
+        }
+        sys.setShadowViewsProvider(() => {
+            const lights = csmHolder?.shadow?.shadowNode?.lights;
+            if (Array.isArray(lights) && lights.length > 0) {
+                return lights;
+            }
+            resolveCsmHolder();
+            return csmHolder?.shadow?.shadowNode?.lights ?? [];
+        });
+    };
+    wireShadowViews();
     // `?shnbias=<米>` / `?shbias=<深度>`：阴影【查找】偏置（three LightShadow.normalBias / bias，
     // 逐级联生效；不传 = 引擎 CSM 的默认值 normalBias 0.02 / bias 0）。Nanite 的叶卡在低太阳角下
     // 斜面自遮挡严重（零/小偏置时整片树冠发暗，三条光栅路径都如此），对拍/观感用 ; / ' 键调档。
