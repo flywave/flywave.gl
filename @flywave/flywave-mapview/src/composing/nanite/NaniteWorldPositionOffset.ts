@@ -93,6 +93,7 @@ export interface NaniteWindSwayParams {
     shapeExponent?: number;
     /** UE WindBranchAdherences.x（原始标量，生效值 = 标量 × 满摆高度）。默认 0.01 */
     adherence?: number;
+
     /** 实例缩放上限（maxExtent 按它保守放大；实例缩放 ≤ 上限才正确）。默认 1 */
     scaleCap?: number;
 }
@@ -167,12 +168,18 @@ export function compileWindSway(
                 max(original.z.sub(float(0.25).mul(fullSwayHeight)), 0.0).div(fullSwayHeight),
                 float(w)
             ).toVar();
-            // 主振荡（:363-366）：vOsc = TrigApproximate(float4(instPos.x/1024 + phase,
-            //                                        instPos.y/1024 + phase·0.8, 0, 0))
-            const instX = instanceTranslation.x.mul(1.0 / 1024);
-            const instY = instanceTranslation.y.mul(1.0 / 1024);
-            const vOscX = trigApproximateScalar(instX.add(uniforms.phase)).toVar();
-            const vOscY = trigApproximateScalar(instY.add(uniforms.phase.mul(0.8))).toVar();
+            // 主振荡（:363-366）：vOsc = TrigApproximate(float4(vInstancePos.x + WindGlobal.x,
+            //                                     vInstancePos.y + WindGlobal.x·0.8, 0, 0))
+            // vInstancePos = TreePosOffset（MaterialTemplate.ush:3026 WSDivideByPow2(TreePos, 1024)——
+            // 源注释："big numbers don't play nice with the trig functions"。UE 世界坐标是公里级所以
+            // 要除；本仓 RTE 坐标是米~百米级，不除（同一公式、同一常数的适用区间修正——
+            // 500 棵树挤在百米内，÷1024 后树间相位差 ≈0.05rad，全场同相 = 实机可见的"整体移动"）
+            const vOscX = trigApproximateScalar(
+                instanceTranslation.x.add(uniforms.phase)
+            ).toVar();
+            const vOscY = trigApproximateScalar(
+                instanceTranslation.y.add(uniforms.phase.mul(0.8))
+            ).toVar();
             // fOsc = vOsc.x + vOsc.y²（:367）；fMove = WindGlobal.y·fOsc + adherence/z（:368-371）
             const fOsc = vOscX.add(vOscY.mul(vOscY)).toVar();
             // fMinMove = adherence / WindGlobal.z = adherence·h（随树高缩放的方向依附底量）
