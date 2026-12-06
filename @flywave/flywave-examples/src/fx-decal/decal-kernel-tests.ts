@@ -11,7 +11,8 @@
  */
 
 import { GeoCoordinates } from "@flywave/flywave.gl";
-import { SKIPPED, type NaniteTestCase, type NaniteTestContext } from "./unit-test-types";
+// 共享测试类型（页内单元测试架；nanite-test 是宿主目录）
+import { SKIPPED, type NaniteTestCase, type NaniteTestContext } from "../nanite-test/unit-test-types";
 
 const decalCoverageCase: NaniteTestCase = {
     name: "decalCoverage: with ?decal=1 the decal layer RTT has nonzero coverage (bounded under half the screen — box culling works), and postEffects.decals.enabled=false zeroes it entirely (restored afterwards)",
@@ -74,11 +75,13 @@ const decalCoverageCase: NaniteTestCase = {
         g.fillStyle = "#40a0ff";
         g.fillRect(0, 0, 4, 4);
 
-        // 探针盒放在【当前相机视轴】命中的表面处（不写死机位——风页/基准页/单树页
-        // 机位各不相同，写死锚点 geo 会被 126m 甩出视轴，全部假零）：
-        //   视轴点 = 相机 ECEF + 前向 ×（相机离地 − 15m）→ 视轴上树冠顶附近的表面点；
-        //   盒心 = 该点 + 8m 高度，纵向半跨 12m（罩住表面 ±（−4~+20m）），
-        //   横向半跨 40m（罩住注视点整棵树冠）。盒测试对深度重建精度的检验不变。
+        // 探针盒沿【当前相机视轴】放置（不写死机位/地表高度——风页/基准页/广场页
+        // 机位与场景高度各不相同，写死会被甩出视轴或埋进地下，全部假零）：
+        //   视轴点 = 相机 ECEF + 前向 ×（相机海拔 × 0.5）；
+        //   盒心海拔 = 相机海拔 × 0.5，纵向半跨 = 相机海拔 × 0.45 → 纵向罩住相机到
+        //   近地面整个区间（视轴上任何可见表面都在盒深度范围内）；
+        //   横向半跨 12m：画面 footprint 半径远大于 12m → 盒只罩住画面中心一小块
+        //   （覆盖 ∈ (0, 半屏)），"盒剔除"才真的有断言内容。
         const projection = mapView.projection as unknown as {
             unprojectPoint(v: { x: number; y: number; z: number }): { lat: number; lng: number };
             unprojectAltitude(v: { x: number; y: number; z: number }): number;
@@ -92,26 +95,23 @@ const decalCoverageCase: NaniteTestCase = {
         const fwdLen = Math.hypot(fwd[0], fwd[1], fwd[2]);
         for (let i = 0; i < 3; i++) fwd[i] /= fwdLen;
         const camAlt = projection.unprojectAltitude({ x: camPos[0], y: camPos[1], z: camPos[2] });
-        const axisDist = Math.max(camAlt - 15, 20);
+        const axisDist = Math.max(camAlt * 0.5, 20);
         const axisPoint = {
             x: camPos[0] + fwd[0] * axisDist,
             y: camPos[1] + fwd[1] * axisDist,
             z: camPos[2] + fwd[2] * axisDist
         };
         const axisGeo = projection.unprojectPoint(axisPoint);
-        const surfAlt = projection.unprojectAltitude(axisPoint);
         const probeDef: Record<string, unknown> = {
-            position: new GeoCoordinates(axisGeo.lat, axisGeo.lng, surfAlt + 8),
+            position: new GeoCoordinates(axisGeo.lat, axisGeo.lng, camAlt * 0.5),
             yaw: 0,
-            // 横向半跨 12m：83m 机位下画面 footprint 半径远大于 12m → 盒只罩住
-            // 画面中心一小块（覆盖 ∈ (0, 半屏)），"盒剔除"才真的有断言内容
-            size: [12, 12, 12],
+            size: [Math.max(camAlt * 0.45, 10), 12, 12],
             texture: c.toDataURL("image/png"),
             tint: 0xffffff,
             opacity: 1,
             emissive: 0,
             fadeStart: 1000,
-            fadeEnd: 4000
+            fadeEnd: 100000
         };
         mapView.addDecal(probeDef);
 

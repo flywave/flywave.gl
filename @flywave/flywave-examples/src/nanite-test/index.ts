@@ -198,10 +198,6 @@ async function main(): Promise<void> {
                         : params.get("aa") === "none"
                           ? "none"
                           : "smaa",
-                // ?decal=1：投影贴花验证（UE deferred decal route A）——
-                // 开启 postEffects.decals 并往地面放一张程序生成的测试贴花，
-                // 验证深度重建（遮挡正确性）与盒投影 UV。
-                decals: { enabled: params.get("decal") === "1" }
             },
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
@@ -295,84 +291,6 @@ async function main(): Promise<void> {
         terrain.enableCameraCollision = false;
         mapView.setElevationSource(terrain);
         terrain.addWebTileDataSource(new ArcGISTileProvider({ minDataLevel: 0, maxDataLevel: 18 }));
-    }
-
-    // `?decal=1`：投影贴花测试——在默认机位的注视点（地面）放一张程序生成的
-    // 高对比测试贴花（数据 URL 纹理，零资产依赖）。与 `?ground=1` 同用：贴花
-    // 应贴在地形/影像表面上；任何前景物体（树干等）遮挡处贴花不显示——深度
-    // 重建遮挡正确性的直接验证。第二张小贴花叠在第一张上方偏移处验证多实例
-    // 与 slot 混合。
-    if (params.get("decal") === "1") {
-        const makeDecalTexture = (): string => {
-            const c = document.createElement("canvas");
-            c.width = 256;
-            c.height = 256;
-            const g = c.getContext("2d")!;
-            g.fillStyle = "#d8d8d8";
-            g.fillRect(0, 0, 256, 256);
-            // 橙色 45° 斜条纹（读朝向/镜像）
-            g.fillStyle = "#ff7f27";
-            for (let i = -256; i < 256; i += 64) {
-                g.save();
-                g.translate(i, 0);
-                g.rotate(Math.PI / 4);
-                g.fillRect(0, -400, 24, 800);
-                g.restore();
-            }
-            // 边框（读盒范围）
-            g.strokeStyle = "#111";
-            g.lineWidth = 10;
-            g.strokeRect(5, 5, 246, 246);
-            // 角标（读 UV 朝向：u→右上? v→左下? 以实际渲染为准）
-            g.fillStyle = "#111";
-            g.fillRect(0, 0, 60, 60);
-            g.fillStyle = "#fff";
-            g.font = "bold 40px monospace";
-            g.fillText("U", 14, 44);
-            return c.toDataURL("image/png");
-        };
-        const decalTarget = {
-            lat: 37.39997834399809,
-            lng: 123.79982434119637,
-            alt: 0
-        };
-        // `?decpos=<dx>,<dy>`：场景系米级偏移（东/北），把贴花挪出林冠到空旷
-        // 地面（默认在注视点 = 林冠正下方，被树冠遮挡不显示 = 遮挡正确性参照）。
-        const decPosRaw = (params.get("decpos") ?? "")
-            .split(",")
-            .map(v => Number.parseFloat(v));
-        if (decPosRaw.length === 2 && decPosRaw.every(v => Number.isFinite(v))) {
-            const [dx, dy] = decPosRaw;
-            decalTarget.lat += dy / 111320;
-            decalTarget.lng += dx / (111320 * Math.cos((37.4 * Math.PI) / 180));
-        }
-        mapView.addDecal({
-            position: new GeoCoordinates(decalTarget.lat, decalTarget.lng, decalTarget.alt),
-            yaw: 0,
-            size: [3, 12, 12],
-            texture: makeDecalTexture(),
-            tint: 0xffffff,
-            opacity: 1,
-            emissive: 0,
-            fadeStart: 1000,
-            fadeEnd: 4000
-        });
-        // 叠放的第二张（黄色 tint、yaw 90°）：验证多 slot 混合与朝向旋钮
-        mapView.addDecal({
-            position: new GeoCoordinates(
-                decalTarget.lat + 0.00006,
-                decalTarget.lng + 0.00006,
-                decalTarget.alt
-            ),
-            yaw: Math.PI / 2,
-            size: [3, 6, 6],
-            texture: makeDecalTexture(),
-            tint: 0xffe066,
-            opacity: 0.85,
-            emissive: 0,
-            fadeStart: 1000,
-            fadeEnd: 4000
-        });
     }
 
     const loader = new NaniteLoader();
