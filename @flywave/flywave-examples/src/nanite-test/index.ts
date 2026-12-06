@@ -131,6 +131,10 @@ async function main(): Promise<void> {
     const params = new URLSearchParams(window.location.search);
     // ?solo=1：单树标定台（机位写死；声明须在 createExampleMap 之前）
     const solo = params.get("solo") === "1";
+    // ?themenanite=1：验证 theme.nanite 接线（主题注入 err5/纯软/阈值64/bias3/遮挡关，
+    // 页面自身的旋钮写入全部让位；系统就绪 1.5s 后再 patchTheme 把 err 改 7 —— 状态栏
+    // 最终应显示 "err 7px · mode software · 阴影 LOD bias 3"，且 sharedCut.occlusionActive=false）
+    const themenanite = params.get("themenanite") === "1";
     /**
      * 用户人工摆定的冠内近景固定机位（2026-12-04，12m 冠层内部视角）：
      * 直接写死【相机世界矩阵】（列主序）——控件滚轮缩放在低帧下与引擎 lookAt
@@ -198,7 +202,18 @@ async function main(): Promise<void> {
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
             // 开关会被这次重置抹掉）
-            enableShadows: params.get("shadows") === "1"
+            enableShadows: params.get("shadows") === "1",
+            // theme.nanite 接线验证（?themenanite=1）：值故意与页面默认（err2.5/混合/bias1）不同，
+            // 状态栏读引擎态，能直接看出主题是否生效
+            nanite: themenanite
+                ? {
+                      errorTargetPx: 5,
+                      rasterizer: "software",
+                      hardwareRasterEdgePx: 64,
+                      shadowLodBias: 3,
+                      occlusion: false
+                  }
+                : undefined
         },
         // 关闭原生 MSAA（配合上面的 SMAA）
         enableNativeWebglAntialias: false,
@@ -317,7 +332,7 @@ async function main(): Promise<void> {
     // （2026-12-04 起为 8）；A/B 与弱机器调档用，0 = 纯软件（大三角形全走软光栅）
     const hwEdgeParam = Number.parseFloat(params.get("hwedge") ?? "");
     const hwEdge = Number.isFinite(hwEdgeParam) ? hwEdgeParam : null;
-    if (params.get("sw") === "1" || hwEdge !== null) {
+    if ((params.get("sw") === "1" || hwEdge !== null) && !themenanite) {
         const applySoftware = (): void => {
             const sys = (
                 mapView as unknown as {
@@ -619,14 +634,16 @@ async function main(): Promise<void> {
             m_backend?: { stats: { instances: number; visible: number; submitted: number } };
         }
     });
-    let errorTargetPx = ERROR_TARGET_FROM_URL;
+    let errorTargetPx = themenanite ? 5 : ERROR_TARGET_FROM_URL;
     // 只在系统首次可用与按键变化时应用——不每帧强刷（否则外部/自动化设值会被覆盖）
     let errorTargetApplied = false;
     const applyErrorTarget = (): void => {
-        if (nanite.m_naniteSystem && !errorTargetApplied) {
-            errorTargetApplied = true;
-            nanite.m_naniteSystem.errorTargetPx = errorTargetPx;
+        // themenanite：误差目标由主题管（页面默认写入会让位，状态栏读主题值）
+        if (themenanite || errorTargetApplied || !nanite.m_naniteSystem) {
+            return;
         }
+        errorTargetApplied = true;
+        nanite.m_naniteSystem.errorTargetPx = errorTargetPx;
     };
     window.addEventListener("keydown", (event) => {
         if (event.key === "[" || event.key === "]") {
@@ -1149,6 +1166,29 @@ async function main(): Promise<void> {
                     console.info(`resolveflat applied to ${n} resolve materials`);
                     return;
                 }
+            }
+        })();
+    }
+
+    // ?themenanite=1 的补丁路径验证：系统就绪后经 themeManager.patchTheme 把误差目标改 7，
+    // 状态栏应从主题注入的 5px 变 7px（patchTheme → changedKeys("nanite") → applyNaniteTheme）
+    if (themenanite) {
+        void (async () => {
+            const wait = (): Promise<void> => new Promise(r => setTimeout(r, 300));
+            for (let i = 0; i < 100; i++) {
+                await wait();
+                const sys = (mapView as unknown as { m_naniteSystem?: { errorTargetPx: number } })
+                    .m_naniteSystem;
+                if (!sys) continue;
+                if (Math.abs(sys.errorTargetPx - 5) > 1e-3) continue; // 等主题注入的 5 落地
+                await wait();
+                (
+                    mapView as unknown as {
+                        m_themeManager: { patchTheme(delta: Record<string, unknown>): void };
+                    }
+                ).m_themeManager.patchTheme({ nanite: { errorTargetPx: 7 } });
+                console.info("[nanite-test] themenanite patch applied (errorTargetPx → 7)");
+                return;
             }
         })();
     }

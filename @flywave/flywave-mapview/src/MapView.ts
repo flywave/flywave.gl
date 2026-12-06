@@ -5,6 +5,7 @@ import {
     type Env,
     type FlatTheme,
     type FontCatalogConfig,
+    type NaniteThemeConfig,
     type PostEffects,
     type TextStyleDefinition,
     type Theme,
@@ -1044,6 +1045,10 @@ export class MapView extends EventDispatcher {
 
     private readonly m_mapAnchors: MapAnchors = new MapAnchors();
     private m_naniteSystem?: NaniteSystem;
+    /** 主题里的 nanite 配置（theme.nanite）：系统惰性创建，创建后立即应用；补丁路径实时应用 */
+    private m_naniteThemeConfig?: NaniteThemeConfig;
+    /** theme.nanite.occlusion（默认 true）：false 时本帧不提供遮挡深度来源 */
+    private m_naniteOcclusionEnabled = true;
 
     private readonly m_maxGeometryHeight: number = 0;
     private readonly m_minGeometryHeight: number = 0;
@@ -4642,6 +4647,44 @@ export class MapView extends EventDispatcher {
      * Renders the current frame.
      */
     /**
+     * Applies `theme.nanite`（{@link NaniteThemeConfig}）到 Nanite 运行时：省略的字段保持
+     * 当前值，整段缺省（undefined）不触碰。主题在渲染器就绪前加载，所以配置先存下来，
+     * 系统惰性创建后立即应用（{@link updateNaniteInstances}）；之后每次主题补丁实时应用。
+     */
+    applyNaniteTheme(config?: NaniteThemeConfig | null): void {
+        this.m_naniteThemeConfig = config ?? undefined;
+        // 遮挡开关独立于其余字段：每帧的 setOcclusionSource 都要吃到
+        this.m_naniteOcclusionEnabled = config?.occlusion !== false;
+        this.applyNaniteConfigToSystem();
+    }
+
+    private applyNaniteConfigToSystem(): void {
+        const config = this.m_naniteThemeConfig;
+        const system = this.m_naniteSystem;
+        if (!system || !config) {
+            return;
+        }
+        if (config.errorTargetPx !== undefined) {
+            system.errorTargetPx = config.errorTargetPx;
+        }
+        if (config.rasterizer !== undefined) {
+            system.rasterizer = config.rasterizer;
+        }
+        if (config.hardwareRasterEdgePx !== undefined) {
+            system.hardwareRasterEdgePx = config.hardwareRasterEdgePx;
+        }
+        if (config.shadowLodBias !== undefined) {
+            system.shadowLodBias = config.shadowLodBias;
+        }
+        if (config.pageByteBudget !== undefined) {
+            system.pageByteBudget = config.pageByteBudget;
+        }
+        if (config.pageBudgetPerFrame !== undefined) {
+            system.pageBudgetPerFrame = config.pageBudgetPerFrame;
+        }
+    }
+
+    /**
      * Runs the Nanite cut/streaming pass for this frame. Instances are collected
      * from the scene graph (`isNaniteMesh`); the system/renderer pair is created
      * lazily once the WebGPU renderer exists.
@@ -4653,6 +4696,8 @@ export class MapView extends EventDispatcher {
         if (!this.m_naniteSystem) {
             this.m_naniteSystem = new NaniteSystem(this.m_renderer as WebGPURenderer);
             this.m_naniteSystem.attachBackend(new NaniteRenderer());
+            // 主题（theme.nanite）可能在系统创建前就已加载：创建后立即落盘
+            this.applyNaniteConfigToSystem();
         }
         const instances: NaniteMesh[] = [];
         this.m_scene.traverse(object => {
@@ -4664,7 +4709,7 @@ export class MapView extends EventDispatcher {
         const depthTexture = viewRenderManager?.getDepthTexture?.() ?? null;
         const renderCamera = viewRenderManager?.renderCamera;
         this.m_naniteSystem.setOcclusionSource(
-            depthTexture && renderCamera
+            this.m_naniteOcclusionEnabled && depthTexture && renderCamera
                 ? { depthTexture, projection: renderCamera.projectionMatrix }
                 : null
         );

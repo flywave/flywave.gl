@@ -57,6 +57,13 @@ export interface Theme {
     enableShadows?: boolean;
 
     /**
+     * Nanite runtime configuration (UE 5.8.4 Nanite 的对应旋钮). Omitted entries keep
+     * the engine defaults; applied by `MapView` whenever the theme (or a theme patch)
+     * carries this section.
+     */
+    nanite?: NaniteThemeConfig;
+
+    /**
      * Color to be used as a clear background - no map objects.
      * @format color-hex
      */
@@ -1624,4 +1631,60 @@ export interface EquirectangularEnvironmentMapDefinition {
      * @default false
      */
     preload?: boolean;
+}
+
+/**
+ * Nanite runtime configuration（UE 5.8.4 Nanite 旋钮的主题入口，NaniteSystem 消费）。
+ * 省略的字段保持引擎默认；`MapView` 在主题加载与每次主题补丁时应用本段。
+ */
+export interface NaniteThemeConfig {
+    /**
+     * 屏幕误差目标（像素）= UE r.Nanite.MaxPixelsPerEdge：调大可显著降低绘制三角形数。
+     *
+     * @default 1
+     */
+    errorTargetPx?: number;
+
+    /**
+     * 光栅化路径：`"hardware"`（默认，硬件段直画场景）或 `"software"`
+     * （软件可见性缓冲路径；配合 hardwareRasterEdgePx 组成混合/纯软两档）。
+     */
+    rasterizer?: "hardware" | "software";
+
+    /**
+     * 软件路径下的硬件路由阈值（像素，三角形最长投影边，UE
+     * r.Nanite.MinPixelsPerEdgeHW = 32）：超阈值/碰裁剪面的簇改走硬件段；
+     * ≤ 0 = 纯软件（任何簇都不按大小走硬件）。
+     */
+    hardwareRasterEdgePx?: number;
+
+    /**
+     * 阴影视图 LOD bias = UE r.Shadow.NaniteLODBias（默认 1）：>0 降低阴影细节换取性能。
+     *
+     * @default 1
+     */
+    shadowLodBias?: number;
+
+    /**
+     * 全部资产的活顶点内存预算（字节；position+normal+uv ≈ 32B/顶点）。超出时
+     * 当前视锥外的整资产按最近最少使用淘汰。0 = 不限（默认，无淘汰）。
+     *
+     * @default 0
+     */
+    pageByteBudget?: number;
+
+    /**
+     * 每帧页解码预算（页数；流式限流）。0 = 不限。
+     *
+     * @default 0
+     */
+    pageBudgetPerFrame?: number;
+
+    /**
+     * HZB 遮挡剔除（上一帧深度金字塔，UE r.Nanite.OcclusionCulling）：默认开启；
+     * `false` 整体关闭（A/B 对拍与诊断用）。
+     *
+     * @default true
+     */
+    occlusion?: boolean;
 }

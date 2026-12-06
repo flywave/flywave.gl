@@ -3,7 +3,7 @@
 // @ts-nocheck
 // (TSL node types are intentionally loose — same convention as the other nanite files.)
 
-import { float, materialReference, mat3, select, unpackNormal, vec3 } from "three/tsl";
+import { dot, float, materialReference, mat3, select, unpackNormal, vec3 } from "three/tsl";
 import {
     RGFormat,
     RED_GREEN_RGTC2_Format,

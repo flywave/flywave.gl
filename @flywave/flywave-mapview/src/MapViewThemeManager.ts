@@ -141,6 +141,9 @@ export class MapViewThemeManager {
         if (changedKeys.has("lensFlare")) {
             environment.updateLensFlare(this.m_theme.lensFlare);
         }
+        if (changedKeys.has("nanite")) {
+            this.m_mapView.applyNaniteTheme(this.m_theme.nanite);
+        }
 
         this.m_mapView.update();
     }
@@ -216,6 +219,12 @@ export class MapViewThemeManager {
         if (theme.lensFlare !== undefined) {
             this.m_theme.lensFlare = theme.lensFlare;
             environment.updateLensFlare(theme.lensFlare);
+        }
+
+        // Nanite runtime configuration（省略字段保持引擎默认；未提供整段时不触碰）。
+        if (theme.nanite !== undefined) {
+            this.m_theme.nanite = theme.nanite;
+            this.m_mapView.applyNaniteTheme(theme.nanite);
         }
 
         // Images and environment map.
