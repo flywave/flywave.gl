@@ -630,7 +630,21 @@ export class ViewRenderManager implements IViewRenderManager {
                 : Math.min(0.1, (now - this.m_aeLastAdaptAt) / 1000);
         this.m_aeLastAdaptAt = now;
 
-        if (this.m_aeReadbackInFlight === false && now - this.m_aeLastReadbackAt > 250) {
+        // 首次启用 / 图谱重建后，RTT 纹理要等第一次 RenderTargetNode.updateBefore 落地才有
+        // GPU 侧描述符（backend.get(texture).textureDescriptorGPU）；提前读回会在
+        // copyTextureToBuffer 里抛 "reading 'format'"，白白吃掉一次 250ms 节拍并打出
+        // "adaptation paused" 的误导警告（重试本会自愈）。就绪前直接跳过本拍。
+        const aeTexture =
+            lumNode != null && lumNode.renderTarget != null
+                ? lumNode.renderTarget.textures[0]
+                : null;
+        const aeTextureReady =
+            aeTexture != null &&
+            (this.renderer as unknown as {
+                backend?: { get(texture: unknown): { textureDescriptorGPU?: object } };
+            }).backend?.get(aeTexture)?.textureDescriptorGPU != null;
+
+        if (aeTextureReady && this.m_aeReadbackInFlight === false && now - this.m_aeLastReadbackAt > 250) {
             this.m_aeLastReadbackAt = now;
             this.m_aeReadbackInFlight = true;
             void this.renderer
