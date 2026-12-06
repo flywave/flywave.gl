@@ -445,7 +445,7 @@ export const NANITE_MIN_PIXELS_PER_EDGE_HW = 32;
  *                  UE 是行向量约定，它的 LocalToWorld[0]（局部 X 轴的世界像）乘 WorldToClip 得到的 float4
  *                  正是这里的 col0 —— UE 说的『第 r 行』= three 的『第 r 列』
  */
-const INSTANCE_STRIDE = 61;
+const INSTANCE_STRIDE = 62;
 const INSTANCE_K = 0;
 const INSTANCE_TARGET = 1;
 const INSTANCE_LOADED_PAGES = 2;
@@ -466,6 +466,38 @@ const INSTANCE_WPO_LIMIT_SQ = 41;
  * 割管线按槽记住每个实例上一次运行时的 uvp；没有历史的实例取本帧的。
  */
 const INSTANCE_PREV_UVP = 45;
+/**
+ * 行所属视图在 views 表（GetNaniteView）里的下标（float 存整数值）。UE 多视图剔除里 ViewId
+ * 贯穿候选队列与可见簇记录（NaniteInstanceCulling.usf:322-327 视图循环、FVisibleCluster.ViewId）；
+ * 主视图所有行指到 views 行 0，阴影多视图（合批）每行指到自己的级联。
+ */
+const INSTANCE_VIEWID = 61;
+
+/**
+ * views 表（管线内小 storage）：每视图一份剔除参数，≙ UE GetNaniteView(ViewId) 读的 FNaniteView
+ * 剔除字段。此前这些值在割内核里是共享 uniform（每管线同一视图）；多视图合批时同一次派发里
+ * 每行视图不同，参数必须逐行可读。
+ */
+const VIEW_STRIDE = 16;
+const VIEW_CLIP_A = 0;
+const VIEW_CLIP_B = 1;
+const VIEW_NEAR = 2;
+const VIEW_ORTHO = 3;
+const VIEW_NEAR_CLIP = 4;
+/** 视前方向（相机 -Z），3 连 float（VIEW_FWD..VIEW_FWD+2） */
+const VIEW_FWD = 5;
+/** 该视图 HZB 槽在合并金字塔缓冲里的起始 float 下标（主视图 = 激活槽；阴影视图 = 级联槽） */
+const VIEW_HZB_OFFSET = 8;
+/** 该视图 HZB 金字塔建成时的深度约定（clip.z = A·w + B；主遍上一帧遮挡判定用） */
+const VIEW_HZB_DEPTH_A = 9;
+const VIEW_HZB_DEPTH_B = 10;
+/** 该视图 HZB 深度来源是否正交投影 */
+const VIEW_HZB_ORTHO = 11;
+/**
+ * 每管线视图上限。本引擎的阴影视图 = CSM 级联（≤4）；UE 上限是
+ * NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS = 1<<12（NaniteDefinitions.h:76），远超本仓场景。
+ */
+const MAX_CULL_VIEWS = 8;
 
 /**
  * 层1种子并行遍历（UE HierarchyTraversal 的工作分食粒度）：每实例 SEED_CAP 个线程，
@@ -1374,6 +1406,10 @@ export class GpuCutPipeline {
     private readonly m_instanceData: Float32Array;
     private readonly m_instanceTableAttr: StorageBufferAttribute;
     private readonly m_instanceTable: StorageNode;
+    /** views 表（GetNaniteView）：每视图剔除参数（VIEW_STRIDE floats/视图），prepareInstances 全量重写 */
+    private readonly m_viewsData: Float32Array;
+    private readonly m_viewsAttr: StorageBufferAttribute;
+    private readonly m_views: StorageNode;
     /** 每实例 RTE 世界矩阵（列主序 16 floats）：软光栅在 compute 里变换簇顶点 */
     private readonly m_modelsData: Float32Array;
     private readonly m_modelsAttr: StorageBufferAttribute;
@@ -1778,6 +1814,11 @@ export class GpuCutPipeline {
         this.m_instanceData = new Float32Array(INSTANCE_STRIDE * maxInst);
         this.m_instanceTableAttr = new StorageBufferAttribute(this.m_instanceData as unknown as number, 1);
         this.m_instanceTable = storage(this.m_instanceTableAttr, 'float', INSTANCE_STRIDE * maxInst);
+        // views 表（GetNaniteView）：每视图剔除参数；主视图恒 1 行（所有行 VIEWID=0），
+        // 阴影多视图合批时 prepareInstances 按视图填多行
+        this.m_viewsData = new Float32Array(VIEW_STRIDE * MAX_CULL_VIEWS);
+        this.m_viewsAttr = new StorageBufferAttribute(this.m_viewsData as unknown as number, 1);
+        this.m_views = storage(this.m_viewsAttr, 'float', VIEW_STRIDE * MAX_CULL_VIEWS);
         // 每实例世界矩阵：软光栅在 compute 里把簇顶点变换到 RTE 世界
         this.m_modelsData = new Float32Array(16 * maxInst);
         this.m_modelsAttr = new StorageBufferAttribute(this.m_modelsData as unknown as number, 1);
@@ -1938,9 +1979,16 @@ export class GpuCutPipeline {
             .mul(vec4(centerLocal, 1.0))
             .xyz.toVar();
         const radius = radiusLocal.mul(this.instField(instBase, INSTANCE_MAXSCALE)).toVar();
-        const near = this.m_uNear;
+        // 本行视图的近裁剪距离与视前方向（views 表；多视图合批时逐行不同）
+        const vid = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
+        const near = this.viewField(vid, VIEW_NEAR).toVar();
+        const forward = vec3(
+            this.viewField(vid, VIEW_FWD),
+            this.viewField(vid, VIEW_FWD + 1),
+            this.viewField(vid, VIEW_FWD + 2)
+        ).toVar();
         const distToClusterSq = dot(center, center).toVar(); // 相机在原点
-        const z = dot(this.m_uViewForward, center).toVar();
+        const z = dot(forward, center).toVar();
         const x = sqrt(max(distToClusterSq.sub(z.mul(z)), 0.0)).toVar();
         const distToTSq = distToClusterSq.sub(radius.mul(radius)).toVar();
         const distToT = sqrt(max(distToTSq, 0.0)).toVar();
@@ -1974,7 +2022,7 @@ export class GpuCutPipeline {
         const minZ = max(z.sub(radius), near).toVar();
         const perspective = select(z.add(radius).greaterThan(near), minZ.mul(ty), 0.0);
         // 正交（NaniteView.ViewToClip[3][3] >= 1）：float2(1, 1)
-        return select(this.m_uOrtho.greaterThan(0.5), 1.0, perspective);
+        return select(this.viewField(vid, VIEW_ORTHO).greaterThan(0.5), 1.0, perspective);
     }
 
     /**
@@ -2209,12 +2257,22 @@ export class GpuCutPipeline {
         uvpRows: Node[],
         prevUvpRows: Node[] | null,
         hz: HzbReader,
-        expand: Node | null = null
+        expand: Node | null = null,
+        viewId: Node | null = null
     ): { visible: Node; crossesNear: Node; crossesFar: Node; occluded: Node } {
         // UE Bounds.BoxExtent += LocalWPOExtent，只在 WPO 启用时（NaniteClusterCulling.usf:459-465）：
         // 本仓的剔除包围体是 LOD 球的外接立方体，各轴加同一个最大分量（保守包含逐轴外扩的盒）
         const half = (expand ? vec3(radius).add(expand) : vec3(radius)).toVar();
         const flag = (b: Node): Node => select(b, uint(1), uint(0));
+        // 本行视图的剔除参数（views 表，GetNaniteView）：多视图合批时同一次派发里逐行视图不同
+        const vid = (viewId ?? uint(0)).toVar();
+        const vClipA = this.viewField(vid, VIEW_CLIP_A).toVar();
+        const vClipB = this.viewField(vid, VIEW_CLIP_B).toVar();
+        const vNearClip = this.viewField(vid, VIEW_NEAR_CLIP).toVar();
+        const vOrtho = this.viewField(vid, VIEW_ORTHO).toVar();
+        const vPrevA = this.viewField(vid, VIEW_HZB_DEPTH_A).toVar();
+        const vPrevB = this.viewField(vid, VIEW_HZB_DEPTH_B).toVar();
+        const vPrevOrtho = this.viewField(vid, VIEW_HZB_ORTHO).toVar();
         // ---- Frustum()：当前帧 ----
         const rectMin = vec3(0.0).toVar();
         const rectMax = vec3(0.0).toVar();
@@ -2222,11 +2280,11 @@ export class GpuCutPipeline {
         const visible = uint(0).toVar();
         const crossesNear = uint(0).toVar();
         const crossesFar = uint(0).toVar();
-        If(this.useOrthoCull(), () => {
-            const cull = this.boxCullFrustumOrtho(center, half, uvpRows, this.m_uNearClip, false);
+        If(vOrtho.greaterThan(0.5).or(vNearClip.lessThan(0.5)), () => {
+            const cull = this.boxCullFrustumOrtho(center, half, uvpRows, vNearClip, false);
             // 盒最近点的视轴距离：clip.z = clipA·W + clipB ⟹ W = (clip.z − clipB) / clipA，取 z 两端点里 W 小的
-            const w0 = cull.rectMin.z.sub(this.m_uClipB).div(this.m_uClipA);
-            const w1 = cull.rectMax.z.sub(this.m_uClipB).div(this.m_uClipA);
+            const w0 = cull.rectMin.z.sub(vClipB).div(vClipA);
+            const w1 = cull.rectMax.z.sub(vClipB).div(vClipA);
             nearDistance.assign(min(w0, w1));
             rectMin.assign(cull.rectMin);
             rectMax.assign(cull.rectMax);
@@ -2238,8 +2296,8 @@ export class GpuCutPipeline {
                 center,
                 half,
                 uvpRows,
-                this.m_uClipA,
-                this.m_uClipB,
+                vClipA,
+                vClipB,
                 false
             );
             nearDistance.assign(cull.minW);
@@ -2263,36 +2321,34 @@ export class GpuCutPipeline {
         If(visible.equal(uint(1)).and(this.m_shared.uOcclusion.greaterThan(0.5)), () => {
             if (prevUvpRows) {
                 // 主遍：上一帧视图。bPrevIsOrtho = IsOrthoProjection(NaniteView.PrevViewToClip)；
-                // 分派同 BoxCullFrustum：bIsOrtho || !bNearClip
-                const prevClipA = this.m_shared.uDepthA.negate();
-                const prevClipB = this.m_shared.uDepthB;
+                // 分派同 BoxCullFrustum：bIsOrtho || !bNearClip。深度约定取本行视图 HZB 槽建成时的值
+                // （views 表；旧实现读激活槽的共享 uniform——多视图下激活槽只对应一个级联）
+                const prevClipA = vPrevA.negate();
+                const prevClipB = vPrevB;
                 const pMin = vec3(0.0).toVar();
                 const pMax = vec3(0.0).toVar();
                 const pNear = float(0.0).toVar();
                 const pVisible = uint(0).toVar();
                 const pCrossesNear = uint(0).toVar();
-                If(
-                    this.m_shared.uOrthoDepth.greaterThan(0.5).or(this.m_uNearClip.lessThan(0.5)),
-                    () => {
-                        const cull = this.boxCullFrustumOrtho(
-                            center,
-                            half,
-                            prevUvpRows,
-                            this.m_uNearClip,
-                            true
-                        );
-                        pNear.assign(
-                            min(
-                                cull.rectMin.z.sub(prevClipB).div(prevClipA),
-                                cull.rectMax.z.sub(prevClipB).div(prevClipA)
-                            )
-                        );
-                        pMin.assign(cull.rectMin);
-                        pMax.assign(cull.rectMax);
-                        pVisible.assign(flag(cull.visible));
-                        pCrossesNear.assign(flag(cull.crossesNear));
-                    }
-                ).Else(() => {
+                If(vPrevOrtho.greaterThan(0.5).or(vNearClip.lessThan(0.5)), () => {
+                    const cull = this.boxCullFrustumOrtho(
+                        center,
+                        half,
+                        prevUvpRows,
+                        vNearClip,
+                        true
+                    );
+                    pNear.assign(
+                        min(
+                            cull.rectMin.z.sub(prevClipB).div(prevClipA),
+                            cull.rectMax.z.sub(prevClipB).div(prevClipA)
+                        )
+                    );
+                    pMin.assign(cull.rectMin);
+                    pMax.assign(cull.rectMax);
+                    pVisible.assign(flag(cull.visible));
+                    pCrossesNear.assign(flag(cull.crossesNear));
+                }).Else(() => {
                     const cull = this.boxCullFrustum(
                         center,
                         half,
@@ -2326,15 +2382,14 @@ export class GpuCutPipeline {
         };
     }
 
-    /** UE BoxCullFrustum 的分派条件：bIsOrtho || !bNearClip（NaniteHZBCull.ush:550） */
-    private useOrthoCull(): Node {
-        return this.m_uOrtho.greaterThan(0.5).or(this.m_uNearClip.lessThan(0.5)).toVar();
-    }
-
-
     /** 实例表读取：instBase 为该实例在表中的首下标节点，offset 为字段偏移（float 下标） */
     private instanceField(instBase: Node, offset: number): Node {
         return this.m_instanceTable.element(instBase.add(uint(offset)));
+    }
+
+    /** views 表读取（GetNaniteView）：viewId 为该行的视图号节点，offset 为字段偏移 */
+    private viewField(viewId: Node, offset: number): Node {
+        return this.m_views.element(viewId.mul(uint(VIEW_STRIDE)).add(uint(offset)));
     }
 
     /**
@@ -2425,6 +2480,8 @@ export class GpuCutPipeline {
         const stackBase = v.stackBase;
         // 实例号 = 实例表下标 / 步长（可见簇记录打包用）
         const inst = instBase.div(uint(INSTANCE_STRIDE));
+        // 本行所属视图（GetNaniteView）：views 表行号，cullBounds / 发射记录共用
+        const viewId = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
                     /**
                      * 发射一个割叶簇 —— UE ProcessCluster（NaniteClusterCulling.usf:722-965）：
                      *   Frustum + HZB（cullBounds；bNeedsClipping = 碰近/远平面）
@@ -2440,13 +2497,14 @@ export class GpuCutPipeline {
                         // （包含真实包围盒，保守）
                         const lod = this.sphereAt(c.mul(uint(4)));
                         const cull = this.cullBounds(
-                        lod.center,
-                        lod.radius,
-                        uvpRows,
-                        v.prevUvpRows,
-                        v.hz,
-                        wpoExpand
-                    );
+                            lod.center,
+                            lod.radius,
+                            uvpRows,
+                            v.prevUvpRows,
+                            v.hz,
+                            wpoExpand,
+                            viewId
+                        );
                         atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.inCut));
                         If(cull.visible, () => {
                             atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.frustumVisible));
@@ -2575,7 +2633,8 @@ export class GpuCutPipeline {
                                             uvpRows,
                                             v.prevUvpRows,
                                             v.hz,
-                                            wpoExpand
+                                            wpoExpand,
+                                            viewId
                                         );
                                         If(node.visible, () => {
                                         If(node.occluded, () => {
@@ -3156,6 +3215,9 @@ export class GpuCutPipeline {
                     .add(inst.mul(uint(this.m_counterStride)))
                     .add(j.mul(uint(SUBSTACK)));
                 const sp = uint(0).toVar();
+                // 本行视图的 HZB 槽基址（views 表；主视图恒槽 0，阴影多视图按行取各自级联槽）
+                const rowViewId = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
+                const hzBase = this.viewField(rowViewId, VIEW_HZB_OFFSET).toVar();
                 // 节点访问门（页可用性 → LOD → 发射 / 节点级 Frustum+HZB → 下推）：主遍用上一帧 HZB，
                 // 被遮挡的节点记入被遮挡候选
                 const visitNode = this.buildVisitor({
@@ -3167,7 +3229,7 @@ export class GpuCutPipeline {
                     maskBase,
                     stackBase,
                     sp,
-                    hz: this.m_shared.hzAccessor(),
+                    hz: index => this.m_shared.hzb.element(hzBase.add(uint(index))),
                     onOccluded: recordOccluded,
                     wpo: this.wpoSwitch(instBase)
                 });
@@ -3360,6 +3422,22 @@ export class GpuCutPipeline {
         // A = −e[10]，B = e[14]，e = 剔除相机投影矩阵
         this.m_uClipA.value = -camera.projectionMatrix.elements[10];
         this.m_uClipB.value = camera.projectionMatrix.elements[14];
+        // views 表行 0 = 本视图（主视图单视图：全部行 VIEWID=0）。行内 HZB 槽偏移取共享资源的
+        // 当前激活槽（OCCLUSION_FROM_ACTIVE_SLOT 时宿主已激活），与旧 uHzbOffset uniform 同源
+        const viewsRow = this.m_viewsData;
+        viewsRow[VIEW_CLIP_A] = this.m_uClipA.value;
+        viewsRow[VIEW_CLIP_B] = this.m_uClipB.value;
+        viewsRow[VIEW_NEAR] = this.m_uNear.value;
+        viewsRow[VIEW_ORTHO] = this.m_uOrtho.value;
+        viewsRow[VIEW_NEAR_CLIP] = this.m_uNearClip.value;
+        viewsRow[VIEW_FWD] = this.m_uViewForward.value.x;
+        viewsRow[VIEW_FWD + 1] = this.m_uViewForward.value.y;
+        viewsRow[VIEW_FWD + 2] = this.m_uViewForward.value.z;
+        viewsRow[VIEW_HZB_OFFSET] = this.m_shared.uHzbOffset.value;
+        viewsRow[VIEW_HZB_DEPTH_A] = this.m_shared.uDepthA.value;
+        viewsRow[VIEW_HZB_DEPTH_B] = this.m_shared.uDepthB.value;
+        viewsRow[VIEW_HZB_ORTHO] = this.m_shared.uOrthoDepth.value;
+        this.m_viewsAttr.needsUpdate = true;
         this.m_lastViewParams = {
             viewForward: [-cw[8], -cw[9], -cw[10]],
             near: this.m_uNear.value,
@@ -3378,6 +3456,8 @@ export class GpuCutPipeline {
             const base = i * INSTANCE_STRIDE;
             // ViewToPixels：不乘实例缩放——UE 公式里的半径 / 误差 / 边长各自乘缩放分量
             data[base + INSTANCE_K] = k;
+            // 主视图单视图：全部行指 views 表行 0（多视图合批时按行填所属视图）
+            data[base + INSTANCE_VIEWID] = 0;
             data[base + INSTANCE_TARGET] = this.m_errorTargetPx;
             data[base + INSTANCE_LOADED_PAGES] = this.loadedPages;
             data[base + INSTANCE_MAXSCALE] = Math.max(sx, sy, sz); // NonUniformScale.w
@@ -3529,6 +3609,13 @@ export class GpuCutPipeline {
                     );
                 }
                 const maskBase = inst.mul(uint(n));
+                // 帧中金字塔：阴影视图（postInPlace）与主遍同址——按行取各自级联槽；主视图是独立
+                // 缓冲（hzPostAccessor，深度约定为共享 uniform——主视图单视图）
+                const postRowViewId = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
+                const postHzBase = this.viewField(postRowViewId, VIEW_HZB_OFFSET).toVar();
+                const postHz: HzbReader = this.m_shared.postInPlace
+                    ? index => this.m_shared.hzb.element(postHzBase.add(uint(index)))
+                    : this.m_shared.hzPostAccessor();
                 const visitNode = this.buildVisitor({
                     instBase,
                     k,
@@ -3538,7 +3625,7 @@ export class GpuCutPipeline {
                     maskBase,
                     stackBase,
                     sp,
-                    hz: this.m_shared.hzPostAccessor(),
+                    hz: postHz,
                     onOccluded: null,
                     wpo: this.wpoSwitch(instBase)
                 });
