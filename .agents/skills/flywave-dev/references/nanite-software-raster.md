@@ -635,3 +635,26 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
 - 坑：被 WPO 图多次消费的节点要 `.toVar()`；测试里移动 NaniteMesh 的 `position` 在父节点（锚点）坐标系，
   世界位移要用 `parent.worldToLocal`；实例按距离重排会改变表下标（奇偶类钩子按重排后的下标判定）；
   `cameraProjectionMatrix` 在 `NaniteSoftwareRaster` 里原本没导入。
+
+### SpeedTree 风通道切片（2026-12-06 A1~A3 落地；A4 待做）
+
+- 通道格式（8 f32/顶点 = UE 导入表逐行核过，SpeedTreeImportFactory.cpp:2742-2776）：
+  `[枝权重(UV2.x), 枝方向打包(UV2.y), 锚xyz(UV4.y/UV5.xy), 叶缩放(UV6.x), 生长向打包(UV6.y), 涟漪向打包(UV7.x)]`。
+  glb.ts 按 TEXCOORD_2 有无判整资产走风通道（缺通道补零）；nanite.ts 合并段任一段有→合并段全有。
+- 量化分页 24B/顶点：权重/叶缩放 u8、锚点 u16×3（簇局部 min+scale）、**三个打包方向 f32 UE 原值**
+  （shader 端 UnpackNormalFromFloat 逐字保留零偏差——u8 直存打包值会把 dz 键 0.0625 的精度炸没）。
+  meta.hasWind；NaniteResource.wind() 镜像 8 f32（池同布局），随页解码 addUpdateRange ×8。
+- 全层预设 `compileSpeedTreeWind`（NaniteWorldPositionOffset.ts）+ 移植函数 `NaniteSpeedTreeWind.ts`
+  （UnpackNormalFromFloat/TrigApproximate/Oscillate/Turbulence/Twitch/RotationMatrix/SimpleBranchWind/
+  DirectionalBranchWindFrondStyle/BranchWind/LeafRipple/LeafTumble/LeafWind 全函数；旋转矩阵用三行
+  vec3 dot 组合，不碰 TSL mat3 元素序）。调度 = MaterialTemplate:2863-3030：叶层（leafScale>0 数据
+  驱动几何门控，GLB 链无 .srt GeometryType 标注）→ 枝层（全部几何）→ 全局（preserveShape 作用于
+  层叠后位置，fLength 取入口长度）。C++ DAG 侧 serializeSections 风块在 c609ebf4（hasWind 旗标逐位对账过）。
+- STData 旋钮默认 = UE 构造器默认（SpeedTreeWind.cpp SParams/SBranchWindLevel/SWindGroup）：
+  曲线距离/依附/whip 全 0 = 枝叶层静止；**UE 的运动值来自 .srt 资产，宿主旋钮是它的对应物**——
+  禁止自创"典型值"。频率默认 0 → 振荡时间静止（常频率下 time×频率 等价 UE 逐帧积分）。
+- 三处求值点（软光栅内核/阴影遍/硬件顶点段）经 `NaniteWpoVertex.windA/windB/instanceLinear` 供给；
+  hasWind 资产 applyWindSwayIfPresent 自动编全层预设。**回归坑**：类字段初始化按声明序——
+  m_speedTreeUniforms 引用的 uWind* uniform 必须声明在它之前（实机 vec4 Invalid parameter 四连）。
+- **A4 待做**：烘带通道的测试 GLB（TEXCOORD_2/4/5/6/7）→ 全层动画对账用例（f64 CPU 孪生逐层
+  比对 Global/Branch/Leaf 位移）。
