@@ -39,6 +39,7 @@ import {
     cameraViewMatrix,
     clamp,
     depth,
+    dot,
     float,
     floor,
     Fn,
@@ -1161,9 +1162,14 @@ export class ViewRenderManager implements IViewRenderManager {
         // The tap is referenced neutrally (adds back its own zero) so the
         // visible chain is unchanged; the RT renders every frame and is read
         // back on a 250 ms throttle in render().
+        // 亮度 Fn 必须捕获【挂中性 tap 之前】的链：Fn 体在 shader 构建期才求值，闭包看到的是
+        // 变量的最终值——若用 outputNode（已含下面的 tap），RTT 的写 pass 会采样它自己的目标
+        // 纹理（同一 render pass 内 RenderAttachment+TextureBinding，WebGPU 非法，每帧
+        // GPUValidationError 洪水、renderContext 整帧作废）。
+        const preTapOutput = outputNode;
         this.autoExposureLumNode = renderTargetRTT(
             Fn(() => {
-                const c = outputNode.rgb;
+                const c = preTapOutput.rgb;
                 // UE CalculateEyeAdaptationLuminance: max(dot(color, weights), min)
                 const lum = max(dot(c, vec3(0.2126, 0.7152, 0.0722)), 1e-4);
                 return vec4(float(lum), float(lum), float(lum), float(1));
