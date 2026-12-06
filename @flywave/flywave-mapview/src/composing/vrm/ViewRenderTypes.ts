@@ -70,6 +70,70 @@ export interface IFogLightConfig {
     density: number;
 }
 
+/**
+ * One projected decal (UE-style deferred decal, route A: color/emissive
+ * sticker). Plain data — registered at runtime via `mapView.addDecal`;
+ * add/remove/move only touch uniform slots and never rebuild the node
+ * graph. To move a decal, update `position`/`yaw` and call `addDecal`
+ * again. Capacity grows in bands (4/8/12/14, max 14 — WebGPU's per-stage
+ * sampled-texture limit): only a band crossing rebuilds the graph, decals
+ * beyond 14 are ignored.
+ */
+export interface IDecalDef {
+    /** Geographic position of the decal box CENTER (projected on add). */
+    position: GeoCoordinates;
+    /**
+     * Orientation of the decal pattern on the surface: rotation around the
+     * world-up axis (radians, CCW seen from above). The projection axis
+     * always points straight down (world -Z), so ground/terrain decals are
+     * the natural placement; walls need a route-B normal-projected variant.
+     */
+    yaw?: number;
+    /**
+     * Box half-extents in meters, UE decal-component convention: [x = along
+     * the projection axis (vertical, the box depth), y = across (texture V),
+     * z = across (texture U)]. The projection-axis half-extent must cover
+     * the surface relief inside the decal (terrain: >= local height
+     * amplitude); the box fade kills the outer ~12% of that range (UE
+     * DeferredDecal.usf:185), so pad accordingly.
+     */
+    size: [number, number, number];
+    /** Texture URL (http/data/relative through the MapView uriResolver). */
+    texture: string;
+    /** Tint color multiplier, 0xRRGGBB. @default 0xffffff */
+    tint?: number;
+    /** Emissive strength (adds tinted-free texture color). @default 0 */
+    emissive?: number;
+    /** Base opacity 0-1. @default 1 */
+    opacity?: number;
+    /**
+     * View-distance fade in meters: the decal starts fading out at
+     * `fadeStart` and is fully gone at `fadeEnd` (default 1000 / 4000).
+     */
+    fadeStart?: number;
+    fadeEnd?: number;
+}
+
+export interface IDecalsConfig {
+    enabled: boolean;
+}
+
+/**
+ * The decal box's world-frame placement, computed by the caller (MapView)
+ * through the active projection: on a globe projection "down" is the local
+ * ellipsoid normal direction, not world -Z, so the box axes must come from
+ * the surface normal at the position (Projection.surfaceNormal), not from
+ * hardcoded world axes.
+ */
+export interface IDecalWorldFrame {
+    /** Projected box-center position in the world frame. */
+    position: THREE.Vector3;
+    /** Unit box axes in the world frame (projection direction = X). */
+    axisX: THREE.Vector3;
+    axisY: THREE.Vector3;
+    axisZ: THREE.Vector3;
+}
+
 export interface IOutlineConfig {
     enabled: boolean;
     thickness: number;
@@ -283,6 +347,7 @@ export interface IViewRenderConfig {
     sepia: ISepiaConfig;
     colorGradingLUT: IColorGradingLUTConfig;
     fogLight: IFogLightConfig;
+    decals: IDecalsConfig;
     ssr: ISSRConfig;
     ssao: ISSAOConfig;
     sharpen: ISharpenConfig;
@@ -315,6 +380,24 @@ export interface IViewRenderManager {
      * (≤ capacity vector transforms).
      */
     updateFogLights(
+        cameraWorldPosition: THREE.Vector3,
+        cameraWorldMatrixInverse: THREE.Matrix4
+    ): void;
+    /**
+     * Decals registered for the projected-decal composite, keyed by def with
+     * the def's geo placement projected to the world frame (filled on add).
+     */
+    decals: Map<IDecalDef, IDecalWorldFrame>;
+    /**
+     * Loaded decal textures by def; written by the async texture loads and
+     * copied into the uniform texture slots each frame.
+     */
+    decalTextures: Map<IDecalDef, THREE.Texture>;
+    /**
+     * Per-frame decal uniform refresh (world → camera-relative view space),
+     * same contract as {@link updateFogLights}.
+     */
+    updateDecals(
         cameraWorldPosition: THREE.Vector3,
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void;

@@ -62,7 +62,7 @@ import { installAtomicVec2UAdapterProxy } from "./composing/nanite/NaniteAtomicF
 import type { NaniteMesh } from "./composing/nanite/NaniteMesh";
 import { NaniteRenderer } from "./composing/nanite/NaniteRenderer";
 import { NaniteSystem } from "./composing/nanite/NaniteSystem";
-import type { IFogLightDef } from "./composing/vrm/ViewRenderTypes";
+import type { IDecalDef, IFogLightDef } from "./composing/vrm/ViewRenderTypes";
 import { ConcurrentDecoderFacade } from "./ConcurrentDecoderFacade";
 import { ConcurrentTilerFacade } from "./ConcurrentTilerFacade";
 import { CopyrightInfo } from "./copyrights/CopyrightInfo";
@@ -1809,6 +1809,53 @@ export class MapView extends EventDispatcher {
     /** Remove a previously registered fog light (same object identity). */
     removeFogLight(def: IFogLightDef): void {
         this.mapRenderingManager.removeFogLight(def);
+        this.update();
+    }
+
+    /**
+     * Register a projected decal (UE-style deferred decal, route A:
+     * color/emissive sticker). Requires `postEffects.decals.enabled` in the
+     * theme; the geo placement is projected to the world frame once on add —
+     * through the active projection's surface normal, so the box's "down"
+     * is the LOCAL down (on a globe projection that is the ellipsoid normal,
+     * not world -Z) — and the texture loads asynchronously into a persistent
+     * uniform slot; add/remove/move never rebuild the node graph. Decals
+     * beyond the fixed capacity (14, in bands of 4/8/12/14) are ignored. To
+     * move a decal, update the def's `position`/`yaw` and call this again.
+     */
+    addDecal(def: IDecalDef): void {
+        const world = this.projection.projectPoint(def.position, new THREE.Vector3());
+        // Local frame at the decal: up = projection surface normal (globe
+        // and planar aware), east/north from the world-frame pole axis
+        // (degenerate at the poles — decals there are out of scope).
+        // Vector3's constructor takes (x, y, z) — surfaceNormal returns a
+        // Vector3Like object, so copy its components explicitly.
+        const n = this.projection.surfaceNormal(world);
+        const up = new THREE.Vector3(n.x, n.y, n.z);
+        const east = new THREE.Vector3(0, 0, 1).cross(up);
+        if (east.lengthSq() < 1e-8) {
+            east.set(1, 0, 0);
+        }
+        east.normalize();
+        const north = new THREE.Vector3().crossVectors(up, east);
+        const yaw = def.yaw ?? 0;
+        const cos = Math.cos(yaw);
+        const sin = Math.sin(yaw);
+        this.mapRenderingManager.addDecal(def, {
+            position: world,
+            // UE decal convention: projection along the box local X axis;
+            // here that axis is the local DOWN, so the pattern (U along
+            // local Z, V along local Y) lies flat on the surface.
+            axisX: up.clone().negate(),
+            axisY: east.clone().multiplyScalar(cos).addScaledVector(north, sin),
+            axisZ: north.clone().multiplyScalar(cos).addScaledVector(east, -sin)
+        });
+        this.update();
+    }
+
+    /** Remove a previously registered decal (same object identity). */
+    removeDecal(def: IDecalDef): void {
+        this.mapRenderingManager.removeDecal(def);
         this.update();
     }
 
@@ -3718,6 +3765,7 @@ export class MapView extends EventDispatcher {
         this.mapRenderingManager.fogLight.enabled = false;
         this.mapRenderingManager.fogLight.intensity = 1;
         this.mapRenderingManager.fogLight.density = 0.002;
+        this.mapRenderingManager.decals.enabled = false;
         this.mapRenderingManager.ssr = {
             enabled: false,
             resolutionScale: 0.5,
@@ -3804,6 +3852,12 @@ export class MapView extends EventDispatcher {
                 // Lights are NOT part of the theme config — they register at
                 // runtime via addFogLight/removeFogLight (bloom-object style).
                 Object.assign(this.mapRenderingManager.fogLight, this.m_postEffects.fogLight);
+            }
+            if (this.m_postEffects.decals !== undefined) {
+                // Decal instances are NOT part of the theme config — they
+                // register at runtime via addDecal/removeDecal (fogLight
+                // style); the theme switch only arms the composite pass.
+                Object.assign(this.mapRenderingManager.decals, this.m_postEffects.decals);
             }
             if (this.m_postEffects.ssr !== undefined) {
                 // Reflective surfaces register at runtime via
@@ -4907,6 +4961,13 @@ export class MapView extends EventDispatcher {
         // camera's world position (MapAnchors offset convention) and rotate by
         // the inverse of the render camera's world matrix (RTE rotation).
         this.mapRenderingManager.updateFogLights(
+            (this.m_pointOfView ?? this.camera).position,
+            camera.matrixWorldInverse
+        );
+        // Decal uniforms are camera-relative VIEW space (same convention as
+        // the fog lights above): RTE offset + rotate by the render camera's
+        // inverse world matrix.
+        this.mapRenderingManager.updateDecals(
             (this.m_pointOfView ?? this.camera).position,
             camera.matrixWorldInverse
         );

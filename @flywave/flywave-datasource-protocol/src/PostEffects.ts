@@ -16,6 +16,14 @@ export interface PostEffects {
     brightnessContrast?: IBrightnessContrastEffect;
     colorGradingLUT?: IColorGradingLUTEffect;
     fogLight?: IFogLightEffect;
+    /**
+     * UE-style projected decals (color/emissive stickers on surfaces). The
+     * theme switch only arms the composite pass; the decals themselves
+     * register at runtime via `mapView.addDecal` / `removeDecal`
+     * (bloom-object style) — per-instance decals are scene state, not theme
+     * state.
+     */
+    decals?: IDecalEffect;
     /** Screen-space reflections; reflective surfaces are tagged per object. */
     ssr?: ISSREffect;
     /** Screen-space ambient occlusion (contact darkening in creases/corners). */
@@ -236,6 +244,15 @@ export interface IFogLightEffect {
      * 0.002 ≈ glow saturating within a few hundred meters.
      */
     density?: number;
+}
+
+/**
+ * UE-style projected decals (route A: color/emissive sticker blending).
+ * Enabling rebuilds the render pipeline once; individual decals register at
+ * runtime via `mapView.addDecal` / `removeDecal` and never rebuild.
+ */
+export interface IDecalEffect {
+    enabled: boolean;
 }
 
 /**

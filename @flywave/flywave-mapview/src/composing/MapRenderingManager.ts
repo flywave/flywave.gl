@@ -4,6 +4,7 @@ import {
     type IBloomEffect,
     type IBrightnessContrastEffect,
     type IColorGradingLUTEffect,
+    type IDecalEffect,
     type IFogLightEffect,
     type IHueSaturationEffect,
     type IOutlineEffect,
@@ -17,12 +18,15 @@ import {
     type IAutoExposureEffect
 } from "@flywave/flywave-datasource-protocol";
 import { diffuseColor, mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
-import type { Renderer } from "three/webgpu";
+import { TextureLoader, type Renderer } from "three/webgpu";
 import type * as THREE from "three/webgpu";
 
 import { type IPassManager } from "./IPassManager";
 import {
     type AntialiasingMode,
+    decalCapacityFor,
+    type IDecalDef,
+    type IDecalWorldFrame,
     type IFogLightDef,
     type IScreenSpaceShadowConfig,
     type ISharpenConfig,
@@ -157,6 +161,23 @@ export interface IMapRenderingManager extends IPassManager {
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void;
 
+    decals: IDecalEffect;
+    /**
+     * Register a projected decal (UE-style). Plain data def plus the def's
+     * geo placement already projected to the world frame incl. box axes
+     * (IDecalWorldFrame) by the caller (MapView). The def's texture loads
+     * asynchronously and swaps into the persistent uniform slot without a
+     * rebuild. Adding, removing or moving decals never rebuilds the node
+     * graph (a capacity-band crossing does, see effects/decal).
+     */
+    addDecal(def: IDecalDef, world: IDecalWorldFrame): void;
+    removeDecal(def: IDecalDef): void;
+    /** Per-frame uniform refresh (world → camera-relative view space). */
+    updateDecals(
+        cameraWorldPosition: THREE.Vector3,
+        cameraWorldMatrixInverse: THREE.Matrix4
+    ): void;
+
     addOutlineObject(object: THREE.Object3D): void;
     removeOutlineObject(object: THREE.Object3D): void;
 
@@ -268,6 +289,16 @@ export class MapRenderingManager implements IMapRenderingManager {
     };
 
     /**
+     * UE-style projected decals (color/emissive stickers). Decal instances
+     * live in the VRM's `decals` registry (addDecal/removeDecal below); this
+     * slot only carries the global switch. Toggling `enabled` rebuilds the
+     * graph once.
+     */
+    decals: IDecalEffect = {
+        enabled: false
+    };
+
+    /**
      * Screen-space reflections global config. Which pixels reflect is decided
      * per object via {@link addReflectiveObject}; this slot only carries the
      * pass config. Toggling `enabled` rebuilds the graph once.
@@ -373,6 +404,10 @@ export class MapRenderingManager implements IMapRenderingManager {
      */
     private m_reflectiveObjects: THREE.Object3D[] = [];
     private m_pendingFogLights: Array<{ def: IFogLightDef; world: THREE.Vector3 }> = [];
+    private m_pendingDecals: Array<{ def: IDecalDef; world: IDecalWorldFrame }> = [];
+    /** Decal textures that resolved before the VRM existed, by def. */
+    private m_decalTextures: Map<IDecalDef, THREE.Texture> = new Map();
+    private m_decalLoader: TextureLoader = new TextureLoader();
     private m_gpuPicking: boolean = false;
 
     private _viewRenderManager?: IViewRenderManager;
@@ -443,6 +478,7 @@ export class MapRenderingManager implements IMapRenderingManager {
                 // is a uniform (written by applyUniformParams).
                 c.colorGradingLUT.opacity > 0,
                 c.fogLight.enabled,
+                c.decals.enabled,
                 c.ssr.enabled,
                 c.ssao.enabled,
                 c.ssao.applyMode,
@@ -508,6 +544,8 @@ export class MapRenderingManager implements IMapRenderingManager {
         vrm.config.fogLight.intensity = this.fogLight.intensity ?? 1;
         vrm.config.fogLight.density = this.fogLight.density ?? 0.002;
 
+        vrm.config.decals.enabled = this.decals.enabled;
+
         Object.assign(vrm.config.ssr, this.ssr);
 
         Object.assign(vrm.config.ssao, this.ssao);
@@ -554,6 +592,16 @@ export class MapRenderingManager implements IMapRenderingManager {
                 vrm.fogLights.set(def, world);
             }
             this.m_pendingFogLights = [];
+            for (const { def, world } of this.m_pendingDecals) {
+                vrm.decals.set(def, world);
+            }
+            this.m_pendingDecals = [];
+            // Textures that resolved while the VRM was still absent.
+            for (const [def, texture] of this.m_decalTextures) {
+                if (vrm.decals.has(def)) {
+                    vrm.decalTextures.set(def, texture);
+                }
+            }
             // Reflective tags live in the materials, but the ssrData entry is
             // gated on `ssr.enabled` — which this sync may have just flipped.
             // Re-apply so tags added before the theme loaded (enabled still
@@ -636,6 +684,60 @@ export class MapRenderingManager implements IMapRenderingManager {
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void {
         this.viewRenderManager?.updateFogLights(cameraWorldPosition, cameraWorldMatrixInverse);
+    }
+
+    addDecal(def: IDecalDef, world: IDecalWorldFrame): void {
+        this.m_pendingDecals.push({ def, world });
+        const vrm = this.viewRenderManager;
+        if (vrm == null) return;
+        vrm.decals.set(def, world);
+        // Capacity bands (effects/decal): the layer shader bakes its slot
+        // count, so only a band crossing may recompile — add/remove inside a
+        // band stays rebuild-free (grow-only; shrinks apply on the next
+        // enable toggle's rebuild).
+        if (
+            vrm.config.decals.enabled &&
+            decalCapacityFor(vrm.decals.size) >
+                decalCapacityFor(Math.max(vrm.decals.size - 1, 1))
+        ) {
+            vrm.needsUpdate = true;
+            vrm.onNeedsRender?.();
+        }
+        // Kick off the async texture load right away; the resolved texture
+        // lands in vrm.decalTextures (or m_decalTextures while pre-VRM) and
+        // updateDecals swaps it into the persistent uniform slot — no
+        // rebuild, one onNeedsRender frame when it arrives.
+        this.m_decalLoader.load(
+            def.texture,
+            texture => {
+                texture.colorSpace = THREE.SRGBColorSpace;
+                this.m_decalTextures.set(def, texture);
+                if (vrm.decalTextures.has(def) || vrm.decals.has(def)) {
+                    vrm.decalTextures.set(def, texture);
+                    vrm.onNeedsRender?.();
+                }
+            },
+            undefined,
+            () => {
+                console.warn(`MapRenderingManager: failed to load decal texture "${def.texture}"`);
+            }
+        );
+    }
+
+    removeDecal(def: IDecalDef): void {
+        this.m_pendingDecals = this.m_pendingDecals.filter(d => d.def !== def);
+        this.m_decalTextures.delete(def);
+        const vrm = this.viewRenderManager;
+        if (vrm == null) return;
+        vrm.decals.delete(def);
+        vrm.decalTextures.delete(def);
+    }
+
+    updateDecals(
+        cameraWorldPosition: THREE.Vector3,
+        cameraWorldMatrixInverse: THREE.Matrix4
+    ): void {
+        this.viewRenderManager?.updateDecals(cameraWorldPosition, cameraWorldMatrixInverse);
     }
 
     private applyBloomMrtNode(object: THREE.Object3D, intensity: number): void {

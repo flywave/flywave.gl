@@ -6,6 +6,10 @@ import * as THREE from "three/webgpu";
 /** Scratch for updateFogLights — avoids per-light Color allocation each frame. */
 const _fogLightColor = new THREE.Color();
 const _fogLightOffset = new THREE.Vector3();
+/** Scratch for updateDecals — avoids per-decal Vector3 allocation each frame. */
+const _decalCenter = new THREE.Vector3();
+const _decalAxisX = new THREE.Vector3();
+const _decalAxisY = new THREE.Vector3();
 /** Scratch for the IBL factor target resize check. */
 const _ssaoIblSizeScratch = new THREE.Vector2();
 
@@ -89,6 +93,14 @@ import {
 } from "./effects/colorGrading";
 import { colorGradingLut, ColorGradingLutController } from "./effects/colorGradingLUT";
 import {
+    type IDecalUniforms,
+    createDecalUniforms,
+    DECAL_MAX_CAPACITY,
+    decalCapacityFor,
+    decalComposite,
+    decalLayer
+} from "./effects/decal";
+import {
     type IFogLightUniforms,
     createFogLightUniforms,
     FOG_LIGHT_CAPACITY,
@@ -111,6 +123,8 @@ import {
     TRANSLUCENT_LAYER_BIT
 } from "./TranslucentLayerEffect";
 import type {
+    IDecalDef,
+    IDecalWorldFrame,
     IFogLightDef,
     ILensFlareConfig,
     IViewRenderConfig,
@@ -164,6 +178,7 @@ export class ViewRenderManager implements IViewRenderManager {
         sepia: { enabled: false, amount: 0 },
         colorGradingLUT: { enabled: false, url: "", opacity: 1 },
         fogLight: { enabled: false, intensity: 1, density: 0.002 },
+        decals: { enabled: false },
         ssr: {
             enabled: false,
             resolutionScale: 0.5,
@@ -378,6 +393,89 @@ export class ViewRenderManager implements IViewRenderManager {
         u.count.value = slot;
     }
 
+    private ensureDecalUniforms(capacity: number): IDecalUniforms {
+        // Recreate only on a capacity-band change (the arrays' length is
+        // baked into the shader); within a band the slots persist across
+        // rebuilds, so texture swaps stay rebind-only.
+        if (
+            this.m_decalUniforms === undefined ||
+            this.m_decalUniforms.textures.length !== capacity
+        ) {
+            this.m_decalUniforms = createDecalUniforms(capacity);
+        }
+        return this.m_decalUniforms;
+    }
+
+    /**
+     * Rewrite the decal uniform slots from the {@link decals} registry. Same
+     * camera-relative convention as {@link updateFogLights}: the scene frame
+     * is the geo world frame translated by the camera's world position, and
+     * the composite works in VIEW space, so the box center and orientation
+     * axes are additionally rotated by the inverse of the render camera's
+     * world matrix (position-less RTE rotation). The world-frame axes come
+     * from the caller ({@link IDecalWorldFrame}) — on a globe projection
+     * "down" is the local surface-normal direction, not world -Z.
+     */
+    updateDecals(
+        cameraWorldPosition: THREE.Vector3,
+        cameraWorldMatrixInverse: THREE.Matrix4
+    ): void {
+        const u = this.m_decalUniforms;
+        if (u === undefined) return; // graph not built (effect never enabled)
+        const capacity = u.textures.length;
+        const centerArr = u.centers.array as THREE.Vector3[];
+        const axArr = u.axesX.array as THREE.Vector3[];
+        const ayArr = u.axesY.array as THREE.Vector3[];
+        const azArr = u.axesZ.array as THREE.Vector3[];
+        const extArr = u.extents.array as THREE.Vector3[];
+        const tintArr = u.tintData.array as THREE.Vector4[];
+        const paramArr = u.params.array as THREE.Vector4[];
+        let slot = 0;
+        for (const [def, frame] of this.decals) {
+            if (slot >= capacity) break;
+            // Scene frame → view space: subtract the geo camera position
+            // (MapAnchor offset convention), then apply the RTE camera's
+            // inverse world matrix (rotation only).
+            _decalCenter.set(
+                frame.position.x - cameraWorldPosition.x,
+                frame.position.y - cameraWorldPosition.y,
+                frame.position.z - cameraWorldPosition.z
+            );
+            _decalCenter.applyMatrix4(cameraWorldMatrixInverse);
+            centerArr[slot].copy(_decalCenter);
+            _decalAxisX.copy(frame.axisX).transformDirection(cameraWorldMatrixInverse);
+            axArr[slot].copy(_decalAxisX);
+            _decalAxisY.copy(frame.axisY).transformDirection(cameraWorldMatrixInverse);
+            ayArr[slot].copy(_decalAxisY);
+            azArr[slot]
+                .copy(frame.axisZ)
+                .transformDirection(cameraWorldMatrixInverse);
+            extArr[slot].set(def.size[0], def.size[1], def.size[2]);
+            const tint = _fogLightColor.setHex(def.tint ?? 0xffffff);
+            tintArr[slot].set(tint.r, tint.g, tint.b, def.opacity ?? 1);
+            paramArr[slot].set(
+                def.emissive ?? 0,
+                0,
+                def.fadeStart ?? 1000,
+                def.fadeEnd ?? 4000
+            );
+            this.decalSlotDefs[slot] = def;
+            slot++;
+        }
+        this.decalSlotDefs.length = slot;
+        u.count.value = slot;
+        // Copy the loaded textures into the persistent slots by slot index —
+        // the SAME index order the loop above established, so a texture swap
+        // (async load resolution) lands on the right decal without a rebuild.
+        for (let i = 0; i < slot; i++) {
+            const tex = this.decalTextures.get(this.decalSlotDefs[i]);
+            if (tex !== undefined && u.textures[i].value !== tex) {
+                u.textures[i].value = tex;
+                this.onNeedsRender?.();
+            }
+        }
+    }
+
     private aerialNode?: AerialPerspectiveNode;
     private heightFogNode?: ReturnType<typeof heightFog>;
     private localFogVolumesNode?: ReturnType<typeof localFogVolumes>;
@@ -519,6 +617,21 @@ export class ViewRenderManager implements IViewRenderManager {
      * add — the per-frame upload must not redo the projection.
      */
     fogLights = new Map<IFogLightDef, THREE.Vector3>();
+    /**
+     * Decals registered for the projected-decal composite (see IDecalDef),
+     * keyed by def with the def's geo placement projected to the world frame
+     * incl. box axes (filled by MapRenderingManager.addDecal, fogLight
+     * convention).
+     */
+    decals = new Map<IDecalDef, IDecalWorldFrame>();
+    /** Loaded decal textures by def (async loads land here). */
+    decalTextures = new Map<IDecalDef, THREE.Texture>();
+    /** Def per live uniform slot, refreshed by updateDecals. */
+    private decalSlotDefs: IDecalDef[] = [];
+    /** Persistent decal uniform slots; reused across graph rebuilds. */
+    private m_decalUniforms?: IDecalUniforms;
+    /** Decal layer RTT of the CURRENT graph build (recreated per rebuild). */
+    private m_decalLayerNode?: ReturnType<typeof renderTargetRTT>;
     /** Persistent fog-light uniform slots; reused across graph rebuilds. */
     private m_fogLightUniforms?: IFogLightUniforms;
     /**
@@ -692,6 +805,10 @@ export class ViewRenderManager implements IViewRenderManager {
         const bloomEnabled = this.config.bloom.enabled;
         const ssrEnabled = this.config.ssr.enabled;
         const ssaoEnabled = this.config.ssao.enabled;
+        // Projected decals composite (effects/decal): reconstructs positions
+        // from the scene depth, so like every depth consumer it forces
+        // single-sampled scene passes (see sceneSamples below).
+        const decalsEnabled = this.config.decals.enabled;
         const outlineEnabled =
             this.config.outline.enabled &&
             (this.outlineObjects.size > 0 || this.config.outline.keepPassAlive === true);
@@ -840,6 +957,7 @@ export class ViewRenderManager implements IViewRenderManager {
             this.config.antialiasing === "taa" ||
             ssrEnabled ||
             ssaoEnabled ||
+            decalsEnabled ||
             (outlineEnabled && outlineNeedsSceneDepth) ||
             ghostEnabled
                 ? 0
@@ -1048,6 +1166,29 @@ export class ViewRenderManager implements IViewRenderManager {
             // factor update → composite sample ordering explicit on every
             // frame.
             outputNode = convertToTexture(outputNode);
+        }
+
+        // Projected decals (UE deferred decal route A: color/emissive) —
+        // surface-domain signal on the raw lit scene, BEFORE clouds/aerial/
+        // bloom/tonemap so atmosphere haze and the tone curve see them (UE
+        // applies decals in the GBuffer stage). The layer renders into a
+        // dedicated HalfFloat RTT: per-slot decal textures must not eat the
+        // main chain's 16-per-stage sampled-texture budget (see effects/
+        // decal). Uniform slots persist across rebuilds; only `enabled`
+        // toggling or a capacity-band crossing rebuilds the graph — decal
+        // add/remove/move inside a band just rewrites the arrays via
+        // updateDecals.
+        if (decalsEnabled) {
+            const u = this.ensureDecalUniforms(
+                decalCapacityFor(Math.max(this.decals.size, 1))
+            );
+            const decalLayerNode = renderTargetRTT(decalLayer(depthNode, camera, u), {
+                name: "DecalLayer"
+            });
+            this.m_decalLayerNode = decalLayerNode;
+            outputNode = decalComposite(outputNode, decalLayerNode.getTextureNode());
+        } else {
+            this.m_decalLayerNode = undefined;
         }
 
         // Clouds first (matches reference EffectComposer order: Clouds before

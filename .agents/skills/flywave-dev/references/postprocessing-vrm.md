@@ -15,7 +15,8 @@ AtmosphereSystem 就没有 VRM**（planar 模式也会创建，只是效果禁�
 
 ## 节点链实际顺序（语义即顺序，重排改变观感）
 
-scene pass → **clouds** → **aerialPerspective**（含 CSM god rays 的
+scene pass → SSR → SSAO(post 模式) → screenSpaceShadow → **decals**（投影
+贴花层，见下节）→ **clouds** → **aerialPerspective**（含 CSM god rays 的
 shadowLength；云必须在其前）→ **lensFlare** → **bloom**（输入是原始
 colorNode × bloomIntensity MRT，不是 lensFlare 后的色彩；加法叠加）→
 **toneMapping**（在 AA 前）→ **TAA/SMAA**（`antialiasing` 字段二选一）→
@@ -36,6 +37,7 @@ theme: {
         hueSaturation: { enabled, hue, saturation },
         brightnessContrast: { enabled, brightness, contrast },
         colorGradingLUT: { enabled, url, opacity },   // 3D LUT 调色，见下节
+        decals: { enabled },                  // 投影贴花总开关，见下节
         antialiasing: "none" | "taa" | "smaa"   // 互斥；旧 taa 布尔已废弃
     },
     toneMappingExposure: 3,               // VRM 默认
@@ -109,6 +111,13 @@ mapView.sceneEnvironment.atmosphere.setCurrentDate(date, instant = false);
 // 逐对象选择性 bloom（任何对象都可用，需全局 bloom.enabled 打开）
 mapView.mapRenderingManager.addBloomObject(mesh);     // 材质挂 bloomIntensity MRT
 mapView.mapRenderingManager.removeBloomObject(mesh);
+
+// 投影贴花（UE deferred decal route A，见下节）
+mapView.addDecal({ position: new GeoCoordinates(lat, lng, h),
+                   yaw: 0.5, size: [3, 12, 12], texture: "https://…/logo.png",
+                   tint: 0xffffff, emissive: 0, opacity: 1,
+                   fadeStart: 1000, fadeEnd: 4000 });
+mapView.removeDecal(def); // 同一对象身份
 
 // 逐数据源后效果（目前仅 3D Tiles 一条链路）
 new CesiumIonDataSource({ ..., postEffects: { bloom: { enabled: true } } });
@@ -217,6 +226,48 @@ mapView.removeFogLight(def); // 同一对象身份
   白天/黑夜切换的目检必须在真实浏览器做。
 - 示例：`fog-light/`（夜景 + 4 盏冷暖灯 + sun hour/exposure/density GUI，
   `?night=off`、`?foglight=off` 查询参数）。
+
+## 投影贴花（decal，2026-12-06）
+
+`effects/decal.ts`：UE deferred decal 的 route A 移植（颜色/发光"贴纸"级；
+法线/粗糙度贴花是 route B，未做）。UE 参照：`DeferredDecal.usf`
+（SvPositionToScreenPosition2 :105-122、盒剔除 clip :142-145、UV 的
+×0.5+0.5→zyx 交换 :152-158、盒淡出 :185）、`MaterialTemplate.ush`
+（ComputeDecalUVFromSvPosition :1351-1362 + 邻像素 mip 边缘技法
+:1364-1389）、`Common.ush` ConvertFromDeviceZ :1373-1377、
+`DecalRenderingShared.cpp` SvPositionToDecal = 像素→clip 基 × ClipToWorld ×
+WorldToDecal（:261-279）。
+
+- **结构偏离（有意）**：不做 UE 的盒体光栅化（FrustumComponentToClip VS），
+  改成 fogLight 式固定 uniform 槽的屏幕空间层：逐像素从场景深度重建视空间
+  位置（SSAO/SSR 同款 `screenToPositionView`），对每个贴花盒求单位盒坐标。
+  UE 的像素着色器本来就用深度缓冲覆写 SvPosition.z（DeferredDecal.usf
+  :129-137）再做盒测试，所以覆盖/遮挡语义一致：前景遮挡处的重建点落到盒外
+  → 贴花被挡（实测：林冠缝隙里贴花只在缝隙出现，被树叶盖住的部分不显示）。
+- **专用 HalfFloat RTT 层**：层着色器每槽一个纹理采样 + 深度，WebGPU 默认
+  单 stage 采样纹理上限 16——曾因 16 槽全展开 + 主链纹理 = 23 个绑定炸管线
+  （Invalid PipelineLayout）。所以贴花贡献渲染进独立 RTT（premultiplied
+  rgb + 累积 alpha），主链只多付一个纹理；容量分带 [4,8,12,14]，跨带才
+  重建（`decalCapacityFor`），带内增删只写 uniform（fogLight 契约）。
+- **盒轴来自投影**：世界系在 globe 投影下是 ECEF，"下"不是 -Z——
+  `MapView.addDecal` 用 `projection.surfaceNormal(worldPos)` 求局部 up，
+  叉乘世界极轴得 east/north，yaw 在切平面内旋转。**坑：`new
+  THREE.Vector3(vector3LikeObject)` 不支持对象入参**（构造器是
+  (x,y,z)，传对象会让 x=对象本体、y=z=0），必须逐分量拷贝——曾因此整盒
+  变成 NaN 轴，贴花立成竖牌。
+- **UV 梯度**：UE 邻像素技法（±1 texel 各自重建深度→UV，两侧差取短），
+  经 `textureNode.grad(dx, dy)` 显式梯度采样（textureSampleGrad）——既带
+  修正后的 mip 选择，也使采样合法于逐像素非均匀分支（`.sample()` 的隐式
+  梯度在非均匀控制流里是 WGSL 验证错误）。
+- **贴花盒轴约定**：size=[x=投影轴半深, y=纹理 V 跨度, z=纹理 U 跨度]
+  （UE decal 组件约定，投影方向 = 盒局部 X = 局部"下"）。投影轴半深要盖住
+  表面起伏（盒淡出 saturate(4-4·|os.x|) 在两端外 25% 渐隐，DeferredDecal
+  .usf:185），贴地要留余量。
+- 主题 `postEffects.decals.enabled` 只武装层 pass；实例走运行时 API（主题
+  面不适合逐实例贴花，与 fogLight 同理）。纹理异步加载：resolve 后写
+  `vrm.decalTextures`，`updateDecals` 逐帧按槽位同步进持久纹理槽
+  `.value`（LUT 换装机制），不重建。示例旋钮：nanite-test `?decal=1`
+  （`&decpos=<dx>,<dy>` 场景系米级偏移，把贴花挪出/挪入林冠做遮挡 A/B）。
 
 ## 改 VRM 的注意事项
 
