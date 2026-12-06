@@ -42,9 +42,13 @@ export async function buildNaniteResource(
     const totalVerts = meshSections.reduce((sum, s) => sum + s.positions.length / 3, 0);
     const totalTris = meshSections.reduce((sum, s) => sum + s.indices.length / 3, 0);
     const hasUVs = meshSections.some(s => s.uvs !== null);
+    // 风通道同 UV 模式合并：任一段有 → 合并段全有（缺块补零）。直连 buildDag 的
+    // 宿主段不走此处，仍受 dag 约定（段间必须一致）约束。
+    const hasWind = meshSections.some(s => s.wind != null);
     const positions = new Float32Array(totalVerts * 3);
     const normals = new Float32Array(totalVerts * 3);
     const uvs = hasUVs ? new Float32Array(totalVerts * 2) : null;
+    const wind = hasWind ? new Float32Array(totalVerts * 8) : null;
     const indices = new Uint32Array(totalTris * 3);
     const materialIds = new Uint16Array(totalTris);
     {
@@ -54,13 +58,14 @@ export async function buildNaniteResource(
             positions.set(s.positions, vertBase * 3);
             normals.set(s.normals, vertBase * 3);
             if (hasUVs && s.uvs) uvs.set(s.uvs, vertBase * 2);
+            if (wind && s.wind) wind.set(s.wind, vertBase * 8);
             for (let i = 0; i < s.indices.length; i++) indices[triBase * 3 + i] = s.indices[i] + vertBase;
             materialIds.fill(si, triBase, triBase + s.indices.length / 3);
             vertBase += s.positions.length / 3;
             triBase += s.indices.length / 3;
         });
     }
-    const sections = [{ positions, normals, uvs, indices, materialIds }];
+    const sections = [{ positions, normals, uvs, wind, indices, materialIds }];
     const dag = await buildDag({ sections }, { lerpUVs: options.lerpUVs ?? true });
     const encoded = encodeResource(dag, materials, textures, options);
 

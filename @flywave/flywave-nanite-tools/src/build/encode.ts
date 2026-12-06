@@ -68,6 +68,8 @@ export interface NaniteResourceMeta {
     boundsMin: [number, number, number];
     boundsMax: [number, number, number];
     hasUVs: boolean;
+    /** SpeedTree 风通道（页负载含 24B/顶点风记录；运行时解码为 8 f32/顶点） */
+    hasWind: boolean;
     materials: MaterialInfo[];
     /** 资源贴图文件表（相对资源 json 同目录；下标对应 materials.baseColorTexture） */
     textures: Array<{ file: string; mime: string }>;
@@ -131,6 +133,8 @@ export function encodeResource(
     const N = clusters.length;
     const G = groups.length;
     const hasUVs = clusters.some(c => c.pool.uvs !== null);
+    // 风通道全有全无（dag 已保证段间一致）；空簇表不视为风资产
+    const hasWind = N > 0 && clusters.every(c => c.pool.wind !== null);
 
     // ---- 结构表（索引/元数据）----
     // 索引位宽自适应（UE NaniteFormat IndexBits 同款语义）：簇内顶点槽位 ≤256 →
@@ -228,8 +232,11 @@ export function encodeResource(
         let budget = 0;
         for (const ci of order) {
             const bytes =
-                QUANT_HEADER_FLOATS * 4 +
-                clusterVertexCounts[ci] * (VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0));
+                (QUANT_HEADER_FLOATS + (hasWind ? QUANT_HEADER_WIND_FLOATS : 0)) * 4 +
+                clusterVertexCounts[ci] *
+                    (VERTEX_RECORD_BYTES +
+                        (hasUVs ? VERTEX_UV_BYTES : 0) +
+                        (hasWind ? VERTEX_WIND_BYTES : 0));
             if (budget > 0 && budget + bytes > PAGE_TARGET_BYTES) {
                 pageId++;
                 budget = 0;
@@ -291,7 +298,8 @@ export function encodeResource(
             const list = pageClusterLists[pi];
             const byteLen = pagePayloadBytes(
                 list.map(ci => clusterVertexCounts[ci]),
-                hasUVs
+                hasUVs,
+                hasWind
             );
             const buffer = new ArrayBuffer(byteLen);
             const view = new DataView(buffer);
@@ -312,6 +320,7 @@ export function encodeResource(
                 const px = new Float32Array(vertexCount * 3);
                 const nx = new Float32Array(vertexCount * 3);
                 const ux = hasUVs && c.pool.uvs ? new Float32Array(vertexCount * 2) : null;
+                const wx = hasWind && c.pool.wind ? new Float32Array(vertexCount * 8) : null;
                 const flags = new Uint8Array(vertexCount);
                 let sharedCount = 0;
                 for (let s = 0; s < vertexCount; s++) {
@@ -326,17 +335,20 @@ export function encodeResource(
                         ux[s * 2] = c.pool.uvs[v * 2];
                         ux[s * 2 + 1] = c.pool.uvs[v * 2 + 1];
                     }
+                    if (wx && c.pool.wind) {
+                        for (let k = 0; k < 8; k++) wx[s * 8 + k] = c.pool.wind[v * 8 + k];
+                    }
                     const key = `${px[s * 3]},${px[s * 3 + 1]},${px[s * 3 + 2]}`;
                     flags[s] = (sharedRefs.get(key)?.size ?? 1) >= 2 ? 1 : 0;
                     if (flags[s]) sharedCount++;
                 }
-                const header2: ClusterQuantHeader = quantHeaderOf(px, ux, vertexCount);
+                const header2: ClusterQuantHeader = quantHeaderOf(px, ux, vertexCount, wx);
                 offset += encodeClusterVertices(
                     view, offset, header2, px, nx, ux, vertexCount,
-                    globalStep, flags, globalOrigin, `${ci}@p${pi}`
+                    globalStep, flags, globalOrigin, `${ci}@p${pi}`, wx
                 );
                 if (header2.stepMax > quantStepMax) quantStepMax = header2.stepMax;
-                rawPayloadBytes += vertexCount * 32;
+                rawPayloadBytes += vertexCount * 32 + (wx ? vertexCount * 32 : 0);
                 void sharedCount;
             }
             quantPayloadBytes += byteLen;
@@ -431,6 +443,7 @@ export function encodeResource(
         boundsMin: boundsOf(clusters, true),
         boundsMax: boundsOf(clusters, false),
         hasUVs,
+        hasWind,
         materials: materialsIn,
         textures: textures.map(t => ({ file: t.file, mime: t.mime })),
         stats,

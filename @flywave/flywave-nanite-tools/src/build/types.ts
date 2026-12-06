@@ -75,6 +75,13 @@ export interface MeshSection {
     normals: Float32Array;
     /** uv 连续；无 UV 时为 null */
     uvs: Float32Array | null;
+    /**
+     * SpeedTree 风通道（每顶点 8 f32，布局同 dag.ts MeshSectionData.wind）；
+     * 无风资产为 null。GLB 通道源（SpeedTreeImportFactory.cpp:2742-2776）：
+     * TEXCOORD_2=枝风 XY（x=权重，y=打包方向）、TEXCOORD_4.y/TEXCOORD_5.xy=叶锚 xyz、
+     * TEXCOORD_6.xy/TEXCOORD_7.x=叶风 XYZ。段间必须全有或全无（dag 按 hasWind 统一处理）。
+     */
+    wind?: Float32Array | null;
     /** 三角形索引表 */
     indices: Uint32Array;
 }

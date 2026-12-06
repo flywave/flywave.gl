@@ -16,8 +16,11 @@ const POSITION_QUANTA = 2 ** 21 - 1;
 const NORMAL_QUANTA = 2 ** 15 - 1;
 const NORMAL_FLAG_GLOBAL = 1 << 30;
 const QUANT_HEADER_FLOATS = 10;
+const QUANT_HEADER_WIND_FLOATS = 6;
 const VERTEX_RECORD_BYTES = 12;
 const VERTEX_UV_BYTES = 4;
+/** 有风通道时每顶点追加 24B（布局见 nanite-tools quantize.ts VERTEX_WIND_BYTES） */
+const VERTEX_WIND_BYTES = 24;
 
 /** One contiguous range of decoded vertices (for partial attribute uploads). */
 export interface NaniteVertexRange {
@@ -44,6 +47,8 @@ export interface NaniteResourceMeta {
     boundsMin: [number, number, number];
     boundsMax: [number, number, number];
     hasUVs: boolean;
+    /** SpeedTree wind channel: pages carry a 24 B/vertex wind record (decoded to 8 f32). */
+    hasWind: boolean;
     materials: Array<{
         index: number;
         name: string;
@@ -82,7 +87,8 @@ function decodeClusterVertices(
     positionStart: number,
     uvStart: number,
     globalStep: number,
-    globalOrigin: [number, number, number]
+    globalOrigin: [number, number, number],
+    winds: Float32Array | null = null
 ): number {
     let byte = offset;
     const posMin = [
@@ -97,8 +103,24 @@ function decodeClusterVertices(
     ];
     const uvMin = [data.getFloat32(byte + 24, true), data.getFloat32(byte + 28, true)];
     const uvScale = [data.getFloat32(byte + 32, true), data.getFloat32(byte + 36, true)];
+    let anchorMin: [number, number, number] = [0, 0, 0];
+    let anchorScale: [number, number, number] = [1, 1, 1];
     byte += QUANT_HEADER_FLOATS * 4;
-    const stride = VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0);
+    if (winds) {
+        anchorMin = [
+            data.getFloat32(byte, true),
+            data.getFloat32(byte + 4, true),
+            data.getFloat32(byte + 8, true)
+        ];
+        anchorScale = [
+            data.getFloat32(byte + 12, true),
+            data.getFloat32(byte + 16, true),
+            data.getFloat32(byte + 20, true)
+        ];
+        byte += QUANT_HEADER_WIND_FLOATS * 4;
+    }
+    const stride =
+        VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0) + (winds ? VERTEX_WIND_BYTES : 0);
     for (let v = 0; v < vertexCount; v++) {
         const record = byte + v * stride;
         const v0 = data.getUint32(record, true);
@@ -139,6 +161,21 @@ function decodeClusterVertices(
             uvs[(uvStart + v) * 2] = uvMin[0] + (packedUv & 0xffff) * uvScale[0];
             uvs[(uvStart + v) * 2 + 1] = uvMin[1] + (packedUv >>> 16) * uvScale[1];
         }
+        if (winds) {
+            // Wind record follows the base record (+UV); layout mirrors the
+            // build-side pool: [weight, branchPacked, anchor xyz, leafScale, growPacked, ripplePacked].
+            const windRecord = record + (hasUVs ? VERTEX_UV_BYTES : 0);
+            const windOffset = g * 8;
+            winds[windOffset] = data.getUint8(windRecord) / 255;
+            winds[windOffset + 1] = data.getFloat32(windRecord + 12, true);
+            for (let a = 0; a < 3; a++) {
+                winds[windOffset + 2 + a] =
+                    anchorMin[a] + data.getUint16(windRecord + 4 + a * 2, true) * anchorScale[a];
+            }
+            winds[windOffset + 5] = data.getUint8(windRecord + 1) / 255;
+            winds[windOffset + 6] = data.getFloat32(windRecord + 16, true);
+            winds[windOffset + 7] = data.getFloat32(windRecord + 20, true);
+        }
     }
     return byte + vertexCount * stride;
 }
@@ -150,6 +187,8 @@ export class NaniteResource {
     private m_positions: Float32Array;
     private m_normals: Float32Array;
     private m_uvs: Float32Array | null;
+    /** SpeedTree wind mirror, stride 8 f32 (same layout as the build-side pool). null = 无风通道 */
+    private m_wind: Float32Array | null;
     private m_loadedPages = 0;
     /**
      * 顶点 arena（UE StreamingManager 语义的地基）：每页从共享槽位空间分配连续
@@ -218,6 +257,7 @@ export class NaniteResource {
         this.m_positions = new Float32Array(totalSlots * 3);
         this.m_normals = new Float32Array(totalSlots * 3);
         this.m_uvs = meta.hasUVs ? new Float32Array(totalSlots * 2) : null;
+        this.m_wind = meta.hasWind ? new Float32Array(totalSlots * 8) : null;
         this.m_pageBitmap = new Uint32Array((meta.pages.length + 31) >>> 5);
         this.m_arena = new VertexArena(totalSlots);
         this.m_mirrorCapacity = totalSlots;
@@ -342,7 +382,8 @@ export class NaniteResource {
                 slot,
                 slot,
                 this.meta.globalStep,
-                this.meta.globalOrigin
+                this.meta.globalOrigin,
+                this.m_wind
             );
             this.m_clusterArenaBase[cluster] = slot;
             const last = ranges[ranges.length - 1];
@@ -375,6 +416,7 @@ export class NaniteResource {
         this.m_positions = grow(this.m_positions, 3) as Float32Array;
         this.m_normals = grow(this.m_normals, 3) as Float32Array;
         this.m_uvs = grow(this.m_uvs, 2);
+        this.m_wind = grow(this.m_wind, 8);
         this.m_mirrorCapacity = capacity;
         this.m_vertexRevision++;
     }
@@ -534,6 +576,10 @@ export class NaniteResource {
     }
     uvs(): Float32Array | null {
         return this.m_uvs;
+    }
+    /** SpeedTree 风通道镜像（8 f32/顶点，布局 = 构建侧池）；无风资产为 null */
+    wind(): Float32Array | null {
+        return this.m_wind;
     }
 
     groupChildren(group: number): ArrayLike<number> {

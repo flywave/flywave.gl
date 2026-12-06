@@ -39,20 +39,37 @@ export interface ClusterQuantHeader {
     uvMin: [number, number];
     /** UV 步长 = extent / 65535 */
     uvScale: [number, number];
+    /** 风锚点包围盒 min（池 wind [2..4]；无风通道时未定义） */
+    anchorMin: [number, number, number];
+    /** 风锚点步长 = extent / 65535（零 extent 轴步长 1） */
+    anchorScale: [number, number, number];
 }
 
 /** header 的 f32 字数：posMin3 + posScale3 + uvMin2 + uvScale2 */
 export const QUANT_HEADER_FLOATS = 10;
+/** 风通道簇头追加 f32 字数：anchorMin3 + anchorScale3 */
+export const QUANT_HEADER_WIND_FLOATS = 6;
 /** 每顶点量化记录字节数（8 pos + 4 normal） */
 export const VERTEX_RECORD_BYTES = 12;
 /** 有 UV 时每顶点追加 4B */
 export const VERTEX_UV_BYTES = 4;
+/**
+ * 有风通道时每顶点追加 24B（hasWind 页才有）：
+ *   u8  枝权重（q=w×255）        u8  叶缩放（q=s×255）     u16 pad
+ *   u16 锚点 xyz（簇局部 min+scale，65535 格点）            u16 pad
+ *   f32 枝方向打包值（UV2.y 原样）f32 生长向打包（UV6.y）    f32 涟漪向打包（UV7.x）
+ * 打包方向值照抄 UE 的 f32 存储（SpeedTreeImportFactory 写 UV 即 f32），shader 端
+ * UnpackNormalFromFloat 逐字保留——量化只压权重/缩放/锚点，方向零偏差。
+ * 解码回的运行时布局 = 池 wind 同款 8 f32：[权重,枝打包,锚xyz,叶缩放,生长打包,涟漪打包]。
+ */
+export const VERTEX_WIND_BYTES = 24;
 
-/** 计算簇顶点的量化参数头（输入 = 簇局部去重顶点数组） */
+/** 计算簇顶点的量化参数头（输入 = 簇局部去重顶点数组；winds 有则附带风锚点头） */
 export function quantHeaderOf(
     positions: ArrayLike<number>,
     uvs: ArrayLike<number> | null,
-    vertexCount: number
+    vertexCount: number,
+    winds?: ArrayLike<number> | null
 ): ClusterQuantHeader {
     let minX = Infinity,
         minY = Infinity,
@@ -64,6 +81,8 @@ export function quantHeaderOf(
         minV = Infinity;
     let maxU = -Infinity,
         maxV = -Infinity;
+    const minA: [number, number, number] = [Infinity, Infinity, Infinity];
+    const maxA: [number, number, number] = [-Infinity, -Infinity, -Infinity];
     for (let v = 0; v < vertexCount; v++) {
         const x = positions[v * 3];
         const y = positions[v * 3 + 1];
@@ -81,6 +100,13 @@ export function quantHeaderOf(
             if (w < minV) minV = w;
             if (u > maxU) maxU = u;
             if (w > maxV) maxV = w;
+        }
+        if (winds) {
+            for (let a = 0; a < 3; a++) {
+                const val = winds[v * 8 + 2 + a];
+                if (val < minA[a]) minA[a] = val;
+                if (val > maxA[a]) maxA[a] = val;
+            }
         }
     }
     const scaleOf = (max: number, min: number, quanta: number): number => {
@@ -105,7 +131,15 @@ export function quantHeaderOf(
         posScale,
         stepMax,
         uvMin: uvs ? [minU, minV] : [0, 0],
-        uvScale: uvs ? [scaleOf(maxU, minU, 65535), scaleOf(maxV, minV, 65535)] : [1, 1]
+        uvScale: uvs ? [scaleOf(maxU, minU, 65535), scaleOf(maxV, minV, 65535)] : [1, 1],
+        anchorMin: winds ? [minA[0], minA[1], minA[2]] : [0, 0, 0],
+        anchorScale: winds
+            ? [
+                  scaleOf(maxA[0], minA[0], 65535),
+                  scaleOf(maxA[1], minA[1], 65535),
+                  scaleOf(maxA[2], minA[2], 65535)
+              ]
+            : [1, 1, 1]
     };
 }
 
@@ -184,7 +218,8 @@ export function encodeClusterVertices(
     globalStep = 0,
     flags: Uint8Array | null = null,
     globalOrigin: [number, number, number] = [0, 0, 0],
-    debugLabel = ''
+    debugLabel = '',
+    winds: ArrayLike<number> | null = null
 ): number {
     const q = header;
     let byte = dataOffset;
@@ -196,6 +231,12 @@ export function encodeClusterVertices(
     byte += 8;
     for (let a = 0; a < 2; a++) data.setFloat32(byte + a * 4, q.uvScale[a], true);
     byte += 8;
+    if (winds) {
+        for (let a = 0; a < 3; a++) data.setFloat32(byte + a * 4, q.anchorMin[a], true);
+        byte += 12;
+        for (let a = 0; a < 3; a++) data.setFloat32(byte + a * 4, q.anchorScale[a], true);
+        byte += 12;
+    }
 
     for (let v = 0; v < vertexCount; v++) {
         // 位置：3×21bit → v0/v1；共享位置走全局格点（min=globalOrigin，scale=globalStep）
@@ -232,15 +273,41 @@ export function encodeClusterVertices(
             data.setUint32(byte, (qu | (qv << 16)) >>> 0, true);
             byte += 4;
         }
+        if (winds) {
+            // u8 权重 / u8 叶缩放 / u16 锚点 xyz（簇局部格点）/ f32 打包方向 ×3（UE 原值）
+            const wOff = v * 8;
+            data.setUint8(byte, Math.min(255, Math.max(0, Math.round(winds[wOff] * 255))));
+            data.setUint8(byte + 1, Math.min(255, Math.max(0, Math.round(winds[wOff + 5] * 255))));
+            data.setUint16(byte + 2, 0, true);
+            for (let a = 0; a < 3; a++) {
+                const qa = Math.min(
+                    65535,
+                    Math.max(0, Math.round((winds[wOff + 2 + a] - q.anchorMin[a]) / q.anchorScale[a]))
+                );
+                data.setUint16(byte + 4 + a * 2, qa, true);
+            }
+            data.setUint16(byte + 10, 0, true);
+            data.setFloat32(byte + 12, winds[wOff + 1], true);
+            data.setFloat32(byte + 16, winds[wOff + 6], true);
+            data.setFloat32(byte + 20, winds[wOff + 7], true);
+            byte += VERTEX_WIND_BYTES;
+        }
     }
     return byte - dataOffset;
 }
 
 /** 页负载字节数（不含对齐垫）：Σ簇 (header + 顶点记录) */
-export function pagePayloadBytes(clusterVertexCounts: number[], hasUVs: boolean): number {
+export function pagePayloadBytes(
+    clusterVertexCounts: number[],
+    hasUVs: boolean,
+    hasWind = false
+): number {
+    const headFloats = QUANT_HEADER_FLOATS + (hasWind ? QUANT_HEADER_WIND_FLOATS : 0);
+    const recBytes =
+        VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0) + (hasWind ? VERTEX_WIND_BYTES : 0);
     let bytes = 0;
     for (const count of clusterVertexCounts) {
-        bytes += QUANT_HEADER_FLOATS * 4 + count * (VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0));
+        bytes += headFloats * 4 + count * recBytes;
     }
     return bytes;
 }
@@ -256,15 +323,24 @@ export function decodeClusterVertices(
     globalStart: number,
     globalUvStart: number,
     globalStep = 0,
-    globalOrigin: [number, number, number] = [0, 0, 0]
+    globalOrigin: [number, number, number] = [0, 0, 0],
+    winds: Float32Array | null = null
 ): number {
     let byte = dataOffset;
     const posMin = [data.getFloat32(byte, true), data.getFloat32(byte + 4, true), data.getFloat32(byte + 8, true)];
     const posScale = [data.getFloat32(byte + 12, true), data.getFloat32(byte + 16, true), data.getFloat32(byte + 20, true)];
     const uvMin = [data.getFloat32(byte + 24, true), data.getFloat32(byte + 28, true)];
     const uvScale = [data.getFloat32(byte + 32, true), data.getFloat32(byte + 36, true)];
+    let anchorMin: [number, number, number] = [0, 0, 0];
+    let anchorScale: [number, number, number] = [1, 1, 1];
     byte += QUANT_HEADER_FLOATS * 4;
-    const stride = VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0);
+    if (winds) {
+        anchorMin = [data.getFloat32(byte, true), data.getFloat32(byte + 4, true), data.getFloat32(byte + 8, true)];
+        anchorScale = [data.getFloat32(byte + 12, true), data.getFloat32(byte + 16, true), data.getFloat32(byte + 20, true)];
+        byte += QUANT_HEADER_WIND_FLOATS * 4;
+    }
+    const stride =
+        VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0) + (winds ? VERTEX_WIND_BYTES : 0);
     const oct: [number, number, number] = [0, 0, 0];
     for (let v = 0; v < vertexCount; v++) {
         const rec = byte + v * stride;
@@ -293,6 +369,20 @@ export function decodeClusterVertices(
             const packedUv = data.getUint32(rec + 12, true);
             uvs[(globalUvStart + v) * 2] = uvMin[0] + (packedUv & 0xffff) * uvScale[0];
             uvs[(globalUvStart + v) * 2 + 1] = uvMin[1] + (packedUv >>> 16) * uvScale[1];
+        }
+        if (winds) {
+            // 解码回池 wind 同款 8 f32：[权重, 枝打包, 锚 xyz, 叶缩放, 生长打包, 涟漪打包]
+            // 风记录紧跟基础记录（+UV）之后——偏移按游标，不能写死
+            const wRec = rec + (hasUVs ? VERTEX_UV_BYTES : 0);
+            const wOff = g * 8;
+            winds[wOff] = data.getUint8(wRec) / 255;
+            winds[wOff + 1] = data.getFloat32(wRec + 12, true);
+            for (let a = 0; a < 3; a++) {
+                winds[wOff + 2 + a] = anchorMin[a] + data.getUint16(wRec + 4 + a * 2, true) * anchorScale[a];
+            }
+            winds[wOff + 5] = data.getUint8(wRec + 1) / 255;
+            winds[wOff + 6] = data.getFloat32(wRec + 16, true);
+            winds[wOff + 7] = data.getFloat32(wRec + 20, true);
         }
     }
     return byte + vertexCount * stride;

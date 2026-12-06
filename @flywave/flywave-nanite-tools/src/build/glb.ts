@@ -240,9 +240,11 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
         positions: Float32Array[];
         normals: Float32Array[];
         uvs: Array<Float32Array | null>;
+        wind: Array<Float32Array | null>;
         indices: Uint32Array[];
         vertexCount: number;
         anyUv: boolean;
+        anyWind: boolean;
     }
     const builders = new Map<number, SectionBuilder>();
     const getBuilder = (materialIndex: number): SectionBuilder => {
@@ -257,9 +259,11 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
                 positions: [],
                 normals: [],
                 uvs: [],
+                wind: [],
                 indices: [],
                 vertexCount: 0,
-                anyUv: false
+                anyUv: false,
+                anyWind: false
             };
             builders.set(materialIndex, b);
         }
@@ -301,6 +305,45 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
                     attrs.TEXCOORD_0 !== undefined
                         ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_0, 'TEXCOORD_0')
                         : null;
+                // SpeedTree 风通道提取（SpeedTreeImportFactory.cpp:2742-2776）：
+                // UV2=枝风 XY（x=权重，y=UnpackNormalFromFloat 打包方向）、
+                // UV4.y/UV5.xy=叶锚 xyz、UV6.xy/UV7.x=叶风 XYZ。
+                // 有无以 TEXCOORD_2 为准（UE 表中枝/枝叶/叶几何全部填 UV2）；
+                // GLB 任一图元带 UV2 即整资产走风通道，缺通道逐槽补零。
+                const uv2 =
+                    attrs.TEXCOORD_2 !== undefined
+                        ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_2, 'TEXCOORD_2')
+                        : null;
+                const uv4 =
+                    attrs.TEXCOORD_4 !== undefined
+                        ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_4, 'TEXCOORD_4')
+                        : null;
+                const uv5 =
+                    attrs.TEXCOORD_5 !== undefined
+                        ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_5, 'TEXCOORD_5')
+                        : null;
+                const uv6 =
+                    attrs.TEXCOORD_6 !== undefined
+                        ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_6, 'TEXCOORD_6')
+                        : null;
+                const uv7 =
+                    attrs.TEXCOORD_7 !== undefined
+                        ? readAccessorAsFloat(json, bin, attrs.TEXCOORD_7, 'TEXCOORD_7')
+                        : null;
+                let wind: Float32Array | null = null;
+                if (uv2) {
+                    wind = new Float32Array(vertexCount * 8);
+                    for (let i = 0; i < vertexCount; i++) {
+                        wind[i * 8] = uv2[i * 2];
+                        wind[i * 8 + 1] = uv2[i * 2 + 1];
+                        wind[i * 8 + 2] = uv4 ? uv4[i * 2 + 1] : 0;
+                        wind[i * 8 + 3] = uv5 ? uv5[i * 2] : 0;
+                        wind[i * 8 + 4] = uv5 ? uv5[i * 2 + 1] : 0;
+                        wind[i * 8 + 5] = uv6 ? uv6[i * 2] : 0;
+                        wind[i * 8 + 6] = uv6 ? uv6[i * 2 + 1] : 0;
+                        wind[i * 8 + 7] = uv7 ? uv7[i * 2] : 0;
+                    }
+                }
                 let indices =
                     prim.indices !== undefined
                         ? readAccessorUint32(json, bin, prim.indices)
@@ -338,6 +381,8 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
                 builder.normals.push(transformedNormals);
                 builder.uvs.push(uvs);
                 builder.anyUv = builder.anyUv || uvs !== null;
+                builder.wind.push(wind);
+                builder.anyWind = builder.anyWind || wind !== null;
                 const globalIndices = new Uint32Array(indices.length);
                 for (let i = 0; i < indices.length; i++) {
                     globalIndices[i] = indices[i] + base;
@@ -376,11 +421,23 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
                 offset += count * 2;
             }
         }
+        let wind: Float32Array | null = null;
+        if (builder.anyWind) {
+            wind = new Float32Array(builder.vertexCount * 8);
+            let offset = 0;
+            for (let c = 0; c < builder.wind.length; c++) {
+                const chunk = builder.wind[c];
+                const count = builder.positions[c].length / 3;
+                if (chunk) wind.set(chunk, offset);
+                offset += count * 8;
+            }
+        }
         sections.push({
             material: builder.material,
             positions: concatFloat32(builder.positions),
             normals: concatFloat32(builder.normals),
             uvs,
+            wind,
             indices: concatUint32(builder.indices)
         });
     }
