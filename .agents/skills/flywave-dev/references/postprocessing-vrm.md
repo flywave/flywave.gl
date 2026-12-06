@@ -246,15 +246,30 @@ WorldToDecal（:261-279）。
   → 贴花被挡（实测：林冠缝隙里贴花只在缝隙出现，被树叶盖住的部分不显示）。
 - **专用 HalfFloat RTT 层**：层着色器每槽一个纹理采样 + 深度，WebGPU 默认
   单 stage 采样纹理上限 16——曾因 16 槽全展开 + 主链纹理 = 23 个绑定炸管线
-  （Invalid PipelineLayout）。所以贴花贡献渲染进独立 RTT（premultiplied
-  rgb + 累积 alpha），主链只多付一个纹理；容量分带 [4,8,12,14]，跨带才
-  重建（`decalCapacityFor`），带内增删只写 uniform（fogLight 契约）。
+  （Invalid PipelineLayout）。所以贴花贡献渲染进独立 RTT（预乘 rgba），主链
+  只多付一个纹理；容量分带 [4,8,12,14]，跨带才重建（`decalCapacityFor`），
+  带内增删只写 uniform（fogLight 契约）。
+- **叠放顺序 = 注册顺序，后注册的在上**（2026-12-06 修）：UE 每个贴花是独立
+  混合 pass，按 `SortDecalList` 顺序画（DecalRenderingShared.cpp:457-487，
+  `SortOrder` 升序——"to allow control over composited result"，靠后者在上）；
+  层内等价写法是按槽位顺序 source-over：`layer = over(layer, decal)`。旧实现
+  `alpha × (1 − layerAlpha)` 的"垫底"累积 = 把 UE 序列倒着画（先注册的在上），
+  已废。已注册的 def 改 `position`/`yaw` 后再 `addDecal` 是**原地更新**
+  （Map.set 保序、保槽位）；opacity/emissive/fade 每帧从 def 读，不用重注册。
 - **盒轴来自投影**：世界系在 globe 投影下是 ECEF，"下"不是 -Z——
   `MapView.addDecal` 用 `projection.surfaceNormal(worldPos)` 求局部 up，
-  叉乘世界极轴得 east/north，yaw 在切平面内旋转。**坑：`new
+  叉乘世界极轴得 east/north，yaw 在切平面内旋转（逆时针为正）。**坑：`new
   THREE.Vector3(vector3LikeObject)` 不支持对象入参**（构造器是
   (x,y,z)，传对象会让 x=对象本体、y=z=0），必须逐分量拷贝——曾因此整盒
   变成 NaN 轴，贴花立成竖牌。
+- **图案朝向（两处缺一不可，2026-12-06 修，曾致整图沿对角线镜像、文字反写）**：
+  1. 贴花纹理必须 `flipY = false`（MapRenderingManager.addDecal 的加载回调）。
+     UE 的 UV 公式 `DecalUVs = SwizzlePos.xy`（U 沿部件局部 Z、V 沿局部 Y）
+     默认 **D3D 左上原点**贴图；three 默认左下（GL flipY），同一公式差一个 V
+     翻转 = 镜像。
+  2. yaw = 0 的盒帧：X = 局部下（投影轴）、Y = 南（贴图 V/向下）、Z = 东
+     （贴图 U/向右）≙ UE rotator (Pitch −90, Yaw 90, Roll 0)：贴图上边指北，
+     站在南边看是正的。三轴保持 UE 左手序（Y × Z = −X），破坏即镜像。
 - **UV 梯度**：UE 邻像素技法（±1 texel 各自重建深度→UV，两侧差取短），
   经 `textureNode.grad(dx, dy)` 显式梯度采样（textureSampleGrad）——既带
   修正后的 mip 选择，也使采样合法于逐像素非均匀分支（`.sample()` 的隐式
@@ -266,8 +281,53 @@ WorldToDecal（:261-279）。
 - 主题 `postEffects.decals.enabled` 只武装层 pass；实例走运行时 API（主题
   面不适合逐实例贴花，与 fogLight 同理）。纹理异步加载：resolve 后写
   `vrm.decalTextures`，`updateDecals` 逐帧按槽位同步进持久纹理槽
-  `.value`（LUT 换装机制），不重建。示例旋钮：nanite-test `?decal=1`
-  （`&decpos=<dx>,<dy>` 场景系米级偏移，把贴花挪出/挪入林冠做遮挡 A/B）。
+  `.value`（LUT 换装机制），不重建。
+- **示例与用例：`fx-decal/`**（独立页，不寄宿 nanite-test）。台地广场 + 柱环
+  在 `fx-decal/scene.ts`，贴花与用例共用该文件的广场局部坐标
+  （x=东、y=北、z=上，原点 = 广场顶中心，与 `addDecal` 的贴花帧同一套）。
+  `?test=1` 跑 `decal-kernel-tests.ts` 两条用例（见下"贴花页/用例坑"）。
+
+### 贴花页 / 用例坑（2026-12-06，整日排查的真实根因）
+
+"贴花看不见"当天的根因：页面三个（锚点朝向、机位丢海拔、贴图画法）、
+引擎两个（镜像、叠放顺序），逐条都有证据：
+
+1. **`MapAnchors` 只改位置不转朝向**（MapAnchors.update：`position =
+   project(anchor) − cameraPosition`，每帧覆写）。锚点网格的局部轴 = ECEF
+   轴——"水平"广场实际绕极轴倾斜（站点纬度 36.5° → 倾 53.5°），从朝北相机
+   看只剩一条侧棱；而贴花盒按当地法线水平，只与倾斜板交出一条线。**场景
+   必须挂在一个带四元数的锚点 Group 上**（`Matrix4.makeBasis(east, north,
+   up)` → `quaternion.setFromRotationMatrix`，网格全作子节点，范式同
+   `fx-ssao-probe/probeScene.ts`）；直接给锚点网格 `position.setZ(…)` 会被
+   覆写。
+2. **`mapView.lookAt` 的 plain `{lat, lng, alt}` 会丢 alt**：`GeoCoordinates.
+   fromObject` 对 `{lat,lng}` 形态走 `isLatLngLike` 分支，只取经纬度
+   （`LatLngLike` 类型本身没有 alt）。带海拔要用 `{latitude, longitude,
+   altitude}` 或 `GeoCoordinates` 实例；`createExampleMap` 的 `lookAt.target`
+   是替你转成 GeoCoordinates 的所以页面起始机位没问题。`distance` 是相对
+   目标点（含海拔）的斜距；`zoomLevel` 换算距离时乘以视口高，构图随窗口
+   变，固定构图用 `distance`。
+3. **地形相机碰撞会推开 lookAt 机位**：演示页 `terrain.enableCameraCollision
+   = false`（SSAO 探针同款）。
+4. **canvas 画 45° 条纹只覆盖半个贴图**：`translate(d,0).rotate(45°).
+   fillRect(0,−N,w,2N)` 画出的条带是 `x+y≈d` 线，`d` 必须扫满 0..2·size
+   （扫 0..size 只画左上三角）——看起来像"贴花只有一半有图案"，实为贴图
+   残缺。判别法：层 RTT 统计里贴花内 alpha 全 1、图案占比与视角无关。
+5. **层 RTT 读回行序自上而下**（行 0 = 屏幕顶行），值是预乘线性 half。
+6. **内置浏览器限帧时地形未加载完 = 整屏单色底**，加上页面自己摆的纯色
+   测试体，极易被误读成"合成采样到垃圾纹理"——曾据此立过一个不存在的
+   引擎 bug。**判渲染污染类问题前先在无界面 Chrome 跑同一 bundle + 读错误
+   日志**（两环境一致 + 零 GPU/页面错误 = 不是管线问题），再查场景本身。
+
+用例法（`fx-decal/decal-kernel-tests.ts`）：相机钉到广场顶正上方（tilt 0、
+heading 0，北朝上），广场顶恰在相机正下方 D 处 → 米/像素 = 2·D·tan(fov/2)/
+画布高，每个贴花的屏幕尺寸可解析算出。`decalCoverage`：纯洋红探针贴在
+广场顶，像素数 = 解析面积（±20%）；同盒悬空 200 m → 贡献恰 0（盒剔除）；
+开关 enabled → 清零/回来。`decalOrientation`：四象限标定贴图（最后注册 =
+最上层）在 ±22% 处取样——yaw 0 左上→西北…（不镜像），yaw +90° 逆时针。
+两条都做过反向验证：改回 `flipY=true` / 旧的垫底累积，用例立刻变红。机位
+还原用引擎自己的机位描述（`target` + `targetDistance` + `tilt`/`heading`，
+即 `MapView.tilt = …` setter 内部走的同一条 lookAt 路径）。
 
 ## 改 VRM 的注意事项
 
