@@ -278,14 +278,28 @@ WorldToDecal（:261-279）。
   （UE decal 组件约定，投影方向 = 盒局部 X = 局部"下"）。投影轴半深要盖住
   表面起伏（盒淡出 saturate(4-4·|os.x|) 在两端外 25% 渐隐，DeferredDecal
   .usf:185），贴地要留余量。
+- **地形贴花的盒深由高程数据推导，不手填**（`fx-decal/scene.ts`
+  `terrainRelief`/`terrainBox`）：在足迹上按 9×9 采样
+  `mapView.elevationProvider.getHeight`，取 min/max；盒心放中位高度，半深 =
+  起伏/2 ÷ 0.75 + 余量（起伏须落在全权重区内，余量留给网格 LOD 与高程瓦片
+  的差异）。两个数据事实：① **provider 对未加载的瓦片返回 0**（本场地海拔
+  300 m 上下，非正采样 = 数据未到），且它不会主动请求瓦片——高程随可见瓦片
+  流式到来，贴花要轮询到数据到位再落；② 先到的可能是粗级祖先瓦片，后续细化
+  时起伏可能变大，所以页面按 1 Hz 复核"盒子还装得下吗"，装不下就原地重注册
+  （`position.altitude` + `size`，保槽位保序）。实测效果：300 m 棋盘贴花跨在
+  120 m 起伏的冲沟上，图案随沟壑变形、边框贴地；俯视近正方形（垂直盒投影）。
 - 主题 `postEffects.decals.enabled` 只武装层 pass；实例走运行时 API（主题
   面不适合逐实例贴花，与 fogLight 同理）。纹理异步加载：resolve 后写
   `vrm.decalTextures`，`updateDecals` 逐帧按槽位同步进持久纹理槽
   `.value`（LUT 换装机制），不重建。
 - **示例与用例：`fx-decal/`**（独立页，不寄宿 nanite-test）。台地广场 + 柱环
-  在 `fx-decal/scene.ts`，贴花与用例共用该文件的广场局部坐标
-  （x=东、y=北、z=上，原点 = 广场顶中心，与 `addDecal` 的贴花帧同一套）。
-  `?test=1` 跑 `decal-kernel-tests.ts` 两条用例（见下"贴花页/用例坑"）。
+  + 两张地形贴花（D 冲沟、E 西坡）都在 `fx-decal/scene.ts`，贴花、视角与用例
+  共用该文件的广场局部坐标（x=东、y=北、z=上，原点 = 广场顶中心，与
+  `addDecal` 的贴花帧同一套）。默认视角是全景（`VIEWS.overview`），GUI 的
+  "View / 视角"可切广场特写 / D / E；视角用 `width`（铺满给定地面宽度）或
+  `distance` 定义——竖屏面板按宽度算距离会自动后退，横竖屏构图一致。
+  `?test=1` 跑 `decal-kernel-tests.ts` 三条用例（见下"贴花页/用例坑"）；
+  测试模式下页面自己的地形贴花不挂（异步落地的贴花会压在用例探针上）。
 
 ### 贴花页 / 用例坑（2026-12-06，整日排查的真实根因）
 
@@ -307,6 +321,8 @@ WorldToDecal（:261-279）。
    是替你转成 GeoCoordinates 的所以页面起始机位没问题。`distance` 是相对
    目标点（含海拔）的斜距；`zoomLevel` 换算距离时乘以视口高，构图随窗口
    变，固定构图用 `distance`。
+   演示页构图注意：GUI 面板占右上角，场景要落在它下方——把 `lookAt` 的 target
+   抬高/偏移即可让整组画面下移（fx-decal 全景：target 东移 120 m、抬到 640 m）。
 3. **地形相机碰撞会推开 lookAt 机位**：演示页 `terrain.enableCameraCollision
    = false`（SSAO 探针同款）。
 4. **canvas 画 45° 条纹只覆盖半个贴图**：`translate(d,0).rotate(45°).
@@ -325,7 +341,12 @@ heading 0，北朝上），广场顶恰在相机正下方 D 处 → 米/像素 =
 广场顶，像素数 = 解析面积（±20%）；同盒悬空 200 m → 贡献恰 0（盒剔除）；
 开关 enabled → 清零/回来。`decalOrientation`：四象限标定贴图（最后注册 =
 最上层）在 ±22% 处取样——yaw 0 左上→西北…（不镜像），yaw +90° 逆时针。
-两条都做过反向验证：改回 `flipY=true` / 旧的垫底累积，用例立刻变红。机位
+`decalTerrain`：机位钉到地形贴花 D 足迹中心正上方（海拔 = 足迹地形中位
+高度），按高程推导盒深的洋红探针应覆盖内缩足迹（82%，地形高低让各点到
+相机距离变化 ±10%）≥90%；同位置换 5 m 浅盒须漏掉大半（盒剔除对起伏有效，
+也证明场地有起伏、量测有区分力）；高程数据没到则跳过。
+三条都做过反向验证：改回 `flipY=true` / 旧的垫底累积 / 让盒剔除忽略深度轴，
+对应用例立刻变红。机位
 还原用引擎自己的机位描述（`target` + `targetDistance` + `tilt`/`heading`，
 即 `MapView.tilt = …` setter 内部走的同一条 lookAt 路径）。
 
