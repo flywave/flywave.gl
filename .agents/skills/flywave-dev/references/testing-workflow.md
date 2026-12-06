@@ -15,6 +15,7 @@
 | `pnpm start` | examples dev server | webpack 源码直连各包 src，热更；**目检渲染首选** |
 | `pnpm --filter <pkg> test` | 单包 Node 单测 | mocha 跑该包已编译 `lib/` 的 `test/*.js`；改动后最小验证闭环 |
 | `pnpm prettier` / `pnpm eslint` | 格式与 lint 门禁 | 修复：`prettier:fix` / `eslint:fix` |
+| `pnpm --filter @flywave/flywave-examples run tsc` | examples 类型门 | examples 的 `build` 脚本是 webpack，**当前断**（codebrowser 入口 highlight.js@10.7.3 CSS 报 `No template for dependency: ModuleHotAcceptDependency`，与本仓代码无关）；类型检查走 `tsc` 脚本。⚠️ examples tsconfig 无 outDir（composite:false/declaration:false），tsc 裸跑会把 `src/**/*.js` **原地喷一脸**（git 可见的 ??，跑完要清）；mapview 的 `.gitignore` 有 `*.js`/`*.d.ts` 规则，喷进去的产物 git status **看不见**，清理由要用 find(mtime+有源 sibling) 不要只信 git status。另：**根目录裸跑 `tsc --build` 是炸弹**（root tsconfig 无 references，整仓单项目编译=1.2 万 TS5055 且全仓喷产物），全链类型检查=各包 `tsc --build` |
 | `pnpm performance-test-node` | Node 性能测试 | ts-mocha 跑 `test/performance/` |
 | `pnpm docs` | 重新生成 API 文档 | api-extractor → `docs/docs/api/`（**机器生成，勿手改**） |
 
