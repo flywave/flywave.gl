@@ -47,6 +47,19 @@ namespace
     };
     //（本管线恒 [false][false][false]；表结构保留 Cluster.cpp:55-62 形状，其余实例化不可达）
 
+    /* FMeshSimplifier::VertRefCount（protected）只读访问器：Compact 复用该数组存放
+     * 幸存顶点的 旧→新 映射（Compact 前是引用计数）。风通道穿透用它把旁路保存的
+     * 原始风值按幸存顶点写回簇顶点数组。不加虚函数、不改任何简化状态/算法。 */
+    class FWindPassThroughSimplifier : public FMeshSimplifier
+    {
+    public:
+        FWindPassThroughSimplifier(float* InVerts, uint32 InNumVerts, uint32* InIndexes, uint32 InNumIndexes, int32* InMaterialIndexes, uint32 InNumAttributes)
+            : FMeshSimplifier(InVerts, InNumVerts, InIndexes, InNumIndexes, InMaterialIndexes, InNumAttributes)
+        {
+        }
+        const TArray<uint32>& GetVertRefCounts() const { return VertRefCount; }
+    };
+
     // Cluster.cpp:66-101 CopyVertices（无切线/颜色/骨骼段为死分支）
     void CopyVertices(const FMeshVertexView& InVerts, FVertexArray& OutVerts, uint32 NewIndex, uint32 OldIndex)
     {
@@ -57,6 +70,14 @@ namespace
             FVector2f& DstUV = *OutVerts.GetUVs(NewIndex);
             DstUV.X = InVerts.UVs[OldIndex].X;
             DstUV.Y = InVerts.UVs[OldIndex].Y;
+        }
+        // 风通道（每顶点 8 f32）纯穿透：按值原样带走，不参与任何计算（本管线扩展）
+        if (OutVerts.Format.bHasWind && InVerts.Wind)
+        {
+            float* DstWind = OutVerts.GetWind(NewIndex);
+            const float* SrcWind = InVerts.Wind + (size_t)OldIndex * 8;
+            for (uint32 k = 0; k < 8; k++)
+                DstWind[k] = SrcWind[k];
         }
     }
 
@@ -85,6 +106,9 @@ FCluster::FCluster(
     const FAdjacency& Adjacency)
 {
     Verts.Format = InFormat;
+    // 风通道有无由源顶点视图决定（编排层 AddMesh 的格式字面量不带此位——
+    // FClusterDAG::AddMesh 亦不落盘格式参数）；视图带 Wind 指针 = 簇顶点扩到 16 f32
+    Verts.Format.bHasWind = InVerts.Wind != nullptr;
     Verts.InitFormat();
 
     GUID = (uint64(Begin) << 32) | End;
@@ -245,6 +269,8 @@ FCluster::FCluster(const TArray<FClusterRef>& ChildrenRefs, const TArray<FCluste
     }
 
     Verts.Format.NumTexCoords = 1; // 本管线恒 1 套 UV（其余格式位恒 false）
+    // 风通道格式从子簇继承（子簇间一致：同源网格同有无；整顶点拷贝路径自动携带）
+    Verts.Format.bHasWind = AllClusters[ChildrenRefs[0].ClusterIndex].Verts.Format.bHasWind;
     Verts.InitFormat();
 
     Verts.Reserve(NumVertsGuess);
@@ -406,6 +432,13 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
     float ScaledTargetError = TargetError * PositionScale;
 
     uint32 NumAttributes = Verts.GetVertSize() - 3;
+    /* 风通道（8 f32）纯穿透：不进 QEM 的属性集（不读取权重、不参与插值/回写），
+     * 属性集保持 normal3+uv2 = 5，与无风时完全一致。 */
+    const bool bHasWind = Verts.Format.bHasWind;
+    if (bHasWind)
+    {
+        NumAttributes -= 8;
+    }
     std::vector<float> AttributeWeights;
 
     // Normal
@@ -429,9 +462,35 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
         AttributeWeights.push_back(UVWeight);
     }
 
-    FMeshSimplifier Simplifier(Verts.Array.data(), Verts.Num(), Indexes.GetData(), Indexes.Num(), MaterialIndexes.GetData(), NumAttributes);
+    /* ---- 风通道穿透缓冲 ----
+     * FMeshSimplifier 的顶点世界 = 紧凑 [pos3 | attrs...]（步长 3+NumAttributes），
+     * 折叠时对所有属性插值并回写。风通道必须原样随幸存顶点保留，故有风时：
+     *   1) 影子缓冲 ShadowVerts（步长 8）喂简化器，风值 ShadowWind 旁路保存；
+     *   2) Compact 后按 VertRefCount 的 旧→新 映射把幸存顶点的简化数据 + 原始风值
+     *      写回簇顶点数组（见下方重建块）。
+     * 无风时 SimplifyVertBuffer 即 Verts.Array.data()（步长 8 = VertSize），与原文
+     * 逐字节同一路径。 */
+    std::vector<float> ShadowVerts;
+    std::vector<float> ShadowWind;
+    std::vector<uint8> WindAlive;
+    float* SimplifyVertBuffer = Verts.Array.data();
+    if (bHasWind)
+    {
+        const uint32 NumVertsIn = Verts.Num();
+        ShadowVerts.resize((size_t)NumVertsIn * 8);
+        ShadowWind.resize((size_t)NumVertsIn * 8);
+        for (uint32 i = 0; i < NumVertsIn; i++)
+        {
+            FMemory::Memcpy(&ShadowVerts[(size_t)i * 8], Verts.Fetch<float>(i, 0), 8 * sizeof(float));
+            FMemory::Memcpy(&ShadowWind[(size_t)i * 8], Verts.GetWind(i), 8 * sizeof(float));
+        }
+        SimplifyVertBuffer = ShadowVerts.data();
+    }
 
-    //（Cluster.cpp:1028 LockedEdges 表：坐标对 → 外部邻接数；查询顺序与收集一致）
+    FWindPassThroughSimplifier Simplifier(SimplifyVertBuffer, Verts.Num(), Indexes.GetData(), Indexes.Num(), MaterialIndexes.GetData(), NumAttributes);
+
+    //（Cluster.cpp:1028 LockedEdges 表：坐标对 → 外部邻接数；查询顺序与收集一致。
+    //  位置从简化器缓冲读：无风 = Verts.Array 同一指针，有风 = 影子缓冲）
     std::map<std::pair<FVector3f, FVector3f>, uint8> LockedEdges;
     for (size_t EdgeIndex = 0; EdgeIndex < ExternalEdges.size(); EdgeIndex++)
     {
@@ -440,8 +499,8 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
             uint32 VertIndex0 = Indexes[EdgeIndex];
             uint32 VertIndex1 = Indexes[Cycle3(EdgeIndex)];
 
-            const FVector3f& Position0 = Verts.GetPosition(VertIndex0);
-            const FVector3f& Position1 = Verts.GetPosition(VertIndex1);
+            const FVector3f& Position0 = *reinterpret_cast<const FVector3f*>(&SimplifyVertBuffer[(size_t)VertIndex0 * (3 + NumAttributes)]);
+            const FVector3f& Position1 = *reinterpret_cast<const FVector3f*>(&SimplifyVertBuffer[(size_t)VertIndex1 * (3 + NumAttributes)]);
 
             Simplifier.LockPosition(Position0);
             Simplifier.LockPosition(Position1);
@@ -465,9 +524,40 @@ float FCluster::SimplifyTriangles(bool bLerpUVs, float MaxEdgeLengthFactor, uint
     check(Simplifier.GetRemainingNumVerts() > 0);
     check(Simplifier.GetRemainingNumTris() > 0);
 
+    //（Compact 前引用计数 > 0 = 幸存；Compact 把该数组复用为 旧→新 映射，故先快照）
+    if (bHasWind)
+    {
+        const TArray<uint32>& RefCounts = Simplifier.GetVertRefCounts();
+        WindAlive.resize(Verts.Num());
+        for (uint32 i = 0; i < Verts.Num(); i++)
+        {
+            WindAlive[i] = RefCounts[i] > 0 ? 1 : 0;
+        }
+    }
+
     Simplifier.Compact();
 
     Verts.SetNum(Simplifier.GetRemainingNumVerts());
+    if (bHasWind)
+    {
+        // 风通道穿透写回：每幸存顶点前 8 f32 = 简化后的 pos/normal/uv（影子缓冲——
+        // 与 Compact 原地搬移的字节一致），后 8 f32 = 原始风值（旁路缓冲，QEM 未触碰）。
+        // Compact 保持幸存顶点相对次序，VertRefCount[旧号] = 新号（幸存位恰为
+        // 0..Remaining-1 各一次，全槽位覆盖）。
+        const TArray<uint32>& VertMap = Simplifier.GetVertRefCounts();
+        const uint32 NumVertsIn = (uint32)WindAlive.size();
+        for (uint32 Old = 0; Old < NumVertsIn; Old++)
+        {
+            if (!WindAlive[Old])
+                continue;
+            const uint32 New = VertMap[Old];
+            // pnu 从影子缓冲的 New 槽取：Compact 把幸存顶点搬去紧凑前缀，Old 槽可能已被
+            // 后续顶点的搬移覆写（New 槽才是 Compact 落下的最终字节）。风值从旁路缓冲按
+            // Old 槽取——ShadowWind 不参与 Compact，幸存顶点的原始风值未被动过。
+            FMemory::Memcpy(Verts.Fetch<float>(New, 0), &ShadowVerts[(size_t)New * 8], 8 * sizeof(float));
+            FMemory::Memcpy(Verts.GetWind(New), &ShadowWind[(size_t)Old * 8], 8 * sizeof(float));
+        }
+    }
     Indexes.SetNum(Simplifier.GetRemainingNumTris() * 3);
     MaterialIndexes.SetNum(Simplifier.GetRemainingNumTris());
     ExternalEdges.Init( 0, Simplifier.GetRemainingNumTris() * 3 ); // Cluster.cpp:1085 Init(0,N) 零填充，SetNum 残留旧旗标=漏抄

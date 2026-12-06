@@ -51,6 +51,14 @@ export interface MeshSectionData {
     indices: Uint32Array;
     /** 每三角形材质 id（段内） */
     materialIds: Uint16Array;
+    /**
+     * SpeedTree 风通道（每顶点 8 f32，SpeedTreeImportFactory.cpp:2728-2776 约定）：
+     * [0]=枝权重 UV2.x、[1]=枝方向打包 UV2.y（UnpackNormalFromFloat 还原）、
+     * [2..4]=锚点 xyz（叶几何的枝基点，UV4.y/UV5.xy；LeafRippleTrigOffset 由锚点导出）、
+     * [5]=叶缩放 UV6.x、[6]=生长向打包 UV6.y、[7]=涟漪向打包 UV7.x（叶组号/leaf2 不入块——单叶组）。
+     * null = 无风通道；有无必须在段间一致（dag/encode 按 hasWind 统一处理）。
+     */
+    wind?: Float32Array | null;
 }
 
 export interface BuildDagOptions {
@@ -72,6 +80,10 @@ function serializeSections(sections: MeshSectionData[], bLerpUVs: boolean, maxEd
         parts.push(b);
     };
     pushU32(sections.length);
+    const hasWindAll = sections.every(
+        sec => sec.wind != null && sec.wind.length === (sec.positions.length / 3) * 8
+    );
+    pushU32(hasWindAll ? 1 : 0);
     for (const sec of sections) {
         const numVerts = sec.positions.length / 3;
         pushU32(numVerts);
@@ -81,6 +93,10 @@ function serializeSections(sections: MeshSectionData[], bLerpUVs: boolean, maxEd
             parts.push(Buffer.from(sec.uvs.buffer, sec.uvs.byteOffset, sec.uvs.byteLength));
         } else {
             parts.push(Buffer.alloc(numVerts * 8)); // 无 UV 源：填零
+        }
+        // 风通道块（hasWindAll 才有；C++ 侧按同一旗标解析）
+        if (hasWindAll) {
+            parts.push(Buffer.from(sec.wind!.buffer, sec.wind!.byteOffset, sec.wind!.byteLength));
         }
         pushU32(sec.indices.length);
         parts.push(Buffer.from(sec.indices.buffer, sec.indices.byteOffset, sec.indices.byteLength));
@@ -152,7 +168,7 @@ function parseDagCliOutput(out: Buffer): {
     const numClusters = u32();
     for (let ci = 0; ci < numClusters; ci++) {
         const numVerts = u32();
-        const verts = new Float32Array(numVerts * 8);
+        const verts = new Float32Array(numVerts * 16);
         for (let i = 0; i < verts.length; i++) verts[i] = f32();
         const numIndexes = u32();
         const indices = new Uint32Array(numIndexes);
@@ -217,11 +233,12 @@ function parseDagCliOutput(out: Buffer): {
 /* ---------- 组装 TS Cluster（对齐 encode.ts 消费面） ---------- */
 function materializeClusters(cliClusters: DagCliCluster[]): Cluster[] {
     return cliClusters.map(c => {
-        const vertexCount = c.verts.length / 8;
+        const vertexCount = c.verts.length / 16;
         const pool: VertexPool = {
             positions: new Float32Array(vertexCount * 3),
             normals: new Float32Array(vertexCount * 3),
             uvs: new Float32Array(vertexCount * 2),
+            wind: new Float32Array(vertexCount * 8),
             vertexCount,
             // 位置身份全坐标化（UE 同款）：池内局部序号，不跨池使用
             positionIds: (() => {
@@ -231,14 +248,16 @@ function materializeClusters(cliClusters: DagCliCluster[]): Cluster[] {
             })()
         };
         for (let v = 0; v < vertexCount; v++) {
-            pool.positions[v * 3] = c.verts[v * 8];
-            pool.positions[v * 3 + 1] = c.verts[v * 8 + 1];
-            pool.positions[v * 3 + 2] = c.verts[v * 8 + 2];
-            pool.normals[v * 3] = c.verts[v * 8 + 3];
-            pool.normals[v * 3 + 1] = c.verts[v * 8 + 4];
-            pool.normals[v * 3 + 2] = c.verts[v * 8 + 5];
-            pool.uvs[v * 2] = c.verts[v * 8 + 6];
-            pool.uvs[v * 2 + 1] = c.verts[v * 8 + 7];
+            pool.positions[v * 3] = c.verts[v * 16];
+            pool.positions[v * 3 + 1] = c.verts[v * 16 + 1];
+            pool.positions[v * 3 + 2] = c.verts[v * 16 + 2];
+            pool.normals[v * 3] = c.verts[v * 16 + 3];
+            pool.normals[v * 3 + 1] = c.verts[v * 16 + 4];
+            pool.normals[v * 3 + 2] = c.verts[v * 16 + 5];
+            pool.uvs[v * 2] = c.verts[v * 16 + 6];
+            pool.uvs[v * 2 + 1] = c.verts[v * 16 + 7];
+            // 风通道：块内偏移 [8..16) 原样穿透（C++ 已逐位对账）
+            for (let k = 0; k < 8; k++) pool.wind![v * 8 + k] = c.verts[v * 16 + 8 + k];
         }
 
         const triMaterials = new Uint16Array(c.materials.length);

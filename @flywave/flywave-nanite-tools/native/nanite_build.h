@@ -47,6 +47,9 @@ using Nanite::FEdgeHash;
 using Nanite::HashPosition;
 
 /* ---------- FVertexFormat（Cluster.h:46-88，本管线恒 [no tangents][no curve][no colors] + 1 UV） ---------- */
+/* bHasWind：SpeedTree 风通道（每顶点 8 f32：[枝权重, 锚点xyz, 叶风xyz, 叶组号]），
+ * 排在全部 UE 段之后（GetWindOffset = 骨骼影响段末尾）。纯穿透属性：QEM/简化/
+ * Sanitize 不读不改，仅随顶点拷贝整体搬运（本管线扩展，UE 无对应段）。 */
 struct FVertexFormat
 {
     uint8 NumTexCoords = 0;
@@ -54,6 +57,7 @@ struct FVertexFormat
     bool bHasTangents = false;
     bool bHasCurveRadius = false;
     bool bHasColors = false;
+    bool bHasWind = false;
 
     FORCEINLINE bool Matches(const FVertexFormat& Other) const
     {
@@ -62,13 +66,15 @@ struct FVertexFormat
             NumBoneInfluences == Other.NumBoneInfluences &&
             bHasTangents == Other.bHasTangents &&
             bHasCurveRadius == Other.bHasCurveRadius &&
-            bHasColors == Other.bHasColors;
+            bHasColors == Other.bHasColors &&
+            bHasWind == Other.bHasWind;
     }
     FORCEINLINE uint8 GetCurveRadiusOffset() const { return 6 + (bHasTangents ? 4 : 0); }
     FORCEINLINE uint8 GetColorOffset() const { return GetCurveRadiusOffset() + (bHasCurveRadius ? 4 : 0); }
     FORCEINLINE uint8 GetUVOffset() const { return GetColorOffset() + (bHasColors ? 4 : 0); }
     FORCEINLINE uint8 GetBoneInfluenceOffset() const { return GetUVOffset() + (NumTexCoords * 2); }
-    FORCEINLINE uint8 GetVertSize() const { return GetBoneInfluenceOffset() + (NumBoneInfluences * 2); }
+    FORCEINLINE uint8 GetWindOffset() const { return GetBoneInfluenceOffset() + (NumBoneInfluences * 2); }
+    FORCEINLINE uint8 GetVertSize() const { return GetWindOffset() + (bHasWind ? 8 : 0); }
 };
 
 /* ---------- FVertexArray（Cluster.h:90-191 + Cluster.cpp FindOrAddHash/Sanitize） ---------- */
@@ -84,6 +90,7 @@ private:
     uint8 ColorOffset = 0;
     uint8 UVOffset = 0;
     uint8 BoneInfluenceOffset = 0;
+    uint8 WindOffset = 0;
     uint8 VertSize = 0;
 
 public:
@@ -96,6 +103,7 @@ public:
         ColorOffset = Format.GetColorOffset();
         UVOffset = Format.GetUVOffset();
         BoneInfluenceOffset = Format.GetBoneInfluenceOffset();
+        WindOffset = Format.GetWindOffset();
         VertSize = Format.GetVertSize();
     }
 
@@ -141,7 +149,8 @@ public:
             FVector3f& Normal = GetNormal(VertexIndex);
             SanitizeVector(Normal, FltThreshold, FVector3f::UpVector);
 
-            //（bHasTangents / bHasCurveRadius / bHasColors 段在本管线恒 false，见 Cluster.cpp:2419-2458）
+            //（bHasTangents / bHasCurveRadius / bHasColors 段在本管线恒 false，见 Cluster.cpp:2419-2458；
+            //  bHasWind 风通道为纯穿透属性，UE 无对应段——刻意不清洗，保持源值原样）
             if (Format.NumTexCoords > 0)
             {
                 FVector2f* UVs = GetUVs(VertexIndex);
@@ -178,10 +187,13 @@ public:
     FORCEINLINE float* GetAttributes(uint32 VertIndex) { return Fetch<float>(VertIndex, 3); }
     FORCEINLINE FVector3f& GetNormal(uint32 VertIndex) { return *Fetch<FVector3f>(VertIndex, 3); }
     FORCEINLINE FVector2f* GetUVs(uint32 VertIndex) { return Fetch<FVector2f>(VertIndex, UVOffset); }
+    // 风通道（仅 bHasWind 时存在；纯穿透——只随顶点拷贝，不参与任何计算）
+    FORCEINLINE float* GetWind(uint32 VertIndex) { return Fetch<float>(VertIndex, WindOffset); }
     FORCEINLINE const FVector3f& GetPosition(uint32 VertIndex) const { return *FetchC<FVector3f>(VertIndex, 0); }
     FORCEINLINE const float* GetAttributes(uint32 VertIndex) const { return FetchC<float>(VertIndex, 3); }
     FORCEINLINE const FVector3f& GetNormal(uint32 VertIndex) const { return *FetchC<FVector3f>(VertIndex, 3); }
     FORCEINLINE const FVector2f* GetUVs(uint32 VertIndex) const { return FetchC<FVector2f>(VertIndex, UVOffset); }
+    FORCEINLINE const float* GetWind(uint32 VertIndex) const { return FetchC<float>(VertIndex, WindOffset); }
 
     template< typename T >
     FORCEINLINE T* Fetch(uint32 VertIndex, uint32 Offset)
@@ -226,11 +238,14 @@ inline void CorrectAttributes(float* Attributes)
 }
 
 /* ---------- 源网格顶点视图（对齐 FConstMeshBuildVertexView 的字段访问面） ---------- */
+/* Wind：每顶点 8 f32 的 SpeedTree 风通道（可为 null = 无风）；纯穿透——叶簇构造
+ * 时按值拷入簇顶点，此后 split/合并整顶点拷贝自动携带，QEM 不读不改。 */
 struct FMeshVertexView
 {
     const FVector3f* Position = nullptr;
     const FVector3f* Normal = nullptr;
     const FVector2f* UVs = nullptr;
+    const float* Wind = nullptr;
     uint32 Num = 0;
 };
 

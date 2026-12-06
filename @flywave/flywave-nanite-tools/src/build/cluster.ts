@@ -12,6 +12,11 @@ export interface VertexPool {
     normals: Float32Array;
     /** 无 UV 时为 null */
     uvs: Float32Array | null;
+    /**
+     * SpeedTree 风通道（每顶点 8 f32：枝权重/枝方向打包/锚点 xyz/叶缩放/生长向打包/涟漪向打包，
+     * 布局见 dag.ts MeshSectionData.wind）。null = 资产无风通道。
+     */
+    wind: Float32Array | null;
     vertexCount: number;
     /**
      * 池内顶点的位置身份序号。位置身份全坐标化（UE 同款：焊接/锁/共享判定

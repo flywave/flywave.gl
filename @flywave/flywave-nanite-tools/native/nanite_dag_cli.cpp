@@ -10,11 +10,13 @@
  *
  * 输入（argv[1]，小端二进制）：
  *   u32 numSections
+ *   u32 hasWind                       // 1 = 每段 uv 块后带每顶点 32 字节风通道块
  *   每 section {
  *     u32 numVerts
  *     f32 positions[numVerts*3]
  *     f32 normals[numVerts*3]
  *     f32 uvs[numVerts*2]
+ *     f32 wind[numVerts*8]            // 仅 hasWind=1：[枝权重, 锚点xyz, 叶风xyz, 叶组号]
  *     u32 numIndexes
  *     u32 indexes[numIndexes]
  *     i32 materials[numIndexes/3]
@@ -26,7 +28,8 @@
  *   u32 numClusters
  *   每 cluster {
  *     u32 numVerts
- *     f32 verts[numVerts*8]            // [pos3, normal3, uv2]
+ *     f32 verts[numVerts*16]           // [pos3, normal3, uv2, wind8]；恒 16 f32/顶点
+ *                                      // （无风资产 wind8 全 0；有风资产穿透原值）
  *     u32 numIndexes
  *     u32 indexes[numIndexes]
  *     i32 materials[numIndexes/3]      // 24 位（UV 镜像位已抹）
@@ -106,6 +109,7 @@ int main(int argc, char** argv)
     Writer Out;
 
     const uint32 NumSections = In.U32();
+    const uint32 HasWind = In.U32();
 
     flynrt::FClusterDAG DAG;
     DAG.Settings.bLerpUVs = true;
@@ -116,6 +120,7 @@ int main(int argc, char** argv)
     std::vector<std::vector<float>> OwnedPositions(NumSections);
     std::vector<std::vector<float>> OwnedNormals(NumSections);
     std::vector<std::vector<float>> OwnedUVs(NumSections);
+    std::vector<std::vector<float>> OwnedWinds(NumSections);
     std::vector<std::vector<uint32>> OwnedIndexes(NumSections);
     std::vector<std::vector<int32>> OwnedMaterials(NumSections);
     std::vector<TArray<uint32>> OwnedIndexesArr(NumSections);
@@ -134,6 +139,14 @@ int main(int argc, char** argv)
         In.Bytes(Normals.data(), Normals.size() * 4);
         In.Bytes(UVs.data(), UVs.size() * 4);
 
+        // 风通道块（仅 hasWind=1）：每顶点 8 f32，纯穿透属性——原样送入 FMeshVertexView
+        std::vector<float>& Winds = OwnedWinds[si];
+        if (HasWind)
+        {
+            Winds.resize((size_t)NumVerts * 8);
+            In.Bytes(Winds.data(), Winds.size() * 4);
+        }
+
         const uint32 NumIndexes = In.U32();
         std::vector<uint32>& Indexes = OwnedIndexes[si];
         Indexes.resize(NumIndexes);
@@ -151,6 +164,7 @@ int main(int argc, char** argv)
         View.Position = reinterpret_cast<const FVector3f*>(Positions.data());
         View.Normal = reinterpret_cast<const FVector3f*>(Normals.data());
         View.UVs = reinterpret_cast<const FVector2f*>(UVs.data());
+        View.Wind = HasWind ? Winds.data() : nullptr;
         View.Num = NumVerts;
 
         FBounds3f VertexBounds;
@@ -186,12 +200,24 @@ int main(int argc, char** argv)
     flynrt::ConstrainClusters(DAG.Groups, DAG.Clusters);
     flynrt::VerifyClusterConstraints(DAG.Clusters);
 
-    /* ---- 输出 ---- */
+    /* ---- 输出 ----
+     * 顶点块恒定 16 f32/顶点（[pos3, normal3, uv2, wind8]，TS 侧无条件按 16 解析）：
+     * 有风资产 = 簇内原生 16 f32 直写（wind 为穿透原值）；无风资产簇内仍是 8 f32
+     * （旧格式零行为变化），逐顶点补 8 个 0 f32 风通道。 */
     Out.U32((uint32)DAG.Clusters.size());
     for (const flynrt::FCluster& C : DAG.Clusters)
     {
         Out.U32(C.Verts.Num());
-        Out.Bytes(C.Verts.Array.data(), (size_t)C.Verts.Num() * 8 * 4);
+        const uint32 VertFloats = C.Verts.GetVertSize();
+        for (uint32 v = 0; v < (uint32)C.Verts.Num(); v++)
+        {
+            Out.Bytes(C.Verts.Array.data() + (size_t)v * VertFloats, (size_t)VertFloats * 4);
+            if (VertFloats == 8)
+            {
+                static const float ZeroWind[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+                Out.Bytes(ZeroWind, sizeof(ZeroWind));
+            }
+        }
         Out.U32((uint32)C.Indexes.size());
         Out.Bytes(C.Indexes.data(), C.Indexes.size() * 4);
         for (int32 M : C.MaterialIndexes) Out.I32(M & 0xffffff);
