@@ -411,13 +411,17 @@ async function main(): Promise<void> {
             setTimeout(wireShadowViews, 200);
             return;
         }
+        // ?mvviews=N：合并剔除只用前 N 个级联（多视图诊断旋钮；缺省 = 全部级联）
+        const mvViews = Number.parseInt(new URLSearchParams(window.location.search).get("mvviews") ?? "", 10);
+        const limitViews = (lights: DirectionalLight[]): DirectionalLight[] =>
+            Number.isFinite(mvViews) && mvViews >= 1 ? lights.slice(0, mvViews) : lights;
         sys.setShadowViewsProvider(() => {
             const lights = csmHolder?.shadow?.shadowNode?.lights;
             if (Array.isArray(lights) && lights.length > 0) {
-                return lights;
+                return limitViews(lights);
             }
             resolveCsmHolder();
-            return csmHolder?.shadow?.shadowNode?.lights ?? [];
+            return limitViews(csmHolder?.shadow?.shadowNode?.lights ?? []);
         });
     };
     wireShadowViews();
