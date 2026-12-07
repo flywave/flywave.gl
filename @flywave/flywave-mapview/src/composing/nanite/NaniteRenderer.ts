@@ -1454,6 +1454,48 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (!cameras.includes(this.lastShadowView?.camera ?? null)) {
             return false;
         }
+        // 提供者接线晚于首个阴影帧时（页加载竞态），旧池按旧视图数创建——之后的每一帧合并
+        // prepare 都会视图数不匹配而回退旧路径，两条路径逐帧混切 = 阴影闪烁/拖尾（实机抓到）。
+        // 检测到旧池视图数不符：隐藏并摘除旧阴影段/光栅器，清池，按新级联数重建。
+        const stalePoolAsset = (): NaniteAsset | null => {
+            for (const mesh of this.m_active) {
+                const pool = this.m_shadowPipelines.get(mesh.asset);
+                if (pool !== undefined && pool.length > 0 && pool[0].viewCount !== cameras.length) {
+                    return mesh.asset;
+                }
+            }
+            return null;
+        };
+        if (stalePoolAsset() !== null) {
+            if (!this.m_mergedWarned) {
+                console.warn(
+                    "[nanite] 阴影多视图：旧割管线池视图数 %d ≠ 级联数 %d，重建阴影割管线池",
+                    (() => {
+                        const pool = this.m_shadowPipelines.get(stalePoolAsset() ?? this.m_active[0]?.asset);
+                        return pool?.[0]?.viewCount ?? -1;
+                    })(),
+                    cameras.length
+                );
+                this.m_mergedWarned = true;
+            }
+            for (const segments of this.m_shadowSegmentList) {
+                segments.root.visible = false;
+                segments.root.removeFromParent();
+            }
+            this.m_shadowSegmentList.length = 0;
+            this.m_shadowSegments.clear();
+            for (const segments of this.m_shadowPostSegmentList) {
+                segments.root.visible = false;
+                segments.root.removeFromParent();
+            }
+            this.m_shadowPostSegmentList.length = 0;
+            this.m_shadowPostSegments.clear();
+            this.m_shadowRasters.clear();
+            this.m_shadowRasterList.length = 0;
+            for (const mesh of this.m_active) {
+                this.m_shadowPipelines.delete(mesh.asset);
+            }
+        }
         const slots = cameras.map(camera => this.shadowSlotOf(camera));
         const slotStates = slots.map(slot => this.m_shadowShared.slotState(slot));
         const useOrthoCull = ortho || clampToNearPlane;
