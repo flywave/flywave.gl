@@ -235,15 +235,20 @@ const shadowCutCase: NaniteTestCase = {
             mergedLights && mergedLights.length > 0
                 ? mergedLights.map(light => light.shadow.camera)
                 : [view.camera];
-        // FPackedView::UpdateLODScales（NaniteShared.cpp:195）：ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSizeY
-        const kExpectedFor = (rows: { viewId: Uint32Array }, row: number): number => {
-            const camera = cascadeCameras[rows.viewId[row]] ?? view.camera;
-            return 0.5 * camera.projectionMatrix.elements[5] * view.height;
-        };
-        const snapshots = await snapshotShadowPipelines(shadow.pipelines, ctx.renderer);
+        // FPackedView::UpdateLODScales（NaniteShared.cpp:195）：ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSizeY。
+        // 期望值取【prepare 时】管线自己记录的逐视图 k（锚点）：CSM 级联范围随 closestObjectSize
+        // 逐帧重推导，快照时刻的相机投影可能与 prepare 时不同（瞬态），锚点才是"计算时用的参数"。
+        const kExpectedFor = (pipeline: GpuCutPipeline, rows: { viewId: Uint32Array }, row: number): number =>
+            pipeline.preparedViewKs[rows.viewId[row]] ?? 0;
+        // 漂移重试：closestObjectSize 钳制瞬态会让 prepare 时锚点与快照时相机错位——失效重跑
+        // prepare（锚点随当前相机更新）后再校验；收敛后仍漂 = 真 bug
+        const checkOnce = async (): Promise<string | null> => {
+        let snapshots = await snapshotShadowPipelines(shadow.pipelines, ctx.renderer);
+        let drifted = false;
         let checked = 0;
         let mismatch = 0;
         let first = "";
+        let perPipelineDrift = "";
         for (const { pipeline, inputs, full, readback } of snapshots) {
             if (!inputs || !full || inputs.count === 0) continue;
             // Initializer.Flags = ShouldClampToNearPlane() ? 0 : NANITE_VIEW_FLAG_NEAR_CLIP（级联 = 深度钳制）
@@ -265,15 +270,20 @@ const shadowCutCase: NaniteTestCase = {
                 if (!(Math.abs(target - expectedTarget) <= 1e-6 * expectedTarget)) {
                     return `instance ${i}: shadow LOD target ${target} ≠ main target × 2^bias = ${expectedTarget}`;
                 }
-                const kRow = kExpectedFor(full, i);
-                if (!(Math.abs(full.k[i] - kRow) <= 1e-6 * kRow)) {
-                    const camKs = cascadeCameras
-                        .map(cam => (0.5 * cam.projectionMatrix.elements[5] * view.height).toFixed(2))
-                        .join(",");
-                    const anchor = pipeline.preparedViewKs[full.viewId[i]]?.toFixed(2) ?? "n/a";
-                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ 0.5 · ViewToClip[1][1] · ViewSizeY = ${kRow} [camKs ${camKs}; anchor ${anchor}; viewId ${full.viewId[i]}]`;
+                const anchorK = kExpectedFor(pipeline, full, i);
+                if (!(Math.abs(full.k[i] - anchorK) <= 1e-6 * Math.max(1e-9, anchorK))) {
+                    // 行 k 与锚点不一致 = 行/视图映射错位（真 bug）
+                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ the prepared anchor ${anchorK} for that view — row/view mapping mismatch`;
+                }
+                const liveK = 0.5 * (cascadeCameras[full.viewId[i]] ?? view.camera).projectionMatrix.elements[5] * view.height;
+                if (Math.abs(anchorK - liveK) > 1e-6 * Math.max(1e-9, liveK)) {
+                    // 锚点与当前相机不一致 = closestObjectSize 钳制瞬态（级联范围逐帧重推导还没收敛）
+                    drifted = true;
+                    perPipelineDrift = `anchor ${anchorK.toFixed(2)} vs live ${liveK.toFixed(2)} m·px (view ${full.viewId[i]}, prepare viewSize ${inputs.view.viewSize[0]}x${inputs.view.viewSize[1]}, snapshot ${view.width}x${view.height})`;
+                    break;
                 }
             }
+            if (drifted) break;
             const resource = pipeline.resource;
             const asset = assets.find(candidate => candidate.resource === resource);
             if (!asset) return "shadow pipeline resource not found among the page's meshes";
@@ -302,11 +312,27 @@ const shadowCutCase: NaniteTestCase = {
                 }
             }
         }
+        if (drifted) {
+            return `DRIFT: cascade extents transient not converged (${perPipelineDrift})`;
+        }
         if (checked === 0) return "the shadow view drew no cluster";
         if (mismatch > 0) {
             return `${mismatch} of ${checked} shadow-drawn clusters are not drawn clusters of the mirror cut — first: ${first}`;
         }
         return null;
+        };
+        // 钳制瞬态（closestObjectSize 逐帧重推导）会让锚点与快照时相机错位：失效重跑 prepare
+        // （锚点随当前相机更新）后重试；收敛后仍漂 = 真 bug
+        let outcome = await checkOnce();
+        for (let attempt = 0; outcome.startsWith("DRIFT") && attempt < 4; attempt++) {
+            for (const pipeline of shadow.pipelines) pipeline.invalidateCut();
+            await waitForStableShadowCameras();
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            outcome = await checkOnce();
+        }
+        return outcome.startsWith("DRIFT")
+            ? `${outcome} — closestObjectSize clamp transient did not converge after retries`
+            : outcome;
     }
 };
 

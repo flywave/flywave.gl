@@ -1445,6 +1445,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.m_lookTarget.setFromMatrixPosition(light.target.matrixWorld);
             shadowCam.lookAt(this.m_lookTarget);
             shadowCam.updateMatrixWorld();
+            // CSM 的 updateFrustums 只在"级联范围变化 >4%/10%"时才重写 left/right + 投影——
+            // 相机对象的 projectionMatrix 可能停留在旧状态；prepare 用它算 ViewToPixels/uvp，
+            // 必须与阴影渲染实际用的范围一致（从当前 left/right/top/bottom 重算一遍）
+            (shadowCam as unknown as { updateProjectionMatrix: () => void }).updateProjectionMatrix();
             cameras.push(shadowCam);
         }
         if (!cameras.includes(this.lastShadowView?.camera ?? null)) {
