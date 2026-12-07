@@ -324,13 +324,13 @@ const shadowCutCase: NaniteTestCase = {
         // 钳制瞬态（closestObjectSize 逐帧重推导）会让锚点与快照时相机错位：失效重跑 prepare
         // （锚点随当前相机更新）后重试；收敛后仍漂 = 真 bug
         let outcome = await checkOnce();
-        for (let attempt = 0; outcome.startsWith("DRIFT") && attempt < 4; attempt++) {
+        for (let attempt = 0; outcome !== null && outcome.startsWith("DRIFT") && attempt < 4; attempt++) {
             for (const pipeline of shadow.pipelines) pipeline.invalidateCut();
             await waitForStableShadowCameras();
             await new Promise(resolve => requestAnimationFrame(resolve));
             outcome = await checkOnce();
         }
-        return outcome.startsWith("DRIFT")
+        return outcome !== null && outcome.startsWith("DRIFT")
             ? `${outcome} — closestObjectSize clamp transient did not converge after retries`
             : outcome;
     }

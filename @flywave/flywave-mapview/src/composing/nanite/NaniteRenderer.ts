@@ -1680,6 +1680,15 @@ export class NaniteRenderer implements NaniteRenderBackend {
         } else {
             this.m_shadowShared.activateSlot(0);
         }
+        // 逐视图点亮前先熄灭全部阴影段：段按管线共享、间接区间按视图重绑定——上一视图的段若
+        // 仍可见，会在本级联的阴影 pass 里把【别的视图】的簇画进本级联的阴影图（重影随级联
+        // 轮换 = 用户实测的阴影闪烁）。旧路径无需此步：同一批段的间接参数每钩整体重写。
+        for (const segments of this.m_shadowSegmentList) {
+            segments.root.visible = false;
+        }
+        for (const segments of this.m_shadowPostSegmentList) {
+            segments.root.visible = false;
+        }
         // UE InitRasterContext：bClearTarget = true → 清本视图的深度缓冲（逐视图清 + 逐视图搬出）
         depth.clearForRaster(renderer);
         const rasters: NaniteSoftwareRaster[] = [];
