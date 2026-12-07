@@ -208,6 +208,9 @@ export class AtmosphereSystem {
     private m_sunIntensity: number = 1;
     private m_lastCsmMaxFar: number = 0;
     private m_lastCsmClosest: number = 0;
+    /** 上次级联重推导时的主相机位姿（位置 xyz + 四元数 xyzw，逐分量存副本——camera 对象是逐帧复用改写的） */
+    private m_lastCsmCamPos: number[] | null = null;
+    private m_lastCsmCamQuat: number[] | null = null;
     private readonly m_scratchMoonPos = new THREE.Vector3();
 
     private static readonly CONTEXT_KEY = "getAtmosphere";
@@ -1238,7 +1241,37 @@ export class AtmosphereSystem {
         const closestRatio =
             this.m_lastCsmClosest > 0 ? csm.closestObjectSize / this.m_lastCsmClosest : Infinity;
 
-        if (ratio > 1.1 || ratio < 0.9 || closestRatio > 1.04 || closestRatio < 0.96) {
+        // Camera motion must re-derive the cascades EVERY moved frame: updateFrustums is what
+        // repositions each cascade light/frustum (updateShadowBounds). Gated only by the range
+        // thresholds above, a fast pan/tilt leaves the cascade shadow cameras at the previous
+        // pose until some ratio trips — the shadow map content then lags the camera and "catches
+        // up" (user-visible: shadows react slowly / trail during fast camera changes, most
+        // visible at tilt). Split-pop safety is unaffected: maxFar/closestObjectSize — the
+        // inputs the thresholds guard — are unchanged by pure camera motion.
+        const cam = this.mapView.camera;
+        const camPos = [cam.position.x, cam.position.y, cam.position.z];
+        const camQuat = [cam.quaternion.x, cam.quaternion.y, cam.quaternion.z, cam.quaternion.w];
+        let cameraMoved = this.m_lastCsmCamPos === null || this.m_lastCsmCamQuat === null;
+        if (!cameraMoved && this.m_lastCsmCamPos !== null && this.m_lastCsmCamQuat !== null) {
+            const lp = this.m_lastCsmCamPos;
+            const lq = this.m_lastCsmCamQuat;
+            for (let k = 0; k < 3 && !cameraMoved; k++) {
+                if (Math.abs(camPos[k] - lp[k]) > 1e-4) cameraMoved = true;
+            }
+            for (let k = 0; k < 4 && !cameraMoved; k++) {
+                if (Math.abs(camQuat[k] - lq[k]) > 1e-6) cameraMoved = true;
+            }
+        }
+        this.m_lastCsmCamPos = camPos;
+        this.m_lastCsmCamQuat = camQuat;
+
+        if (
+            cameraMoved ||
+            ratio > 1.1 ||
+            ratio < 0.9 ||
+            closestRatio > 1.04 ||
+            closestRatio < 0.96
+        ) {
             if (csm.camera != null) {
                 csm.maxFar = desiredMaxFar;
                 csm.updateFrustums();
