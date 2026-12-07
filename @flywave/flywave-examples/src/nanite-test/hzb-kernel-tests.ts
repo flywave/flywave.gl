@@ -59,16 +59,22 @@ function waitFrames(count: number): Promise<void> {
 async function settleShadow(ctx: NaniteTestContext): Promise<void> {
     const shadow = ctx.shadow;
     if (!shadow) return;
-    const start = shadow.shadowFrames();
-    let guard = 0;
-    while (shadow.shadowFrames() - start < 2) {
-        await waitFrames(1);
-        // 割管线被各 cascade 轮流使用，每帧必重跑；失效只是保险
-        if (++guard % 2 === 0) for (const pipeline of shadow.pipelines) pipeline.invalidateCut();
-        if (guard > 120) throw new Error("shadow views stopped rendering");
+    // 多视图合并：锻造（fillActive）在每钩末尾才落槽，而合并主遍在 hook(0) 一次读【全部】槽 =
+    // 上一帧末状态。要稳定读到锻造后的金字塔，必须连续三轮"每帧显式失效 → 整帧重跑"：
+    //   帧1：主遍读旧槽、各钩把锻造值写进自己的槽；
+    //   帧2：主遍读锻造槽、候选/后遍按锻造值产出；
+    //   帧3：状态不再变化（相机静止、指纹虽被再次失效但产出一致）。
+    // 旧实现隔帧失效 + 尾帧缓存，快照可能读到缓存帧的旧状态（合并路径的 postStarts 四钩全等、
+    // 候选空即由此来）。
+    for (let round = 0; round < 3; round++) {
+        for (const pipeline of shadow.pipelines) pipeline.invalidateCut();
+        const start = shadow.shadowFrames();
+        let guard = 0;
+        while (shadow.shadowFrames() === start) {
+            await waitFrames(1);
+            if (++guard > 240) throw new Error("shadow views stopped rendering");
+        }
     }
-    // 回读发生在帧间：等引擎跑完这一帧
-    await waitFrames(1);
 }
 
 /** 可见簇记录的多重集：key = 实例:簇:软件(0)/硬件(1) → 条数 */
@@ -263,7 +269,17 @@ function compareWithCpu(
                 continue;
             }
             if (!decision.occluded) {
-                return `${what}: instance ${instanceId} cluster ${cluster} was recorded as an occluded candidate but the UE test on CPU keeps it visible (margin ${decision.margin.toFixed(3)} m)`;
+                const slot = viewSlots?.[inputs.viewId[instanceId] ?? 0];
+                const current = mainPassDecision(
+                    pipelines[p],
+                    { ...inputs, prevUvpRows: inputs.uvpRows },
+                    at.pyramid,
+                    at.prev,
+                    instanceId,
+                    cluster,
+                    wpoTable[instanceId] ?? null
+                );
+                return `${what}: instance ${instanceId} (view ${inputs.viewId[instanceId]}, slot prev e10 ${slot?.prev.depthA ?? prev.depthA} e14 ${slot?.prev.depthB ?? prev.depthB} ortho ${slot?.prev.ortho ?? prev.ortho}) cluster ${cluster} was recorded as an occluded candidate but the UE test on CPU keeps it visible (margin ${decision.margin.toFixed(3)} m, with the current view ${current.occluded ? `occluded ${current.margin.toFixed(3)} m` : `visible ${current.margin.toFixed(3)} m`})`;
             }
             candidatesChecked++;
         }
