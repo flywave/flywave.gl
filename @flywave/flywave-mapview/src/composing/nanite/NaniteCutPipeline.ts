@@ -1465,6 +1465,14 @@ export class GpuCutPipeline {
     private readonly m_viewsData: Float32Array;
     private readonly m_viewsAttr: StorageBufferAttribute;
     private readonly m_views: StorageNode;
+    /** 最近一次 prepare 逐视图的 ViewToPixels（诊断锚点；单元测试对照行表用，避免与快照时刻的相机投影对比） */
+    private readonly m_preparedViewKs = new Float32Array(MAX_CULL_VIEWS);
+    private readonly m_roundPreparedKs = new Float32Array(MAX_CULL_VIEWS);
+
+    /** 最近一次 prepare 的逐视图 ViewToPixels（preparedViewKs[视图号]；未准备的视图 = 0） */
+    get preparedViewKs(): Float32Array {
+        return this.m_preparedViewKs;
+    }
     /** 每实例 RTE 世界矩阵（列主序 16 floats）：软光栅在 compute 里变换簇顶点 */
     private readonly m_modelsData: Float32Array;
     private readonly m_modelsAttr: StorageBufferAttribute;
@@ -3605,6 +3613,8 @@ export class GpuCutPipeline {
         const uvp = new Matrix4();
         const uvpRows = new Float32Array(16 * rowCount);
         const prevUvpRows = new Float32Array(16 * rowCount);
+        const preparedKs = this.m_roundPreparedKs;
+        preparedKs.fill(0);
         let row = 0;
         for (let v = 0; v < views; v++) {
             const input = inputs[v];
@@ -3617,6 +3627,7 @@ export class GpuCutPipeline {
             //   ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSize.Y
             // 透视、正交同式（透视 [1][1] = 1/tan(fov/2)；正交 [1][1] = 2/(top − bottom) = 每世界单位的像素数）。
             const k = 0.5 * camera.projectionMatrix.elements[5] * viewportHeight;
+            preparedKs[v] = k;
             // NaniteView.ViewForward / NearPlane：相机 matrixWorld 第 3 列是相机 +Z，视前方向是其反向
             const cw = camera.matrixWorld.elements;
             const fwdX = -cw[8];
@@ -3716,6 +3727,9 @@ export class GpuCutPipeline {
         this.m_uInstances.value = rowCount;
         this.m_instanceTableAttr.needsUpdate = true;
         this.m_modelsAttr.needsUpdate = true;
+        // 诊断锚点：本次 prepare 逐视图的 ViewToPixels（测试用它对照行表，避免与"快照时刻的
+        // 相机投影"对比——CSM 级联范围随 closestObjectSize 逐帧重推导，两个时刻的投影可能不同）
+        this.m_preparedViewKs.set(this.m_roundPreparedKs);
 
         // dispatch 按实际行数精确派发（computeKernel 节点允许 dispatchSize；
         // 单维 ≤65535，超出折 y 维，instanceIndex 线性展开等价平铺）

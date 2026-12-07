@@ -172,6 +172,35 @@ const HARDWARE_EDGE_PX = 32;
 // shadowCut
 // ---------------------------------------------------------------------------
 
+/**
+ * 等 CSM 级联相机的投影进入稳态（连续两帧不变）：级联范围随 closestObjectSize 逐帧重推导
+ * （大气系统逐帧测量），相机/场景变动后会收敛几个帧。不稳态时"prepare 时的行表"与"快照
+ * 时的相机"错位（实机：表 k=3.44 vs 相机 k=7.46，钳制瞬态）。超时照常返回（用例自己的判定
+ * 会说话）。
+ */
+async function waitForStableShadowCameras(maxFrames = 60): Promise<void> {
+    const signature = (): string => {
+        const lights = (
+            (window as unknown as {
+                naniteTest?: {
+                    mapView?: { m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } } };
+                };
+            }).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []
+        ) as Array<{ shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } } }>;
+        return lights
+            .map(light => light.shadow.camera.projectionMatrix.elements[5].toFixed(9))
+            .join(",");
+    };
+    let last = signature();
+    let stable = 0;
+    for (let guard = 0; guard < maxFrames && stable < 2; guard++) {
+        await new Promise(resolve => requestAnimationFrame(resolve));
+        const next = signature();
+        stable = next === last ? stable + 1 : 0;
+        last = next;
+    }
+}
+
 const shadowCutCase: NaniteTestCase = {
     name: "shadowCut: every cluster a shadow view's GPU cut draws is a drawn cluster of the CPU mirror cut under the same shadow view; view = ortho + depth clamp, LOD target = main target × 2^NaniteLODBias (UE per-shadow-view FPackedView)",
     run: async (ctx) => {
@@ -184,6 +213,9 @@ const shadowCutCase: NaniteTestCase = {
         const assets = pageAssets();
         const mainEdgePx =
             ctx.pipelines.find(pipeline => pipeline.cullInputs())?.cullInputs()?.view.hardwareEdgePx ?? null;
+        // 级联投影稳态：行表的 k 来自 prepare 时的相机，快照时相机还在漂（closestObjectSize
+        // 钳制瞬态）会让两者错位——先等稳态再快照
+        await waitForStableShadowCameras();
         // FPackedViewParams::MaxPixelsPerEdgeMultipler = 1 / ComputeNaniteShadowsLODScaleFactor()，后者 =
         // 2^(−bias) × 质量系数 → MaxPixelsPerEdge = r.Nanite.MaxPixelsPerEdge × 2^bias
         const expectedTarget = shadow.errorTargetPx * 2 ** shadow.lodBias;
@@ -235,7 +267,11 @@ const shadowCutCase: NaniteTestCase = {
                 }
                 const kRow = kExpectedFor(full, i);
                 if (!(Math.abs(full.k[i] - kRow) <= 1e-6 * kRow)) {
-                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ 0.5 · ViewToClip[1][1] · ViewSizeY = ${kRow}`;
+                    const camKs = cascadeCameras
+                        .map(cam => (0.5 * cam.projectionMatrix.elements[5] * view.height).toFixed(2))
+                        .join(",");
+                    const anchor = pipeline.preparedViewKs[full.viewId[i]]?.toFixed(2) ?? "n/a";
+                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ 0.5 · ViewToClip[1][1] · ViewSizeY = ${kRow} [camKs ${camKs}; anchor ${anchor}; viewId ${full.viewId[i]}]`;
                 }
             }
             const resource = pipeline.resource;

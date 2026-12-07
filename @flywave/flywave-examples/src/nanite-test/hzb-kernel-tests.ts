@@ -59,6 +59,34 @@ function waitFrames(count: number): Promise<void> {
 async function settleShadow(ctx: NaniteTestContext): Promise<void> {
     const shadow = ctx.shadow;
     if (!shadow) return;
+    // CSM 级联范围随 closestObjectSize 逐帧重推导：先等相机投影进入稳态（连续两帧不变），
+    // 否则 prepare 时的行表与快照时的相机会错位（实机：表 k=3.44 vs 相机 k=7.46）。
+    {
+        const signature = (): string => {
+            const lights = (
+                (window as unknown as {
+                    naniteTest?: {
+                        mapView?: {
+                            m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } };
+                        };
+                    };
+                }).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []
+            ) as Array<{ shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } } }>;
+            return lights
+                .map(light => light.shadow.camera.projectionMatrix.elements[5].toFixed(9))
+                .join(",");
+        };
+        let last = signature();
+        let stable = 0;
+        let guard = 0;
+        while (stable < 2 && guard < 60) {
+            await waitFrames(1);
+            const next = signature();
+            stable = next === last ? stable + 1 : 0;
+            last = next;
+            guard++;
+        }
+    }
     // 多视图合并：锻造（fillActive）在每钩末尾才落槽，而合并主遍在 hook(0) 一次读【全部】槽 =
     // 上一帧末状态。要稳定读到锻造后的金字塔，必须连续三轮"每帧显式失效 → 整帧重跑"：
     //   帧1：主遍读旧槽、各钩把锻造值写进自己的槽；
