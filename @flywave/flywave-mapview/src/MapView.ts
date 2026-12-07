@@ -3826,6 +3826,19 @@ export class MapView extends EventDispatcher {
             histogramLogMin: -8,
             histogramLogMax: 4
         };
+        this.mapRenderingManager.localExposure = {
+            enabled: false,
+            highlightContrastScale: 1,
+            shadowContrastScale: 1,
+            detailStrength: 1,
+            blurredLuminanceBlend: 0.6,
+            blurredLuminanceKernelSizePercent: 50,
+            middleGreyBias: 0,
+            highlightThreshold: 0,
+            shadowThreshold: 0,
+            highlightThresholdStrength: 1,
+            shadowThresholdStrength: 1
+        };
 
         if (this.m_postEffects !== undefined) {
             if (this.m_postEffects.bloom !== undefined) {
@@ -3894,6 +3907,12 @@ export class MapView extends EventDispatcher {
                 Object.assign(
                     this.mapRenderingManager.autoExposure,
                     this.m_postEffects.autoExposure
+                );
+            }
+            if (this.m_postEffects.localExposure !== undefined) {
+                Object.assign(
+                    this.mapRenderingManager.localExposure,
+                    this.m_postEffects.localExposure
                 );
             }
             if (this.m_postEffects.antialiasing !== undefined) {

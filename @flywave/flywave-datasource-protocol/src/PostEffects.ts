@@ -43,6 +43,13 @@ export interface PostEffects {
      */
     autoExposure?: IAutoExposureEffect;
     /**
+     * Local exposure (UnrealEngine Lens → Local Exposure): a bilateral grid
+     * of the log-luminance base layer lowers highlight/shadow contrast while
+     * a detail layer keeps local contrast, so bright windows and dark
+     * corners both stay readable without moving the global exposure.
+     */
+    localExposure?: ILocalExposureEffect;
+    /**
      * Anti-aliasing strategy selector (mutually exclusive). Replaces the
      * legacy `taa?: boolean` field; `taa: true` is still accepted as a
      * deprecated alias for `antialiasing: "taa"`.
@@ -50,6 +57,93 @@ export interface PostEffects {
     antialiasing?: AntialiasingMode;
     /** @deprecated Use `antialiasing: "taa"` instead. */
     taa?: boolean;
+}
+
+/**
+ * Local exposure configuration (UnrealEngine Lens → Local Exposure, the
+ * bilateral-grid method that is UE's default). The effect is identity while
+ * every contrast scale and the detail strength are 1; lower a contrast scale
+ * to start compressing that side of the luminance range.
+ */
+export interface ILocalExposureEffect {
+    /**
+     * Toggling rebuilds the render pipeline once (WebGPU only — the grid is a
+     * compute pass).
+     *
+     * @default false
+     */
+    enabled?: boolean;
+    /**
+     * Contrast of the base layer above middle grey (UnrealEngine "Highlight
+     * Contrast"). Value 1 disables the effect; 0.6–1 is the useful range.
+     *
+     * @default 1
+     */
+    highlightContrastScale?: number;
+    /**
+     * Contrast of the base layer below middle grey (UnrealEngine "Shadow
+     * Contrast"). Value 1 disables the effect; 0.6–1 is the useful range.
+     *
+     * @default 1
+     */
+    shadowContrastScale?: number;
+    /**
+     * Strength of the detail layer (UnrealEngine "Detail Strength"), the
+     * fraction of local luminance detail preserved. Usually 1.
+     *
+     * @default 1
+     */
+    detailStrength?: number;
+    /**
+     * Blend between the bilateral-filtered base layer and a screen-space
+     * blurred luminance (UnrealEngine "Blurred Luminance Blend"). Blurring
+     * reduces ringing around bright objects; 0.4–0.6 is the useful range.
+     *
+     * @default 0.6
+     */
+    blurredLuminanceBlend?: number;
+    /**
+     * Gaussian blur kernel size, in percent of the (half-resolution) view
+     * width (UnrealEngine "Blurred Luminance Kernel Size Percent").
+     *
+     * @default 50
+     */
+    blurredLuminanceKernelSizePercent?: number;
+    /**
+     * Logarithmic adjustment of the local-exposure middle grey (UnrealEngine
+     * "Middle Grey Bias"): 0 neutral, −1 = 2× darker, 1 = 2× brighter.
+     *
+     * @default 0
+     */
+    middleGreyBias?: number;
+    /**
+     * Soft-knee start (log2 luminance above middle grey) for the highlight
+     * threshold in the base layer (UnrealEngine "Highlight Threshold").
+     *
+     * @default 0
+     */
+    highlightThreshold?: number;
+    /**
+     * Soft-knee start (log2 luminance below middle grey) for the shadow
+     * threshold in the base layer (UnrealEngine "Shadow Threshold").
+     *
+     * @default 0
+     */
+    shadowThreshold?: number;
+    /**
+     * Softness of the highlight threshold knee (UnrealEngine "Highlight
+     * Threshold Strength").
+     *
+     * @default 1
+     */
+    highlightThresholdStrength?: number;
+    /**
+     * Softness of the shadow threshold knee (UnrealEngine "Shadow Threshold
+     * Strength").
+     *
+     * @default 1
+     */
+    shadowThresholdStrength?: number;
 }
 
 /**

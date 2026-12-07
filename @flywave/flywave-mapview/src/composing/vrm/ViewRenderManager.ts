@@ -92,6 +92,7 @@ import {
     sepia
 } from "./effects/colorGrading";
 import { colorGradingLut, ColorGradingLutController } from "./effects/colorGradingLUT";
+import { localExposure, type LocalExposureNode } from "./effects/localExposure";
 import {
     type IDecalUniforms,
     createDecalUniforms,
@@ -226,6 +227,21 @@ export class ViewRenderManager implements IViewRenderManager {
             speedDown: 1,
             histogramLogMin: -8,
             histogramLogMax: 4
+        },
+        // UE defaults are neutral (contrast 1, detail 1) — Local Exposure only
+        // starts working when a contrast scale drops below 1.
+        localExposure: {
+            enabled: false,
+            highlightContrastScale: 1,
+            shadowContrastScale: 1,
+            detailStrength: 1,
+            blurredLuminanceBlend: 0.6,
+            blurredLuminanceKernelSizePercent: 50,
+            middleGreyBias: 0,
+            highlightThreshold: 0,
+            shadowThreshold: 0,
+            highlightThresholdStrength: 1,
+            shadowThresholdStrength: 1
         },
         outline: {
             enabled: false,
@@ -503,6 +519,12 @@ export class ViewRenderManager implements IViewRenderManager {
     private m_waitingForCsmCascades = false;
     private taaNode?: TemporalAntialiasNode;
     private ssrNode?: SSRNode;
+    /**
+     * Local exposure node of the CURRENT graph build (UE Lens → Local
+     * Exposure). Recreated per rebuild like the SSR node; its post-process
+     * settings are uniforms, so `applyUniformParams` retunes it in place.
+     */
+    private m_localExposureNode?: LocalExposureNode;
     /** SSAO node of the CURRENT graph build (see config.ssao; recreated per rebuild). */
     private ssaoNode?: SSAONode;
     /**
@@ -798,6 +820,33 @@ export class ViewRenderManager implements IViewRenderManager {
             const scale = (ae.key ?? 1) / Math.max(smoothed, 1e-4);
             this.exposure.value = this.autoExposureBase * scale;
         }
+    }
+
+    /**
+     * Local exposure's per-frame eye-adaptation inputs (FEyeAdaptationData):
+     * GlobalExposure is the multiplier the tone mapper applies to the scene
+     * color, and the middle-grey reference is the exposure compensation
+     * *target* (with auto exposure the smoothed exposure alone changes frame
+     * to frame and must not move the middle grey).
+     *
+     * The local-exposure factor only sees `log2(GlobalExposure / MC)`, so
+     * mode-specific tone-curve gains (agx-punchy's internal ×1.5) cancel and
+     * are deliberately left out of both.
+     */
+    private updateLocalExposure(): void {
+        const node = this.m_localExposureNode;
+        if (node == null) return;
+        const ae = this.config.autoExposure;
+        const globalExposure = this.exposure.value;
+        // UE manual exposure keeps the middle grey at the calibrated display
+        // level (the theme's exposure is that calibration); with eye
+        // adaptation the pivot follows the adaptation target (base × key).
+        const middleGreyExposure =
+            ae?.enabled === true
+                ? this.autoExposureBase * (ae.key ?? 1)
+                : this.exposure.value;
+        node.setExposure(globalExposure, middleGreyExposure);
+        node.setHistogram(ae?.histogramLogMin ?? -8, ae?.histogramLogMax ?? 4);
     }
 
     private buildNodeGraph(scene: THREE.Scene, camera: THREE.Camera): void {
@@ -1338,6 +1387,23 @@ export class ViewRenderManager implements IViewRenderManager {
         this.autoExposureRT = this.autoExposureLumNode.renderTarget;
         outputNode = outputNode.add(this.autoExposureLumNode.getTextureNode().mul(0));
 
+        // Local exposure: the last stop before the tone mapper — UE applies
+        // the same factor inline there (PostProcessTonemap.usf:411-423, :523).
+        // WebGPU only (compute + a 3D storage texture; WebGL has neither).
+        if (this.config.localExposure.enabled && !webglBackend) {
+            this.m_localExposureNode?.dispose();
+            this.m_localExposureNode = localExposure(outputNode, camera);
+            this.m_localExposureNode.setConfig(this.config.localExposure);
+            this.m_localExposureNode.setHistogram(
+                this.config.autoExposure.histogramLogMin,
+                this.config.autoExposure.histogramLogMax
+            );
+            outputNode = this.m_localExposureNode;
+        } else if (this.m_localExposureNode != null) {
+            this.m_localExposureNode.dispose();
+            this.m_localExposureNode = undefined;
+        }
+
         let finalNode = this.applyToneMapping(outputNode);
 
         if (taaEnabled) {
@@ -1552,6 +1618,7 @@ export class ViewRenderManager implements IViewRenderManager {
         }
 
         this.updateAutoExposure();
+        this.updateLocalExposure();
 
         // Screen-space shadow sun and up directions, world → view. Done per
         // frame on the CPU because cameraViewMatrix inside the final composite
@@ -1698,6 +1765,8 @@ export class ViewRenderManager implements IViewRenderManager {
         this.m_bloomNode = undefined;
         this.ssrNode?.dispose();
         this.ssrNode = undefined;
+        this.m_localExposureNode?.dispose();
+        this.m_localExposureNode = undefined;
         this.ssaoNode?.dispose();
         this.ssaoNode = undefined;
         this.m_lutController?.dispose();
@@ -1861,6 +1930,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // Recreated per rebuild, all params are uniforms (resolution changes
         // are applied by its own updateBefore sizing).
         this.ssrNode?.setConfig(this.config.ssr);
+        this.m_localExposureNode?.setConfig(this.config.localExposure);
 
         if (this.ssaoNode != null) {
             this.ssaoNode.radius.value = this.config.ssao.radius;

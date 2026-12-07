@@ -23,8 +23,10 @@
 import {
     ArcGISTileProvider,
     GeoCoordinates,
+    installPipelineWatch,
     type MapAnchor,
     type MapView,
+    type PipelineWatch,
     type Theme
 } from "@flywave/flywave.gl";
 
@@ -80,6 +82,25 @@ const SHARPEN_DEFAULTS = {
     amount: 0.35
 };
 
+/**
+ * Local exposure starts on with both contrast scales at 0.8: the plaza's
+ * bright pillars compress and the shadow side lifts, while the detail layer
+ * keeps edges crisp. 1 (UE's default) is identity.
+ */
+const LOCAL_EXPOSURE_DEFAULTS = {
+    enabled: true,
+    highlightContrastScale: 0.8,
+    shadowContrastScale: 0.8,
+    detailStrength: 1,
+    blurredLuminanceBlend: 0.6,
+    blurredLuminanceKernelSizePercent: 50,
+    middleGreyBias: 0,
+    highlightThreshold: 0,
+    shadowThreshold: 0,
+    highlightThresholdStrength: 1,
+    shadowThresholdStrength: 1
+};
+
 /** GUI state mirrored into the theme through {@link applyLabState}. */
 interface ILabState {
     antialiasing: "none" | "taa" | "smaa";
@@ -107,6 +128,19 @@ interface ILabState {
         maxBrightness: number;
         speedUp: number;
         speedDown: number;
+    };
+    localExposure: {
+        enabled: boolean;
+        highlightContrastScale: number;
+        shadowContrastScale: number;
+        detailStrength: number;
+        blurredLuminanceBlend: number;
+        blurredLuminanceKernelSizePercent: number;
+        middleGreyBias: number;
+        highlightThreshold: number;
+        shadowThreshold: number;
+        highlightThresholdStrength: number;
+        shadowThresholdStrength: number;
     };
 }
 
@@ -138,7 +172,8 @@ function buildTheme(): Theme {
                 maxBrightness: 8,
                 speedUp: 3,
                 speedDown: 1
-            }
+            },
+            localExposure: { ...LOCAL_EXPOSURE_DEFAULTS }
         }
     };
 }
@@ -184,6 +219,32 @@ function addMirrorPlaza(mapView: MapView): void {
     });
 }
 
+/**
+ * The recompile sentinel (engine `PipelineWatch`): after the baseline, any new
+ * WGSL string or GPU pipeline is a cache miss and turns the badge red. Healthy
+ * steady state = "unexpected 0" no matter how the camera moves.
+ */
+let pipelineWatch: PipelineWatch | null = null;
+let watchBadge: HTMLDivElement | null = null;
+
+function updateWatchBadge(): void {
+    if (watchBadge === null) return;
+    if (pipelineWatch === null || !pipelineWatch.report().installed) {
+        watchBadge.textContent = "pipeline watch off";
+        watchBadge.style.color = "#9e9e9e";
+        return;
+    }
+    const report = pipelineWatch.report();
+    const since = report.sinceBaseline;
+    const unexpected = since?.unexpected ?? 0;
+    watchBadge.textContent =
+        `WGSL ${report.uniqueShaders} · pipes ${report.uniquePipelines} · ` +
+        `since baseline +${since?.newShaders ?? 0} wgsl / +${
+            since?.pipelinesCreated ?? 0
+        } pipes · unexpected ${unexpected}`;
+    watchBadge.style.color = unexpected > 0 ? "#ff5252" : "#9e9e9e";
+}
+
 /** Push the whole GUI state into the theme and redraw one frame. */
 function applyLabState(mapView: MapView, state: ILabState): void {
     mapView.patchTheme({
@@ -196,7 +257,8 @@ function applyLabState(mapView: MapView, state: ILabState): void {
             brightnessContrast: { ...state.brightnessContrast },
             hueSaturation: { ...state.hueSaturation },
             sepia: { ...state.sepia },
-            autoExposure: { ...state.autoExposure }
+            autoExposure: { ...state.autoExposure },
+            localExposure: { ...state.localExposure }
         }
     });
     mapView.update();
@@ -222,7 +284,8 @@ function setupLabGui(mapView: MapView): void {
             maxBrightness: 8,
             speedUp: 3,
             speedDown: 1
-        }
+        },
+        localExposure: { ...LOCAL_EXPOSURE_DEFAULTS }
     };
 
     const apply = (): void => applyLabState(mapView, state);
@@ -266,18 +329,9 @@ function setupLabGui(mapView: MapView): void {
 
     const aeFolder = gui.addFolder("Auto exposure (eye adaptation)");
     aeFolder.add(state.autoExposure, "enabled").name("enabled").onChange(apply);
-    aeFolder
-        .add(state.autoExposure, "key", 0.25, 4, 0.05)
-        .name("compensation")
-        .onChange(apply);
-    aeFolder
-        .add(state.autoExposure, "lowPercent", 1, 60, 1)
-        .name("low percent")
-        .onChange(apply);
-    aeFolder
-        .add(state.autoExposure, "highPercent", 40, 99, 1)
-        .name("high percent")
-        .onChange(apply);
+    aeFolder.add(state.autoExposure, "key", 0.25, 4, 0.05).name("compensation").onChange(apply);
+    aeFolder.add(state.autoExposure, "lowPercent", 1, 60, 1).name("low percent").onChange(apply);
+    aeFolder.add(state.autoExposure, "highPercent", 40, 99, 1).name("high percent").onChange(apply);
     aeFolder
         .add(state.autoExposure, "minBrightness", 0.001, 1, 0.001)
         .name("min brightness")
@@ -295,6 +349,36 @@ function setupLabGui(mapView: MapView): void {
         .name("speed down (ev/s)")
         .onChange(apply);
     aeFolder.close();
+
+    // Local exposure: the toggle + the two contrast scales are what the
+    // effect is for; 1 = identity on either scale.
+    const leFolder = gui.addFolder("Local exposure (bilateral grid)");
+    leFolder.add(state.localExposure, "enabled").name("enabled").onChange(apply);
+    leFolder
+        .add(state.localExposure, "highlightContrastScale", 0.2, 1, 0.01)
+        .name("highlight contrast")
+        .onChange(apply);
+    leFolder
+        .add(state.localExposure, "shadowContrastScale", 0.2, 1, 0.01)
+        .name("shadow contrast")
+        .onChange(apply);
+    leFolder
+        .add(state.localExposure, "detailStrength", 0, 2, 0.01)
+        .name("detail strength")
+        .onChange(apply);
+    leFolder
+        .add(state.localExposure, "blurredLuminanceBlend", 0, 1, 0.01)
+        .name("blurred blend")
+        .onChange(apply);
+    leFolder
+        .add(state.localExposure, "blurredLuminanceKernelSizePercent", 0, 100, 1)
+        .name("blur kernel %")
+        .onChange(apply);
+    leFolder
+        .add(state.localExposure, "middleGreyBias", -3, 3, 0.1)
+        .name("middle grey bias")
+        .onChange(apply);
+    leFolder.open();
 
     const bcFolder = gui.addFolder("Brightness / Contrast");
     bcFolder.add(state.brightnessContrast, "enabled").onChange(apply);
@@ -318,6 +402,43 @@ function setupLabGui(mapView: MapView): void {
     sepiaFolder.add(state.sepia, "enabled").onChange(apply);
     sepiaFolder.add(state.sepia, "amount", 0, 1, 0.01).name("amount").onChange(apply);
     sepiaFolder.close();
+
+    const watchFolder = gui.addFolder("Pipeline watch");
+    watchFolder
+        .add(
+            {
+                enabled: false
+            },
+            "enabled"
+        )
+        .name("enabled")
+        .onChange((enabled: boolean): void => {
+            if (enabled) {
+                pipelineWatch = installPipelineWatch(mapView, { autoBaselineFrames: 240 });
+                pipelineWatch.enableAlarm(true);
+            } else {
+                pipelineWatch?.dispose();
+                pipelineWatch = null;
+            }
+        });
+    watchFolder
+        .add(
+            {
+                baseline: (): void => pipelineWatch?.markBaseline("manual")
+            },
+            "baseline"
+        )
+        .name("mark baseline");
+    watchFolder.close();
+
+    const badge = document.createElement("div");
+    applyPanelStyle(badge);
+    badge.style.cssText +=
+        "position:fixed;left:12px;bottom:12px;font-size:11px;white-space:nowrap;";
+    document.body.appendChild(badge);
+    watchBadge = badge;
+    updateWatchBadge();
+    setInterval(updateWatchBadge, 500);
 
     gui.add(
         {
@@ -351,7 +472,14 @@ async function main(): Promise<void> {
     });
     logExampleInfo("fx-post-effects-lab", mapView);
     // Automation hook (not part of the public example surface).
-    Object.assign(window, { __postLabDebug: { mapView } });
+    Object.assign(window, {
+        __postLabDebug: {
+            mapView,
+            get watch(): PipelineWatch | null {
+                return pipelineWatch;
+            }
+        }
+    });
 
     addMirrorPlaza(mapView);
 
@@ -363,6 +491,14 @@ async function main(): Promise<void> {
     // await is race-free even if ThemeLoaded already fired.
     await mapView.getTheme();
     setupLabGui(mapView);
+
+    // `?pipelineWatch=1`: install the recompile sentinel headlessly (same
+    // wiring as the GUI checkbox) so automated runs can read
+    // `__postLabDebug.watch.report()` without touching the panel.
+    if (new URLSearchParams(window.location.search).has("pipelineWatch")) {
+        pipelineWatch = installPipelineWatch(mapView, { autoBaselineFrames: 240 });
+        pipelineWatch.enableAlarm(true);
+    }
 }
 
 void main();

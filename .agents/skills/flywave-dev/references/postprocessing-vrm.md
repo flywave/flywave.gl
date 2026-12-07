@@ -19,6 +19,7 @@ scene pass → SSR → SSAO(post 模式) → screenSpaceShadow → **decals**（
 贴花层，见下节）→ **clouds** → **aerialPerspective**（含 CSM god rays 的
 shadowLength；云必须在其前）→ **lensFlare** → **bloom**（输入是原始
 colorNode × bloomIntensity MRT，不是 lensFlare 后的色彩；加法叠加）→
+**localExposure**（双边网格局部曝光，tonemap 内联应用，见下节）→
 **toneMapping**（在 AA 前）→ **TAA/SMAA**（`antialiasing` 字段二选一）→
 **outline**（独立 mask 预 pass 的深度形态学，见下节）→ vignette →
 brightnessContrast → hueSaturation → sepia → **colorGradingLUT**（成片
@@ -38,6 +39,14 @@ theme: {
         brightnessContrast: { enabled, brightness, contrast },
         colorGradingLUT: { enabled, url, opacity },   // 3D LUT 调色，见下节
         decals: { enabled },                  // 投影贴花总开关，见下节
+        autoExposure: { enabled, key, lowPercent, highPercent,
+                        minBrightness, maxBrightness, speedUp, speedDown,
+                        histogramLogMin, histogramLogMax },
+        localExposure: { enabled, highlightContrastScale, shadowContrastScale,
+                         detailStrength, blurredLuminanceBlend,
+                         blurredLuminanceKernelSizePercent, middleGreyBias,
+                         highlightThreshold, shadowThreshold,
+                         highlightThresholdStrength, shadowThresholdStrength },
         antialiasing: "none" | "taa" | "smaa"   // 互斥；旧 taa 布尔已废弃
     },
     toneMappingExposure: 3,               // VRM 默认
@@ -495,13 +504,82 @@ rAF 冻结的标签页里，启动期异步完成（云 onReady、LUT 加载等�
    `NodeMaterial` 在 `renderer MRT = null` 时用材质自己的 `mrtNode`
    替换整个片元输出。解法：给 pass 设 `overrideMaterial`（干净
    MeshBasicNodeMaterial），参考 buildingColor pass / outline mask pass。
+4. **反转深度的设备 z 无需换算**（SSR 移植实测）：WebGPU（与 UE）裁剪空间
+   z 本来就是 **[0,1]**（不是 WebGL 的 [−1,1]），`clip.z / clip.w` 即深度缓冲
+   值；再做 `×0.5+0.5` 会得到 0.5 附近的错值。`perspectiveDepthToViewZ` 的
+   reversed 分支按同一约定反推。地图场景 near/D ≈ 1e-4，把设备深度按 0..1
+   灰度可视化看起来"全黑"不代表读到 0——先数值读回再判断。
+5. **mip 级渲染的 pass 里 `screenUV` 只覆盖子矩形**（`screenSize` 是基级
+   尺寸，`viewport` uniform 也不随级缩放）；`QuadMesh.uv()` 属性本身已是
+   左上原点 [0,1]²、**不要再 flipY**。内部全屏 pass 统一用 `varying(uv())`
+   自算坐标；多 mip 金字塔手动逐级 `setRenderTarget(rt, 0, level)`，且
+   **乒乓双纹理**——WebGPU 禁止同一 pass 内采样与写同一纹理（连不同 mip
+   都不行）。
+6. **TSL 文件改完必跑未解析引用检查**：`Break`/`floor` 这类"用了没 import"
+   的 TSL 自由函数，babel 语法检查抓不到，只在材质构建期抛
+   `ReferenceError`，坏 shader 被 three 静默跳过（效果不出图但无报错）。
+   用 `node .agents/skills/flywave-dev/scripts/tsl-imports.mjs <file.ts>`（配套语法检查 `tsl-syntax.mjs`）（作用域感知的未解析
+   标识符扫描，顺带抓漏 `this.` 的成员引用）；错误钩子必须装在**首次构建
+   之前**（先注入钩子，再 `patchTheme` 强制重建一次，否则漏掉构建期异常）。
 
 另：`pass()` 复用同一 scene 渲染，**Background 不受 layers 控制**，子
 pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有一次天空着色
 开销）——只有选中对象时才建 outline pass 就是为此。调试可用
 `outline.ts` 的 `OUTLINE_DEBUG`（R/G/B = dilated/eroded/ring）。
 
+## Local Exposure（局部曝光，UE 5.8.4 双边网格原式，2026-12-07）
+
+文件：`vrm/effects/localExposure.ts`（`LocalExposureNode`，主题开关
+`postEffects.localExposure`，仅 WebGPU）。UE 参考：`PostProcessHistogram.usf`
+（`BILATERAL_GRID=1` 网格构建）、`PostProcessHistogram.cpp`
+（`AddLocalExposurePass`/UVScale）、`PostProcessLocalExposure.usf`
+（`SetupLogLuminanceCS`/`ApplyLocalExposureCS`）、
+`PostProcessWeightedSampleSum.cpp`（`GetBlurRadius`/高斯核）、
+`PostProcessTonemap.usf:411-423`（tonemap 内联应用）、
+`PostProcessHistogramCommon.ush`（`CalculateBaseLogLuminance`/
+`CalculateLogLocalExposure`）。
+
+每帧 5 步（与 UE 一致，全部在半分辨率域；最后一击在 tonemap 前全分辨率）：
+1. **拷贝**链头颜色到全分辨率 RGBA16F（引擎链在该处是表达式而非纹理；
+   这一步是引擎适配）。
+2. **网格**（compute，8×8 线程 × 8×8 循环 = 64×64 纹理砖/组）：每线程 32 桶
+   直方图（workgroup 内存，AtomicAdd 打包 `(weight, logHist·weight)` 各 16 位，
+   `PACK_SCALE=512`），组内 64 份归约成 `(ΣlogLum, Σweight)` 写 3D
+   **rgba16float storage texture**（宽=ceil(半宽/64)×高=ceil(半高/64)×深 32）。
+3. **对数亮度**：`log2(max(dot(color, 1/3), exp2(histogramLogMin)))` → R16F。
+4. **高斯模糊**（两遍，UE 核 `exp(-16.7·(dx/σ)²)` 双线性对打包、归一化；
+   σ=clamp(半宽×kernel%×0.005, 1e-5, 31)，半径≥7 时横向输出再降半分辨率）；镜像边界。
+5. **应用**（tonemap 前内联）：三线性取网格 + 模糊按 `blurredLuminanceBlend`
+   混合成 base，`CalculateLogLocalExposure` 得增益乘到颜色。
+
+**引擎适配/口径**（算法与常数全部来自 UE）：
+- 网格/模糊按半分辨率几何采样全分辨率拷贝（线性采样在半点中心 = 2×2 box）；
+- `OneOverPreExposure=1`（引擎场景色本身就是 pre-exposure）；
+- `GlobalExposure` 与 `EyeAdaptationData.y`（middle-grey 补偿）取
+  `ViewRenderManager.exposure.value`（开 AE 时 middle-grey 取
+  `autoExposureBase×key`）；**两值同时乘任何 tonemap 内置增益都会约掉**
+  （因子只看 `log2(G/MC)`），所以 agx-punchy 的 ×1.5 不参与；
+- UE 只对 SceneColor 施加局部曝光、bloom 不乘；引擎链是单一颜色流，
+  本实现按当前链色整体施加（记录在案）；
+- `middleGreyBias` 在片元内 `2^bias`；threshold 默认 0 + strength 1 时
+  `ThresholdOffset` 恒为 0（数学上恒等），contrast=detail=1 时整链输出
+  与关闭逐像素一致（已实测）。
+
+**实机验证**（fx-post-effects-lab，2026-12-07）：全频道零错误（钩子先装 +
+强制重建）；网格 GPU vs CPU 重算：单元权重 4086.x/4096（16 位打包截断
+−0.23%）、总权重 229870/230400、桶均值最大误差 0.12 log2；模糊 GPU vs CPU
+高斯 ≤0.017 log2；contrast=1 时与关闭逐像素一致（0.3% 噪声级差异）；
+0.8/0.8 时 94% 像素变化（阴影抬升，亮部压缩）；仅高光 0.6/1.0 时只有
+1.3% 像素变化且全部变暗（亮的柱面/山脊）——空间选择性正确。
+
 ## 坑清单（全部源码实证）
+
+- **TSL 嵌套循环只能用双参数形式 `Loop(n, m, ({ i, j }) => …)`**：单参数
+  `Loop(n, cb)` 的循环变量按"参数下标"固定叫 `i`，嵌套的两层都叫 `i`，
+  内层遮蔽外层；闭包里若还解构了 `j`，拿到的 `j` 是 `undefined`——
+  `uint(undefined)` 静默生成 `0u`（错值不报错），`Node * number` 生成
+  `vec2<f32>(NaN.0, …)` 直接 WGSL 编译失败（`expected ',' for function
+  call`）。localExposure 的网格/归约两处嵌套循环都踩过。
 
 - **换一份 postEffects 时 outline 与 brightnessContrast 不在"先全关"
   清单里，旧值会残留**（`MapView.ts` 的 `setPostEffects`；outline 的
@@ -524,6 +602,7 @@ pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有
 |---|---|
 | `examples/src/post-processing-effects/` | bloom 全家桶 + 选择性 bloom 对象 + inspector 的 PostProcessingGUI 调参面板 |
 | `examples/src/color-grading-lut/` | LUT 调色：10 预设热切换 + opacity；`?lut=off`/`?lut=neutral` 调试参数 |
+| `examples/src/fx-post-effects-lab/` | 全部 postEffects 联调台：SSR/SSAO/AA/锐化/AE/**Local Exposure**（网格局部曝光）逐项开关 + `__postLabDebug.mapView` 自动化钩子 |
 | `examples/src/cloud-mapview/` | AA 运行时切换、太阳时刻滑杆、toneMapping 时序处理（"VRM 可能还没建"） |
 | `examples/src/cloud-render/` | 脱离 MapView 的独立云渲染预览（验证云节点本身） |
 | `examples/src/3dtiles-terrain-overlay/` | 数据源级 translucentDepth（地下半透明） |

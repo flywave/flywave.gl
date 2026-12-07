@@ -15,10 +15,11 @@ import {
     type ISharpenEffect,
     type ITranslucentLayerConfig,
     type IVignetteEffect,
-    type IAutoExposureEffect
+    type IAutoExposureEffect,
+    type ILocalExposureEffect
 } from "@flywave/flywave-datasource-protocol";
 import { diffuseColor, mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
-import { TextureLoader, type Renderer } from "three/webgpu";
+import { SRGBColorSpace, TextureLoader, type Renderer } from "three/webgpu";
 import type * as THREE from "three/webgpu";
 
 import { type IPassManager } from "./IPassManager";
@@ -385,6 +386,25 @@ export class MapRenderingManager implements IMapRenderingManager {
         histogramLogMin: -8,
         histogramLogMax: 4
     };
+    /**
+     * Local exposure (UE Lens → Local Exposure, bilateral-grid method).
+     * Copied into `vrm.config.localExposure` by
+     * `syncConfigToViewRenderManager`; only `enabled` is graph-structural,
+     * the rest are uniforms.
+     */
+    localExposure: ILocalExposureEffect = {
+        enabled: false,
+        highlightContrastScale: 1,
+        shadowContrastScale: 1,
+        detailStrength: 1,
+        blurredLuminanceBlend: 0.6,
+        blurredLuminanceKernelSizePercent: 50,
+        middleGreyBias: 0,
+        highlightThreshold: 0,
+        shadowThreshold: 0,
+        highlightThresholdStrength: 1,
+        shadowThresholdStrength: 1
+    };
 
     private m_msaaEnabled: boolean = true;
     private m_width: number = 1;
@@ -483,7 +503,8 @@ export class MapRenderingManager implements IMapRenderingManager {
                 c.ssao.enabled,
                 c.ssao.applyMode,
                 c.sharpen.enabled,
-                c.screenSpaceShadow.enabled
+                c.screenSpaceShadow.enabled,
+                c.localExposure.enabled
             ]);
         };
         const before = signature();
@@ -557,6 +578,8 @@ export class MapRenderingManager implements IMapRenderingManager {
         // Auto exposure is uniform-only: the luminance tap RTT always runs in
         // the graph (~16 texels); `enabled` gates the readback + adaptation.
         Object.assign(vrm.config.autoExposure, this.autoExposure);
+
+        Object.assign(vrm.config.localExposure, this.localExposure);
 
         vrm.config.taa.enabled = this.taaEnabled;
         // Resolve the active AA mode: the explicit `antialiasing` field wins,
@@ -710,7 +733,7 @@ export class MapRenderingManager implements IMapRenderingManager {
         this.m_decalLoader.load(
             def.texture,
             texture => {
-                texture.colorSpace = THREE.SRGBColorSpace;
+                texture.colorSpace = SRGBColorSpace;
                 // UE's decal UV formula (DeferredDecal.usf DecalUVs =
                 // SwizzlePos.xy) assumes a TOP-LEFT texture origin, the D3D
                 // convention UE samples with. three's default is bottom-left

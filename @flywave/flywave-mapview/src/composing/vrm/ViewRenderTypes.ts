@@ -343,6 +343,37 @@ export interface IAutoExposureConfig {
     histogramLogMax: number;
 }
 
+/**
+ * Local exposure (UE 5.8.4 Lens → Local Exposure, bilateral-grid method).
+ * Decomposes the frame into a base layer (lowered contrast) and a detail
+ * layer, so highlights compress and shadows lift without touching local
+ * detail. Every field is uniform-fed; only `enabled` is graph-structural.
+ */
+export interface ILocalExposureConfig {
+    /** Toggling rebuilds the graph once. */
+    enabled: boolean;
+    /** Base-layer contrast above middle grey (UE Highlight Contrast Scale). 0.6–1; < 1 enables the effect. Defaults to 1. */
+    highlightContrastScale: number;
+    /** Base-layer contrast below middle grey (UE Shadow Contrast Scale). 0.6–1; < 1 lifts shadows. Defaults to 1. */
+    shadowContrastScale: number;
+    /** Detail-layer strength (UE Detail Strength). Defaults to 1. */
+    detailStrength: number;
+    /** Blend of the blurred luminance into the bilateral base layer (UE Blurred Luminance Blend). Defaults to 0.6. */
+    blurredLuminanceBlend: number;
+    /** Gaussian kernel size in percent of the half-res view width (UE Blurred Luminance Kernel Size Percent). Defaults to 50. */
+    blurredLuminanceKernelSizePercent: number;
+    /** Logarithmic middle-grey adjustment (UE Middle Grey Bias): −1 = 2× darker, 1 = 2× brighter. Defaults to 0. */
+    middleGreyBias: number;
+    /** Base-layer log-luminance above which the highlight threshold soft-knee starts (UE Highlight Threshold). Defaults to 0. */
+    highlightThreshold: number;
+    /** Base-layer log-luminance below which the shadow threshold soft-knee starts (UE Shadow Threshold). Defaults to 0. */
+    shadowThreshold: number;
+    /** Highlight threshold knee softness (UE Highlight Threshold Strength). Defaults to 1. */
+    highlightThresholdStrength: number;
+    /** Shadow threshold knee softness (UE Shadow Threshold Strength). Defaults to 1. */
+    shadowThresholdStrength: number;
+}
+
 export interface IViewRenderConfig {
     aerialPerspective: IAerialPerspectiveConfig;
     bloom: IBloomConfig;
@@ -358,6 +389,7 @@ export interface IViewRenderConfig {
     sharpen: ISharpenConfig;
     screenSpaceShadow: IScreenSpaceShadowConfig;
     autoExposure: IAutoExposureConfig;
+    localExposure: ILocalExposureConfig;
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;
