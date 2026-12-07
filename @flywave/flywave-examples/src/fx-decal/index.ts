@@ -276,8 +276,9 @@ async function main(): Promise<void> {
                         results.push({ name: testCase.name, passed: false, skipped: true, detail: "" });
                         console.info(`[fx-decal] SKIP — ${testCase.name}`);
                     } else {
-                        results.push({ name: testCase.name, passed: false, skipped: false, detail: outcome });
-                        console.error(`[fx-decal] FAIL ${outcome} — ${testCase.name}`);
+                        const detail = typeof outcome === "string" ? outcome : String(outcome);
+                        results.push({ name: testCase.name, passed: false, skipped: false, detail });
+                        console.error(`[fx-decal] FAIL ${detail} — ${testCase.name}`);
                     }
                 }
                 out.__naniteTestResults = {

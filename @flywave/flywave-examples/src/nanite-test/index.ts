@@ -18,10 +18,14 @@ import {
     type NaniteWpoDefinition
 } from "@flywave/flywave.gl";
 import {
+    BoxGeometry,
     Group,
+    Matrix4,
+    Mesh,
+    MeshStandardNodeMaterial,
+    Quaternion,
     Vector3,
     type DirectionalLight,
-    type Mesh,
     type StorageBufferAttribute
 } from "three/webgpu";
 import { cos, float, normalize, select, sin, uint, vec3 } from "three/tsl";
@@ -169,7 +173,7 @@ async function main(): Promise<void> {
         });
     }
     const canvas = document.getElementById("mapCanvas") as HTMLCanvasElement;
-    const { mapView } = await createExampleMap(canvas, {
+    const { mapView, controls } = await createExampleMap(canvas, {
         // Globe-projected base map + atmosphere (same baseline as the other
         // 3D benches); the flat tilezen theme renders nothing on the globe.
         themeObject: {
@@ -250,9 +254,12 @@ async function main(): Promise<void> {
     // matrixAutoUpdate 保持 true（false 会被 RTE copy 继承而卡住剔除）。
     // `?pose=far` = 上午的 306m 正射机位（上面的 lookAt 参数），供远近两档对照。
     if (!solo && params.get("pose") !== "far") {
+        // 用户指定默认机位（2026-12-07 亲定：32m / Tilt 25.3° / Hdng −118.0°，双盒影子实验位）
         const USER_VIEW_MATRIX = [
-            0.6795, -0.1922, 0.7081, 0, 0.5849, 0.7246, -0.3645, 0,
-            -0.443, 0.6618, 0.6048, 0, -2822119.9312, 4215887.0937, 3852737.1302, 1
+            0.6799163033607454, -0.19173274044218908, 0.7078244402991788, 0,
+            0.3232089534724023, 0.9447593713332326, -0.05455269885505718, 0,
+            -0.6582423281982993, 0.26585761808120834, 0.7043035981854322, 0,
+            -2822176.8585773865, 4215683.174166972, 3852834.013799585, 1
         ];
         const cam = mapView.camera;
         cam.matrixAutoUpdate = true;
@@ -524,6 +531,34 @@ async function main(): Promise<void> {
     group.anchor = new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt);
     mapView.mapAnchors.add(group);
 
+    // ?box=1：普通模型投影对照——非 Nanite 的常规网格（走 three 原生阴影光栅），验证
+    // 相机快速移动时的影子滞后是 Nanite 内容链特有，还是 CSM/采样层共用
+    if (params.get("box") === "1") {
+        const box = new Mesh(
+            new BoxGeometry(10, 10, 10),
+            new MeshStandardNodeMaterial({ color: 0xff2222, roughness: 0.6 })
+        );
+        box.castShadow = true;
+        box.receiveShadow = true;
+        box.position.set(31.5, -60, 5);
+        group.add(box);
+
+        // 第二个普通盒子（蓝色）：盒→盒影子走 three 原生链，与树→盒（Nanite 链）对照
+        const box2 = new Mesh(
+            new BoxGeometry(10, 10, 10),
+            new MeshStandardNodeMaterial({ color: 0x2266ff, roughness: 0.6 })
+        );
+        box2.castShadow = true;
+        box2.receiveShadow = true;
+        box2.position.set(43.5, -60, 5);
+        group.add(box2);
+        // lagprobe：把两个对照盒暴露给沉降测量仪器（红盒=Nanite 链影子接收面，蓝盒=原生链影源）
+        (window as unknown as { __lagProbeBoxes?: { red: Mesh; blue: Mesh } }).__lagProbeBoxes = {
+            red: box,
+            blue: box2
+        };
+    }
+
     for (let i = 0; i < spawnCount; i++) {
         const centre = centres[i % centres.length];
         // 多资产：按下标轮询分配物种（0 号恒为主资产）；单资产时退化为原行为
@@ -692,6 +727,420 @@ async function main(): Promise<void> {
         }
     };
     requestAnimationFrame(tick);
+
+    // ?lagprobe=1 / window.startLagProbe()：阴影滞后沉降测量（临时仪器，不合入）。脚本原地偏航
+    // MOTION 帧→急停→SETTLE 帧，每显示帧同任务抓全帧灰度（480 宽），算每屏像素"最后变化帧"
+    // 沉降图（"影子反应慢"的客观化：急停后画面还会变多少帧）；急停后仍处暗影的像素按太阳方向
+    // 射线归因（穿蓝盒 OBB = three 原生链 / 穿树球 = Nanite 链）→ 分组沉降统计。起始位姿 =
+    // LAG_PROBE_MATRIX（内置浏览器用户实测机位写死，重载后原样恢复）。
+    /** lagprobe 起始位姿：用户实测机位（37.40087°,123.80062° 32m / Tilt 25.3° / Hdng −118°） */
+    const LAG_PROBE_MATRIX = [
+        0.6799163033607454, -0.19173274044218908, 0.7078244402991788, 0,
+        0.3232089534724023, 0.9447593713332326, -0.05455269885505718, 0,
+        -0.6582423281982993, 0.26585761808120834, 0.7043035981854322, 0,
+        -2822176.8585773865, 4215683.174166972, 3852834.013799585, 1
+    ];
+    const startLagProbe = (): void => {
+        const win = window as unknown as {
+            __pageErrors?: string[];
+            __lagProbeBoxes?: { red: Mesh; blue: Mesh };
+            __lagResult?: unknown;
+            __lagPng?: (index: number) => string | null;
+            __lagRunning?: boolean;
+        };
+        const boxes = win.__lagProbeBoxes ?? null;
+        if (!boxes) {
+            console.error("lagprobe: boxes missing");
+            return;
+        }
+        if (win.__lagRunning === true) {
+            return;
+        }
+        win.__lagRunning = true;
+        // 相机驱动必须走控件 API：引擎渲染相机从控件变换状态派生，直写 camera 对象到不了渲染
+        //（两轮实测：写 position/quaternion 全帧能量=0）。setHeading/setTilt = 用户拖拽同源路径。
+        const cam = mapView.camera;
+        // 起始位姿写死：页面重载/控制器漂移后仪器仍从同一实测机位起测
+        cam.matrix.fromArray(LAG_PROBE_MATRIX);
+        cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
+        cam.updateMatrixWorld(true);
+        const pose0 = { p: cam.position.clone(), q: cam.quaternion.clone() };
+        const controlsAny = controls as
+            | { setHeading?: (v: number) => void; setTilt?: (v: number) => void }
+            | undefined;
+        // 用户实测机位的航向/倾角（浮层读数 32m / Tilt 25.3° / Hdng −118.0°）
+        const HEADING0 = -118;
+        const TILT0 = 25.3;
+        controlsAny?.setTilt?.(TILT0);
+        controlsAny?.setHeading?.(HEADING0);
+
+        const dom = mapView.renderer.domElement;
+        const cw = 480;
+        const ch = Math.max(2, Math.round((cw * dom.height) / Math.max(1, dom.width)));
+        const off = document.createElement("canvas");
+        off.width = cw;
+        off.height = ch;
+        const octx = off.getContext("2d", { willReadFrequently: true });
+        if (!octx) {
+            console.error("lagprobe: 2d context failed");
+            return;
+        }
+
+        const MOTION = 40;
+        const SETTLE = 70;
+        const DELTA = 6;
+        const yawStep = 0.0105; // rad/渲染帧：原地偏航（用户"快速转动相机"）
+        const yawUp = cam.position.clone().normalize(); // ECEF 天向 = 偏航轴
+        const stepQ = new Quaternion().setFromAxisAngle(yawUp, yawStep);
+
+        type ProbeFrame = { gray: Uint8Array; q: number[]; p: number[]; ts: number };
+        const frames: ProbeFrame[] = [];
+        const pngs: string[] = [];
+        const analyze = (): void => {
+            const total = frames.length;
+            const stop = MOTION; // 第一帧"最终位姿"内容的下标（急停后位姿不再变）
+            // 帧间能量曲线：Σ|Δ|——沉降过程一目了然（应急停后 1-2 帧归零）
+            const energy: number[] = [];
+            for (let f = 1; f < total; f++) {
+                const a = frames[f - 1].gray;
+                const b = frames[f].gray;
+                let e = 0;
+                for (let i = 0; i < b.length; i++) {
+                    e += Math.abs(b[i] - a[i]);
+                }
+                energy.push(e);
+            }
+            // 实际停稳帧：控件可能有阻尼拖尾——逐帧四元数差找"真正停止运动"的时刻，
+            // 沉降统计从真停稳帧起算（否则阻尼运动会污染沉降窗口）
+            const qDiff: number[] = [];
+            for (let f = 1; f < total; f++) {
+                const qa = new Quaternion().fromArray(frames[f - 1].q);
+                const qb = new Quaternion().fromArray(frames[f].q);
+                qDiff.push(2 * Math.acos(Math.min(1, Math.abs(qa.dot(qb)))));
+            }
+            let qStop = stop - 1;
+            for (let f = stop; f < total; f++) {
+                if (qDiff[f - 1] > 1e-4) {
+                    qStop = f;
+                }
+            }
+            const stop2 = Math.max(stop, qStop + 1);
+            // 每像素最后变化帧（相对真停稳帧 stop2）；-1 = 停稳后从未变
+            const lag = new Int16Array(cw * ch).fill(-1);
+            for (let f = stop2; f < total; f++) {
+                const a = frames[f - 1].gray;
+                const b = frames[f].gray;
+                for (let i = 0; i < b.length; i++) {
+                    if (Math.abs(b[i] - a[i]) > DELTA) {
+                        lag[i] = f - stop2;
+                    }
+                }
+            }
+            const still = lag.reduce((n, v) => n + (v >= total - 2 - stop2 ? 1 : 0), 0);
+            // 运动段能量上限：应为巨值（视野横扫）——若为 0 说明抓帧没跟上呈现节奏
+            let motionEnergy = 0;
+            for (let f = 1; f < MOTION; f++) {
+                motionEnergy = Math.max(motionEnergy, energy[f - 1]);
+            }
+
+            // 分析投影：直接用引擎当帧真渲染相机（nanite 后端每帧 copy 用户相机的 RTE 相机）。
+            // 自组"位置+四元数"两轮实测都与画面矛盾（截屏证伪），不再猜帧模型
+            boxes.red.updateWorldMatrix(true, false);
+            boxes.blue.updateWorldMatrix(true, false);
+            const finalPose = frames[frames.length - 1];
+            const camPos = new Vector3().fromArray(finalPose.p);
+            const camQuat = new Quaternion().fromArray(finalPose.q);
+            const engineCam = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: {
+                            m_mainCamera?: {
+                                projectionMatrix: Matrix4;
+                                matrixWorldInverse: Matrix4;
+                            };
+                        };
+                    };
+                }
+            ).m_naniteSystem?.m_backend?.m_mainCamera ?? null;
+            const viewInv =
+                engineCam !== null ?
+                    engineCam.matrixWorldInverse.clone()
+                :   new Matrix4().compose(new Vector3(), camQuat, new Vector3(1, 1, 1));
+            const projMat =
+                engineCam !== null ? engineCam.projectionMatrix.clone() : cam.projectionMatrix;
+            const vp = new Matrix4().multiplyMatrices(projMat, viewInv);
+            const invVp = vp.clone().invert();
+            const project = (world: Vector3): [number, number] => {
+                const v = world.clone().applyMatrix4(vp);
+                return [(v.x * 0.5 + 0.5) * cw, (0.5 - v.y * 0.5) * ch];
+            };
+            const ray = (x: number, y: number): { origin: Vector3; dir: Vector3 } => {
+                const nx = (x / cw) * 2 - 1;
+                const ny = 1 - (y / ch) * 2;
+                const p0 = new Vector3(nx, ny, -1).applyMatrix4(invVp);
+                const p1 = new Vector3(nx, ny, 1).applyMatrix4(invVp);
+                return { origin: p0, dir: p1.sub(p0).normalize() };
+            };
+
+            // 红盒屏区 = 8 角投影包围盒
+            let minX = 1e9;
+            let minY = 1e9;
+            let maxX = -1;
+            let maxY = -1;
+            for (const sx of [-5, 5]) {
+                for (const sy of [-5, 5]) {
+                    for (const sz of [0, 10]) {
+                        const corner = new Vector3(sx, sy, sz).applyMatrix4(boxes.red.matrixWorld);
+                        const [x, y] = project(corner);
+                        minX = Math.min(minX, x);
+                        minY = Math.min(minY, y);
+                        maxX = Math.max(maxX, x);
+                        maxY = Math.max(maxY, y);
+                    }
+                }
+            }
+
+            // 太阳方向：AtmosphereSystem 把灯 position 当方向向量用（light.position.clone().normalize()）
+            const lights: DirectionalLight[] = [];
+            mapView.scene.traverse(o => {
+                const l = o as DirectionalLight;
+                if (l.isDirectionalLight === true) {
+                    lights.push(l);
+                }
+            });
+            const sunDir = new Vector3(0, 0, 1);
+            if (lights.length > 0) {
+                const lp = lights[0].position;
+                if (lp.lengthSq() > 1e-6) {
+                    sunDir.copy(lp).normalize();
+                }
+            }
+            const treeCenters: Vector3[] = [];
+            for (const child of group.children) {
+                if (child !== boxes.red && child !== boxes.blue && child.castShadow === true) {
+                    child.updateWorldMatrix(true, false);
+                    const wp = new Vector3().setFromMatrixPosition(child.matrixWorld);
+                    treeCenters.push(wp.clone().add(wp.clone().normalize().multiplyScalar(5)));
+                }
+            }
+            const blueC = new Vector3().setFromMatrixPosition(boxes.blue.matrixWorld);
+            const castBy = (surf: Vector3): "tree" | "blue" | null => {
+                for (let t = 0.5; t <= 300; t += 0.5) {
+                    const px = surf.x + sunDir.x * t;
+                    const py = surf.y + sunDir.y * t;
+                    const pz = surf.z + sunDir.z * t;
+                    const dx = px - blueC.x;
+                    const dy = py - blueC.y;
+                    const dz = pz - blueC.z;
+                    if (dx * dx + dy * dy + dz * dz < 8.5 * 8.5) {
+                        return "blue";
+                    }
+                    for (const tc of treeCenters) {
+                        const dx2 = px - tc.x;
+                        const dy2 = py - tc.y;
+                        const dz2 = pz - tc.z;
+                        if (dx2 * dx2 + dy2 * dy2 + dz2 * dz2 < 7.5 * 7.5) {
+                            return "tree";
+                        }
+                    }
+                }
+                return null;
+            };
+
+            // 暗像素判定（相对最终帧屏区亮部 P85 亮度）+ 归因 + 分组
+            const gray0 = frames[total - 1].gray;
+            const bright: number[] = [];
+            for (let y = Math.max(0, Math.ceil(minY)); y <= Math.min(ch - 1, maxY); y++) {
+                for (let x = Math.max(0, Math.ceil(minX)); x <= Math.min(cw - 1, maxX); x++) {
+                    bright.push(gray0[y * cw + x]);
+                }
+            }
+            bright.sort((a, b) => a - b);
+            const litRef = bright.length > 0 ? bright[Math.floor(bright.length * 0.85)] : 128;
+            const darkMask = litRef * 0.6;
+            const groups: Record<"tree" | "blue", number[]> = { tree: [], blue: [] };
+            const faceAll: number[] = [];
+            for (let y = Math.max(0, Math.ceil(minY)); y <= Math.min(ch - 1, maxY); y++) {
+                for (let x = Math.max(0, Math.ceil(minX)); x <= Math.min(cw - 1, maxX); x++) {
+                    const i = y * cw + x;
+                    if (lag[i] >= 0) {
+                        faceAll.push(lag[i]);
+                    }
+                    if (gray0[i] >= darkMask || lag[i] < 0) {
+                        continue;
+                    }
+                    const { origin, dir } = ray(x + 0.5, y + 0.5);
+                    // 射线-红盒 OBB：先转到盒局部再 slab 求交
+                    const inv = boxes.red.matrixWorld.clone().invert();
+                    const lo = origin.clone().applyMatrix4(inv);
+                    const ld = dir.clone().transformDirection(inv);
+                    let t0 = -Infinity;
+                    let t1 = Infinity;
+                    const slab = (o: number, d: number): boolean => {
+                        if (Math.abs(d) < 1e-9) {
+                            return o >= -5 && o <= 5;
+                        }
+                        let ta = (-5 - o) / d;
+                        let tb = (5 - o) / d;
+                        if (ta > tb) [ta, tb] = [tb, ta];
+                        t0 = Math.max(t0, ta);
+                        t1 = Math.min(t1, tb);
+                        return t0 <= t1;
+                    };
+                    if (slab(lo.x, ld.x) && slab(lo.y, ld.y) && slab(lo.z, ld.z) && t1 > 0) {
+                        const tHit = Math.max(t0, 0);
+                        const surf = origin.clone().add(dir.clone().multiplyScalar(tHit));
+                        const by = castBy(surf);
+                        if (by !== null) {
+                            groups[by].push(lag[i]);
+                        }
+                    }
+                }
+            }
+            const stats = (list: number[]): { n: number; p50: number; p95: number; max: number } => {
+                if (list.length === 0) {
+                    return { n: 0, p50: -1, p95: -1, max: -1 };
+                }
+                const sorted = [...list].sort((a, b) => a - b);
+                const at = (r: number): number =>
+                    sorted[Math.min(sorted.length - 1, Math.floor(r * sorted.length))];
+                return { n: sorted.length, p50: at(0.5), p95: at(0.95), max: sorted[sorted.length - 1] };
+            };
+            const dts: number[] = [];
+            for (let f = 1; f < frames.length; f++) {
+                dts.push(frames[f].ts - frames[f - 1].ts);
+            }
+            dts.sort((a, b) => a - b);
+            const fps = dts.length > 0 ? 1000 / dts[Math.floor(dts.length / 2)] : 0;
+            win.__lagResult = {
+                ok: true,
+                width: cw,
+                height: ch,
+                total,
+                stop,
+                fps,
+                energy,
+                motionEnergy,
+                still,
+                face: stats(faceAll),
+                tree: stats(groups.tree),
+                blue: stats(groups.blue),
+                boxRect: [minX, minY, maxX, maxY],
+                sunDir: sunDir.toArray(),
+                trees: treeCenters.length,
+                diag: {
+                    camPos: camPos.toArray(),
+                    camQuat: camQuat.toArray(),
+                    redPos: new Vector3().setFromMatrixPosition(boxes.red.matrixWorld).toArray(),
+                    bluePos: new Vector3().setFromMatrixPosition(boxes.blue.matrixWorld).toArray(),
+                    sunElev: sunDir.dot(camPos.clone().normalize()),
+                    boxNdc: (() => {
+                        const c = new Vector3().setFromMatrixPosition(boxes.red.matrixWorld).applyMatrix4(vp);
+                        return [c.x / (c.w || 1), c.y / (c.w || 1)];
+                    })(),
+                    tree0: treeCenters.length > 0 ? treeCenters[0].toArray() : null,
+                    lights: lights.length
+                },
+                errors: win.__pageErrors ?? []
+            };
+            win.__lagPng = (index: number): string | null => pngs[index] ?? null;
+            console.info(
+                "[lagprobe] fps=%s | face p50=%s p95=%s max=%s still=%s | tree p50=%s p95=%s max=%s n=%s | blue p50=%s p95=%s max=%s n=%s",
+                fps.toFixed(1),
+                stats(faceAll).p50,
+                stats(faceAll).p95,
+                stats(faceAll).max,
+                still,
+                stats(groups.tree).p50,
+                stats(groups.tree).p95,
+                stats(groups.tree).max,
+                groups.tree.length,
+                stats(groups.blue).p50,
+                stats(groups.blue).p95,
+                stats(groups.blue).max,
+                groups.blue.length
+            );
+        };
+        // 同任务抓帧：WebGPU 画布只有在渲染调用返回的同一任务里 drawImage 才拿得到已绘内容
+        //（独立 rAF 里抓 = 全黑）。钩 renderer.render：先推进位姿 → 原渲染 → 立即抓灰度。
+        let phase = 0; // 0..MOTION+SETTLE-1 抓帧
+        const rendererLike = mapView.renderer as unknown as {
+            render: (scene: unknown, camera: unknown) => unknown;
+            renderAsync?: (scene: unknown, camera: unknown) => Promise<unknown>;
+        };
+        const sceneOf = mapView.scene;
+        // 每显示帧只推进/抓一次：引擎一个 update 里多次调 render（实机 384 次/秒抓到的是同一张
+        // 已呈现帧被反复读——vsync 才换纹理），按 rAF 节流到真实呈现节奏
+        let tickCaptured = false;
+        const tickMarker = (): void => {
+            tickCaptured = false;
+            requestAnimationFrame(tickMarker);
+        };
+        requestAnimationFrame(tickMarker);
+        const captureNow = (frame: number, poseBefore: { q: number[]; p: number[] }): void => {
+            octx.drawImage(dom, 0, 0, cw, ch);
+            const data = octx.getImageData(0, 0, cw, ch).data;
+            const gray = new Uint8Array(cw * ch);
+            for (let i = 0, j = 0; i < gray.length; i++, j += 4) {
+                gray[i] = (data[j] * 299 + data[j + 1] * 587 + data[j + 2] * 114) / 1000;
+            }
+            // 内容对应的是推进前的位姿（本帧引擎相机 copy 已按旧位姿完成）
+            frames.push({ gray, q: poseBefore.q, p: poseBefore.p, ts: performance.now() });
+            if (frame % 10 === 0 || frame === MOTION + SETTLE - 1) {
+                pngs.push(off.toDataURL("image/png"));
+            }
+        };
+        const finishProbe = (): void => {
+            // 恢复钉死机位再分析（分析只读已捕获帧与矩阵，不再依赖当前相机）
+            cam.position.copy(pose0.p);
+            cam.quaternion.copy(pose0.q);
+            cam.updateMatrixWorld();
+            queueMicrotask(analyze);
+        };
+        // 位姿驱动：每帧绝对发 setHeading（航向累加），控件负责落到引擎相机；记录逐帧实际
+        // 四元数差，分析时用"真正停稳帧"自适应定沉降起点（控件可能有阻尼拖尾）
+        let yawAccum = 0;
+        const stepFrame = async (
+            orig: (scene: unknown, camera: unknown) => Promise<unknown> | unknown,
+            scene: unknown,
+            camera: unknown,
+            isAsync: boolean
+        ): Promise<unknown> => {
+            const mainFrame = scene === sceneOf && phase >= 0 && phase < MOTION + SETTLE;
+            if (!mainFrame || tickCaptured) {
+                return isAsync ? await orig(scene, camera) : orig(scene, camera);
+            }
+            tickCaptured = true;
+            const poseBefore = { q: cam.quaternion.toArray(), p: cam.position.toArray() };
+            if (phase < MOTION) {
+                yawAccum += yawStep;
+                controlsAny?.setHeading?.(HEADING0 + (yawAccum * 180) / Math.PI);
+            }
+            const out = isAsync ? await orig(scene, camera) : orig(scene, camera);
+            captureNow(phase, poseBefore);
+            phase++;
+            if (phase === MOTION + SETTLE) {
+                finishProbe();
+            }
+            return out;
+        };
+        const origRender = rendererLike.render.bind(rendererLike);
+        rendererLike.render = (scene: unknown, camera: unknown): unknown =>
+            stepFrame(origRender, scene, camera, false) as unknown;
+        if (rendererLike.renderAsync !== undefined) {
+            const origAsync = rendererLike.renderAsync.bind(rendererLike);
+            rendererLike.renderAsync = async (scene: unknown, camera: unknown): Promise<unknown> =>
+                (await stepFrame(origAsync, scene, camera, true)) as unknown;
+        }
+    };
+    Object.assign(window, { startLagProbe });
+    if (params.get("lagprobe") === "1") {
+        void (async () => {
+            // 场景稳定后再开测
+            await new Promise(r => setTimeout(r, 4000));
+            startLagProbe();
+        })();
+    }
 
     const status = createStatusOverlay();
     const nanite = (mapView as unknown as {
@@ -1273,6 +1722,7 @@ async function main(): Promise<void> {
     // wpo：页面钩子的位移在 CPU 上的复算（static 模式 offsetOf(实例号, 顶点位移前世界位置)；别的模式返回 null）
     const naniteTest = {
         mapView,
+        controls,
         loader,
         tree,
         group,

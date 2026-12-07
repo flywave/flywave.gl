@@ -94,6 +94,47 @@ new OmvDataSource({
    `clearTileCache()`、查 memoryUsage 虚报（铁律 4）。
 7. A/B 复测一次只动一个旋钮。
 
+## TSL 重编译哨兵（PipelineWatch）
+
+"TSL 大量重新编译"类卡顿（历史上四轮：MSAA samples 键错位/实例级
+customProgramCacheKey/3dtiles 材质复活/DEM 每瓦片阴影材质）的**常驻自检**：
+`composing/PipelineWatch.ts`（mapview 包，聚合包经 `export *` 透传）。
+
+```ts
+import { installPipelineWatch } from "@flywave/flywave.gl";
+const watch = installPipelineWatch(mapView, { autoBaselineFrames: 240 });
+watch.markBaseline("warmup");   // 或依赖 autoBaselineFrames 自动
+watch.enableAlarm(true);        // 基线后意外编译 → logger.warn（节流 1s）
+watch.markExpectedRebuild("…"); // 已知会重建的操作前打一次性标记
+watch.report();                 // uniqueShaders/uniquePipelines/sinceBaseline{…}/recentEvents[]
+watch.dispose();                // 完全可逆；不装=零钩子零开销
+```
+
+- 钩点（r187，零改 three）：`renderer.debug.onNodeBuilderCreated`（每次真
+  TSL→WGSL 生成，带 material）、`backend.createProgram`（每个新唯一 shader
+  串；同码重见=驱逐重建/churn）、`backend.pipelineUtils.createRender/ComputePipeline`
+  （GPU 管线缓存 MISS）。
+- **分类语义**：WillRender 时快照 `vrm.needsUpdate`（结构性指纹翻转那帧的编译
+  =expected）；**预期窗口保持 `expectedHoldFrames`（默认 10）帧**——结构重建的
+  编译尾部跨帧（three deferred build 队列在 needsUpdate 复位后的后续帧陆续
+  编译场景材质，实测 1 帧窗口会把 30 个尾部编译误标 unexpected）；基线后
+  unexpected>0 即异常。
+- **健康判据（验收线）**：暖机+基线后轨道相机/缩放/平移任意操作
+  `report().sinceBaseline` 恒全 0；uniform 滑杆恒 0（uniform 走
+  `applyUniformParams` 直写不触编译）；结构性开关新增若干但全标 expected。
+  2026-12-07 lab 页实机全过：轨道 0 / uniform 0 / ssao 翻转 18 新 WGSL 全
+  expected（unexpected=0）/ 翻回 unexpected=0。
+- **注意事项**：①`renderer.info.frame` 不是可靠的帧计数（WebGPU 下大量帧
+  不递增），帧驱动用 `mapView.renderSync()`（遮挡 tab 下 rAF 全死，
+  renderSync 实测每次都真画：draw calls 92→99 递增）；②IAB 页内读主世界
+  句柄走 script 元素桥（隔离世界看不见 window 扩展）；③recentEvents 环形
+  窗含基线前事件（计数器才是健康读数）。
+- 历史根因速查见 memory `stutter-attribution-normals-fix`、
+  `webgpu-samplecount-cache-key`、`3dtiles-theme-system-audit`、
+  `dem-per-tile-shadow-rebuild`。结构性事实：r187 uniform 名嵌实例 id，
+  **任何重建图必产出新 WGSL → 全链 MISS**——哨兵抓到的"意外新增"基本都是
+  某处在建新材质实例。
+
 ## 基准测试基建（改动量化）
 
 - `@flywave/flywave-test-utils` 的 `ProfileHelper`：

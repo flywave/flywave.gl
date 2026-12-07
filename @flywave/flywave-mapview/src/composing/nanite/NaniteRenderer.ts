@@ -1025,10 +1025,23 @@ export class NaniteRenderer implements NaniteRenderBackend {
     /**
      * 点亮一批段。恒等化段的世界矩阵：positionNode 已输出 RTE 世界坐标，anchor
      * 父链矩阵若再乘一次会把段送出屏幕（实例矩阵已含同一变换）。
+     *
+     * 恒等化必须在【本次绘制前】生效。只写 matrix + 脏标记时，matrixWorld 要等下一次
+     * scene.updateMatrixWorld 遍历才重算；而阴影视图的顺序是 遍历 → onBeforeRender（本钩子）→
+     * 绘制——绘制用的是上一次遍历留下的旧逆矩阵（上一帧父矩阵的逆），实例矩阵却是本帧新鲜的：
+     * 运动中段被多乘 P(t)·P(t−1)⁻¹ = 一个相机步长的平移（实机：zoom 每帧段世界矩阵平移 2.5m、
+     * 随阻尼衰减，静止为 0）= Nanite 投射物的影子每帧偏一个相机步长、停下才收敛（"影子慢一拍"）；
+     * 普通网格不经此段，影子正常。UE HWRasterizeVS 直接用当帧 PrimitiveData
+     * （LocalToTranslatedWorld）变换顶点，没有节点变换这一层，不存在此滞后。
      */
     private showSegments(batched: BatchedSegments): void {
-        batched.root.matrix.copy(batched.parent.matrixWorld).invert();
-        batched.root.matrixWorldNeedsUpdate = true;
+        const parent = batched.parent;
+        // 父链取本帧矩阵（RTE 偏移在祖先的局部矩阵里，逐级重算，不依赖遍历时机）
+        parent.updateWorldMatrix(true, false);
+        batched.root.matrix.copy(parent.matrixWorld).invert();
+        // 立即重算 root 与全部段的 matrixWorld（root.matrixAutoUpdate = false，matrix 不被覆盖；
+        // 段局部矩阵恒等 → 段世界矩阵 = root 的逆矩阵）
+        batched.root.updateMatrixWorld(true);
         batched.root.visible = true;
     }
 
@@ -1397,6 +1410,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
             );
             pipeline.setNearClip(true);
             pipeline.setParams(this.shadowErrorTargetPx(), this.m_hwEdgePx);
+            // UE 原式：阴影视图割管线每帧无条件重割——RTE 相机平移不可见（zoom/pan 下
+            // 阴影割指纹在相对系逐位不变），指纹缓存会把树深度内容冻住数帧再跳变（用户实测）
+            pipeline.setForceRecut(true);
             pool.push(pipeline);
         }
         return pool[chunk];

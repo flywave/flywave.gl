@@ -1634,6 +1634,17 @@ export class GpuCutPipeline {
 
     /** 视图指纹（见 updateInstances 缓存注释）：一致时跳过整条割管线 */
     private m_viewKey = '';
+    /**
+     * 每帧强制重割（UE 原式：Nanite 阴影深度每帧对每个阴影视图无条件重跑剔除，无跨帧缓存）。
+     * 阴影视图必须开启：其覆盖由 RTE 相机（平移钉死原点）推导，zoom/pan 下指纹在相对系里
+     * 逐位不变，缓存命中会把树深度内容冻住数帧再整体跳变——用户实测"影子跟相机滞后"的根因。
+     * 主视图保持缓存（透视相机每帧都动，指纹天然失效，缓存只节省静止帧）。
+     */
+    private m_forceRecut = false;
+
+    setForceRecut(v: boolean): void {
+        this.m_forceRecut = v;
+    }
 
     private readonly m_resetKernel: ComputeNode;
     private m_mainKernel: ComputeNode;
@@ -3587,7 +3598,7 @@ export class GpuCutPipeline {
         mix(this.m_nearClip ? 1 : 0);
         mix(this.loadedPages);
         const viewKey = `${h.toString(16)}:${rowCount}`;
-        if (viewKey === this.m_viewKey) {
+        if (viewKey === this.m_viewKey && !this.m_forceRecut) {
             return false;
         }
         this.m_viewKey = viewKey;

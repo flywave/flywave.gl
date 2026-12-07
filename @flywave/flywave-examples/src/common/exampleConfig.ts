@@ -38,6 +38,8 @@ export interface ExampleConfig {
     tags?: string[];
     /** Names of the main engine APIs this example demonstrates. */
     apis?: string[];
+    /** Feature highlights (English). */
+    features?: string[];
     /** Notes about pitfalls or caveats worth calling out (English). */
     concerns?: string[];
     /** Data acquisition policy. Optional; treated as `"open-data"` when omitted. */
