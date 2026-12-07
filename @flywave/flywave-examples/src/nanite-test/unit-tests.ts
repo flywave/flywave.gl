@@ -485,7 +485,14 @@ export async function runNaniteUnitTests(
                     detail: typeof failure === "string" ? failure : ""
                 });
             } catch (error) {
-                results.push({ name: testCase.name, passed: false, skipped: false, detail: String(error) });
+                // TypeError 这类运行时异常没有栈就没法定位（多视图适配期尤甚）：带上堆栈
+                const stack = error instanceof Error ? `\n${error.stack ?? ""}` : "";
+                results.push({
+                    name: testCase.name,
+                    passed: false,
+                    skipped: false,
+                    detail: `${String(error)}${stack}`
+                });
             }
         }
     }

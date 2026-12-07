@@ -331,6 +331,8 @@ export interface GpuCullInputs {
     maxScale: Float32Array;
     /** 实例缩放最小分量（min3(NonUniformScale.xyz)） */
     minScale: Float32Array;
+    /** 每行所属视图号（多视图合批：行 = 实例 × 视图；单视图恒 0） */
+    viewId: Uint32Array;
     /** 每实例 LocalToTranslatedWorld（RTE 世界矩阵，列主序 16 个） */
     model: Float32Array;
     /** 每实例 LocalToWorld × ViewToClip 的 4 个列向量（列主序，16 个） */
@@ -3803,6 +3805,10 @@ export class GpuCutPipeline {
                 const inst = packed.shiftRight(uint(24)).toVar();
                 const c0 = packed.bitAnd(uint(0xffffff)).toVar();
                 const instBase = inst.mul(uint(INSTANCE_STRIDE));
+                // 多视图：候选按行的视图过滤——每钩只重测本视图（uPostView）的候选，其余候选等
+                // 自己的钩子（各槽的帧中金字塔在该钩才伪造/重建；不过滤会重复发射同一候选并读到
+                // 别的级联的旧金字塔）
+                If(uint(instField(instBase, INSTANCE_VIEWID)).equal(this.uPostView), () => {
                 const k = instField(instBase, INSTANCE_K);
                 const target = instField(instBase, INSTANCE_TARGET);
                 const uvpRows: Node[] = [];
@@ -3845,6 +3851,7 @@ export class GpuCutPipeline {
                         const c = atomicLoad(counter.element(stackBase.add(sp))).toVar();
                         visitNode(c);
                     });
+                });
                 });
             });
         })().computeKernel([64, 1, 1]);
@@ -4083,6 +4090,7 @@ export class GpuCutPipeline {
         const target = new Float32Array(count);
         const maxScale = new Float32Array(count);
         const minScale = new Float32Array(count);
+        const viewId = new Uint32Array(count);
         const model = new Float32Array(16 * count);
         for (let i = 0; i < count; i++) {
             const base = i * INSTANCE_STRIDE;
@@ -4090,6 +4098,7 @@ export class GpuCutPipeline {
             target[i] = data[base + INSTANCE_TARGET];
             maxScale[i] = data[base + INSTANCE_MAXSCALE];
             minScale[i] = data[base + INSTANCE_MINSCALE];
+            viewId[i] = data[base + INSTANCE_VIEWID];
             model.set(data.subarray(base + INSTANCE_MODEL, base + INSTANCE_MODEL + 16), i * 16);
         }
         return {
@@ -4098,6 +4107,7 @@ export class GpuCutPipeline {
             target,
             maxScale,
             minScale,
+            viewId,
             model,
             uvpRows: this.m_lastUvpRows.slice(0, 16 * count),
             prevUvpRows: this.m_lastPrevUvpRows.slice(0, 16 * count),

@@ -187,8 +187,27 @@ const shadowCutCase: NaniteTestCase = {
         // FPackedViewParams::MaxPixelsPerEdgeMultipler = 1 / ComputeNaniteShadowsLODScaleFactor()，后者 =
         // 2^(−bias) × 质量系数 → MaxPixelsPerEdge = r.Nanite.MaxPixelsPerEdge × 2^bias
         const expectedTarget = shadow.errorTargetPx * 2 ** shadow.lodBias;
+        // 多视图合批（UE FMultiViewDim）：行 = (实例 × 视图)，每行的 ViewToPixels 用【自己级联】的
+        // 相机（合并灯表 → shadow 相机）；旧版逐视图路径没有灯表 → 全部行用当前钩子的单相机
+        type CascadeCam = { projectionMatrix: { elements: ArrayLike<number> } };
+        const mergedLights = (
+            (
+                window as unknown as {
+                    naniteTest?: {
+                        mapView?: { m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } } };
+                    };
+                }
+            ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? null
+        ) as Array<{ shadow: { camera: CascadeCam } }> | null;
+        const cascadeCameras: CascadeCam[] =
+            mergedLights && mergedLights.length > 0
+                ? mergedLights.map(light => light.shadow.camera)
+                : [view.camera];
         // FPackedView::UpdateLODScales（NaniteShared.cpp:195）：ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSizeY
-        const kExpected = 0.5 * view.camera.projectionMatrix.elements[5] * view.height;
+        const kExpectedFor = (rows: { viewId: Uint32Array }, row: number): number => {
+            const camera = cascadeCameras[rows.viewId[row]] ?? view.camera;
+            return 0.5 * camera.projectionMatrix.elements[5] * view.height;
+        };
         const snapshots = await snapshotShadowPipelines(shadow.pipelines, ctx.renderer);
         let checked = 0;
         let mismatch = 0;
@@ -214,8 +233,9 @@ const shadowCutCase: NaniteTestCase = {
                 if (!(Math.abs(target - expectedTarget) <= 1e-6 * expectedTarget)) {
                     return `instance ${i}: shadow LOD target ${target} ≠ main target × 2^bias = ${expectedTarget}`;
                 }
-                if (!(Math.abs(full.k[i] - kExpected) <= 1e-6 * kExpected)) {
-                    return `instance ${i}: ViewToPixels ${full.k[i]} ≠ 0.5 · ViewToClip[1][1] · ViewSizeY = ${kExpected}`;
+                const kRow = kExpectedFor(full, i);
+                if (!(Math.abs(full.k[i] - kRow) <= 1e-6 * kRow)) {
+                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ 0.5 · ViewToClip[1][1] · ViewSizeY = ${kRow}`;
                 }
             }
             const resource = pipeline.resource;

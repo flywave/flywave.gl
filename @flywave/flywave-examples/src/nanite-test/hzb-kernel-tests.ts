@@ -195,10 +195,15 @@ async function readMainPass(renderer: WebGPURenderer, pipeline: GpuCutPipeline):
         const packed = candidateWords[k];
         candidates.push({ instanceId: packed >>> 24, cluster: packed & 0xffffff });
     }
-    // 后遍从未跑过（纯硬件模式没有帧中 HZB / 后遍；主遍计数快照缓冲也就从未上传）→ 全部记录都是主遍的
+    // 后遍从未跑过（纯硬件模式没有帧中 HZB / 后遍；主遍计数快照缓冲也就从未上传）→ 全部记录都是主遍的。
+    // 多视图：捕获内核写 postStarts（[0..1] = 帧首钩子时刻的计数 = 主遍总量），mainCounts 从未上传
     const postRan = pipeline.hasPostCut;
     const mainCounts = postRan
-        ? new Uint32Array(await renderer.getArrayBufferAsync(pipeline.mainCountsAttr))
+        ? new Uint32Array(
+              await renderer.getArrayBufferAsync(
+                  pipeline.viewCount > 1 ? pipeline.postStartsAttr : pipeline.mainCountsAttr
+              )
+          )
         : null;
     // 软件段回读 = 发射序（缓冲自底向上）；硬件段回读 = 缓冲序，即发射序的逆序（自顶向下写，最后发射的在最前）
     const softwareRecords = decode(readback.software);
@@ -222,23 +227,33 @@ function compareWithCpu(
     pipelines: readonly GpuCutPipeline[],
     passes: MainPassReadback[],
     pyramid: Float32Array,
-    prev: PrevDepth
+    prev: PrevDepth,
+    /** 多视图：逐视图的槽（金字塔槽基址 + 上一帧深度约定）；单视图省略 = 共享金字塔/约定 */
+    viewSlots?: Array<{ offset: number; prev: PrevDepth }>
 ): string | null {
     const MARGIN = 0.02;
     let candidatesChecked = 0;
     let emittedChecked = 0;
     let ambiguous = 0;
+    const perRow = (
+        inputs: { viewId: Uint32Array },
+        row: number
+    ): { pyramid: Float32Array; prev: PrevDepth } => {
+        const slot = viewSlots?.[inputs.viewId[row] ?? 0];
+        return slot ? { pyramid: pyramid.subarray(slot.offset), prev: slot.prev } : { pyramid, prev };
+    };
     for (let p = 0; p < pipelines.length; p++) {
         const inputs = pipelines[p].cullInputsForTest();
         if (!inputs) return `${what}: pipeline ${p} has not run a cull`;
         const wpoTable = pipelines[p].instanceWpoForTest();
         for (const { instanceId, cluster } of passes[p].candidates) {
             if (instanceId >= inputs.count) continue;
+            const at = perRow(inputs, instanceId);
             const decision = mainPassDecision(
                 pipelines[p],
                 inputs,
-                pyramid,
-                prev,
+                at.pyramid,
+                at.prev,
                 instanceId,
                 cluster,
                 wpoTable[instanceId] ?? null
@@ -254,11 +269,12 @@ function compareWithCpu(
         }
         for (const { record, hardware } of passes[p].main) {
             if (record.instanceId >= inputs.count) continue;
+            const at = perRow(inputs, record.instanceId);
             const decision = mainPassDecision(
                 pipelines[p],
                 inputs,
-                pyramid,
-                prev,
+                at.pyramid,
+                at.prev,
                 record.instanceId,
                 record.clusterIndex,
                 wpoTable[record.instanceId] ?? null
@@ -276,8 +292,8 @@ function compareWithCpu(
                 const current = mainPassDecision(
                     pipelines[p],
                     { ...inputs, prevUvpRows: inputs.uvpRows },
-                    pyramid,
-                    prev,
+                    at.pyramid,
+                    at.prev,
                     record.instanceId,
                     record.clusterIndex,
                     wpoTable[record.instanceId] ?? null
@@ -511,7 +527,12 @@ async function snapshotShadow(ctx: NaniteTestContext): Promise<ShadowSnapshot> {
         ...pipelines.map(pipeline => pipeline.readbackForTest(renderer)),
         ...pipelines.map(pipeline => renderer.getArrayBufferAsync(pipeline.counterAttribute)),
         ...pipelines.map(pipeline => pipeline.readbackBinsForTest(renderer, true)),
-        ...pipelines.map(pipeline => renderer.getArrayBufferAsync(pipeline.mainCountsAttr))
+        // 多视图：postStarts[0..1] = 主遍总量（捕获内核不写 mainCounts）；单视图 = mainCounts
+        ...pipelines.map(pipeline =>
+            renderer.getArrayBufferAsync(
+                pipeline.viewCount > 1 ? pipeline.postStartsAttr : pipeline.mainCountsAttr
+            )
+        )
     ]);
     const readbacks = batch.slice(0, n) as CutReadback[];
     const counters = (batch.slice(n, 2 * n) as ArrayBuffer[]).map(buffer => new Uint32Array(buffer));
@@ -572,7 +593,35 @@ const shadowOcclusionCase: NaniteTestCase = {
         }
         for (let i = 0; i < shadow.pipelines.length; i++) {
             if (!sameMultiset(recovered.sets[i], reference.sets[i])) {
-                return `shadow pipeline ${i}: after the post pass ${recovered.sets[i].size} records vs the occlusion-free reference ${reference.sets[i].size} (instance/cluster/routing multisets differ)`;
+                // 逐视图分账：哪一级联的行没被后遍找回（行 = 实例 × 视图，key 首段 = 行号）
+                const inputs = shadow.pipelines[i].cullInputsForTest();
+                const byView = (set: Map<string, number>): string => {
+                    const per: number[] = [];
+                    set.forEach((count, key) => {
+                        const row = Number(key.split(":")[0] ?? 0);
+                        const v = inputs?.viewId[row] ?? 0;
+                        per[v] = (per[v] ?? 0) + count;
+                    });
+                    return per.map((n, v) => `v${v}=${n ?? 0}`).join(" ");
+                };
+                // 逐视图候选数 + 后遍起点：候选有没有、后遍有没有跑
+                const candByView: number[] = [];
+                let postStartsDump = "";
+                try {
+                    const pass = await readMainPass(ctx.renderer as never, shadow.pipelines[i]);
+                    for (const { instanceId } of pass.candidates) {
+                        const v = inputs?.viewId[instanceId] ?? 0;
+                        candByView[v] = (candByView[v] ?? 0) + 1;
+                    }
+                    const ps = new Uint32Array(
+                        await (ctx.renderer as never as { getArrayBufferAsync(a: unknown): Promise<ArrayBuffer> })
+                            .getArrayBufferAsync(shadow.pipelines[i].postStartsAttr)
+                    );
+                    postStartsDump = Array.from(ps.slice(0, 8)).join(",");
+                } catch {
+                    postStartsDump = "unavailable";
+                }
+                return `shadow pipeline ${i}: after the post pass ${recovered.sets[i].size} records vs the occlusion-free reference ${reference.sets[i].size} (multisets differ; recovered[${byView(recovered.sets[i])}] reference[${byView(reference.sets[i])}] candidates[${candByView}] postStarts[${postStartsDump}])`;
             }
         }
         const recoveredTotal = recovered.sets.reduce((sum, set) => sum + set.size, 0);
@@ -602,17 +651,51 @@ const shadowHzbExactCase: NaniteTestCase = {
             depthB: shared.uDepthB.value,
             ortho: shared.uOrthoDepth.value > 0.5
         };
+        // 多视图：行读各自级联的槽（合并缓冲里的基址 + 建成时的深度约定）；单视图 = 激活槽一份
+        const mergedSlots = (
+            (
+                window as unknown as {
+                    naniteTest?: {
+                        mapView?: { m_naniteSystem?: { m_backend?: { m_mergedSlots?: number[] } } };
+                    };
+                }
+            ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedSlots ?? null
+        ) as number[] | null;
+        const viewSlots =
+            mergedSlots && mergedSlots.length > 0
+                ? mergedSlots.map(slot => {
+                      const state = shared.slotState(slot);
+                      return {
+                          offset: state?.offset ?? shared.slotOffset,
+                          prev: {
+                              depthA: state?.depthA ?? prev.depthA,
+                              depthB: state?.depthB ?? prev.depthB,
+                              ortho: state?.ortho ?? prev.ortho
+                          } as PrevDepth
+                      };
+                  })
+                : undefined;
         const readAll = async (): Promise<[Float32Array, MainPassReadback[]]> => {
             const [tableBuffer, ...passes] = await Promise.all([
                 renderer.getArrayBufferAsync(shared.hzbAttr),
                 ...shadow.pipelines.map(pipeline => readMainPass(renderer, pipeline))
             ]);
-            // 帧末缓冲里是最后一个级联本帧的终态金字塔；静止页面上它就是下一帧主遍读的那一座
-            return [new Float32Array(tableBuffer).slice(shared.slotOffset), passes];
+            // 多视图回读整个合并缓冲（compareWithCpu 按行的视图选槽基址）；单视图切激活槽
+            return [
+                viewSlots ? new Float32Array(tableBuffer) : new Float32Array(tableBuffer).slice(shared.slotOffset),
+                passes
+            ];
         };
         // ---- 真实金字塔（上一帧终态）----
         const [real, realPasses] = await readAll();
-        const mismatch = compareWithCpu("shadow view, real pyramid", shadow.pipelines, realPasses, real, prev);
+        const mismatch = compareWithCpu(
+            "shadow view, real pyramid",
+            shadow.pipelines,
+            realPasses,
+            real,
+            prev,
+            viewSlots
+        );
         if (mismatch) return mismatch;
         // ---- 伪造常量 D：取全部投射簇上一帧视图里盒最近点距离的 60% 分位，让主遍真的有一批候选 ----
         setNaniteDebugFlags({ forgeInPlace: { prev: 1e9, post: 1e9 } });
@@ -645,9 +728,20 @@ const shadowHzbExactCase: NaniteTestCase = {
             setNaniteDebugFlags({ forgeInPlace: { prev: D, post: 1e9 } });
             await settleShadow(ctx);
             const [forged, forgedPasses] = await readAll();
-            // 槽开头 levelCount × 3 个 float 是 (w, h, base) 表，其后才是格子
-            for (let i = shared.levelCount * 3; i < forged.length; i++) {
-                if (forged[i] !== D) return `the forged shadow pyramid was rebuilt (cell ${i} = ${forged[i]})`;
+            // 槽开头 levelCount × 3 个 float 是 (w, h, base) 表，其后才是格子。多视图 = 整个合并
+            // 缓冲（含主视图槽 0），逐槽跳过表区（fillActive 只填格子区；每槽的格子都应 = D）；
+            // 单视图 = 激活槽的切片，表区在 [0, tableFloats)
+            const slotBases = viewSlots ? [0, ...viewSlots.map(slot => slot.offset)] : [0];
+            const tableFloats = shared.levelCount * 3;
+            const tableWords = new Set<number>();
+            for (const base of slotBases) {
+                for (let t = 0; t < tableFloats; t++) tableWords.add(base + t);
+            }
+            for (let i = 0; i < forged.length; i++) {
+                if (tableWords.has(i)) continue;
+                if (forged[i] !== D) {
+                    return `the forged shadow pyramid was rebuilt (cell ${i} = ${forged[i]})`;
+                }
             }
             const candidates = forgedPasses.reduce((sum, pass) => sum + pass.candidates.length, 0);
             if (candidates === 0) return `no shadow occluded candidate with every pyramid cell = ${D} m`;
@@ -656,7 +750,8 @@ const shadowHzbExactCase: NaniteTestCase = {
                 shadow.pipelines,
                 forgedPasses,
                 forged,
-                prev
+                prev,
+                viewSlots
             );
         } finally {
             setNaniteDebugFlags({ forgeInPlace: null });
