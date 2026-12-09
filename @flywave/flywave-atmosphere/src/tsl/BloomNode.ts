@@ -2,8 +2,11 @@
 
 // @ts-nocheck
 import {
+    add,
     float,
     Fn,
+    int,
+    Loop,
     luminance,
     mix,
     nodeObject,
@@ -11,8 +14,8 @@ import {
     smoothstep,
     texture,
     uniform,
+    uniformArray,
     uv,
-    vec2,
     vec4
 } from "three/tsl";
 import {
@@ -22,149 +25,358 @@ import {
     QuadMesh,
     RendererUtils,
     RenderTarget,
-    Vector2
+    Vector2,
+    Vector3
 } from "three/webgpu";
 import { TempNode } from "./node";
 
 const _quadMesh = /*@__PURE__*/ new QuadMesh();
 const _size = /*@__PURE__*/ new Vector2();
 
+const _BlurDirectionX = /*@__PURE__*/ new Vector2(1.0, 0.0);
+const _BlurDirectionY = /*@__PURE__*/ new Vector2(0.0, 1.0);
+
 let _rendererState;
 
 /**
- * Compact bloom node.
+ * Post processing node for creating a bloom effect.
+ * ```js
+ * const renderPipeline = new THREE.RenderPipeline( renderer );
  *
- * The previous UnrealBloom port ran 12 full-screen passes per frame: a bright
- * pass, five mip levels with a separate horizontal and vertical separable
- * blur each, and a composite. This implementation keeps the same public
- * threshold / strength / radius contract but produces the effect in three
- * passes:
+ * const scenePass = pass( scene, camera );
+ * const scenePassColor = scenePass.getTextureNode( 'output' );
  *
- *  1. luminance high-pass at 1/2 resolution;
- *  2. downsample + wide blur from 1/2 to 1/8;
- *  3. tent blur / upsample from 1/8 to 1/4.
+ * const bloomPass = bloom( scenePassColor );
  *
- * The downstream composite (`scene + bloom`) is a node expression, so it
- * fuses into the next material instead of adding another pass. The wider
- * kernel in the two blur passes preserves the low-frequency glow that the
- * five-level mip chain produced, with a fraction of the pass-setup cost.
+ * renderPipeline.outputNode = scenePassColor.add( bloomPass );
+ * ```
+ * By default, the node affects the entire image. For a selective bloom,
+ * use the `emissive` material property to control which objects should
+ * contribute to bloom or not. This can be achieved via MRT.
+ * ```js
+ * const renderPipeline = new THREE.RenderPipeline( renderer );
+ *
+ * const scenePass = pass( scene, camera );
+ * scenePass.setMRT( mrt( {
+ * 	output,
+ * 	emissive
+ * } ) );
+ *
+ * const scenePassColor = scenePass.getTextureNode( 'output' );
+ * const emissivePass = scenePass.getTextureNode( 'emissive' );
+ *
+ * const bloomPass = bloom( emissivePass );
+ * renderPipeline.outputNode = scenePassColor.add( bloomPass );
+ * ```
+ * @augments TempNode
+ * @three_import import { bloom } from 'three/addons/tsl/display/BloomNode.js';
  */
 class BloomNode extends TempNode {
     static get type() {
         return "BloomNode";
     }
 
+    /**
+     * Constructs a new bloom node.
+     *
+     * @param {Node<vec4>} inputNode - The node that represents the input of the effect.
+     * @param {number} [strength=1] - The strength of the bloom.
+     * @param {number} [radius=0] - The radius of the bloom.
+     * @param {number} [threshold=0] - The luminance threshold limits which bright areas contribute to the bloom effect.
+     */
     constructor(inputNode, strength = 1, radius = 0, threshold = 0) {
         super("vec4");
 
+        /**
+         * The node that represents the input of the effect.
+         *
+         * @type {Node<vec4>}
+         */
         this.inputNode = inputNode;
+
+        /**
+         * The strength of the bloom.
+         *
+         * @type {UniformNode<float>}
+         */
         this.strength = uniform(strength);
+
+        /**
+         * The radius of the bloom. Must be in the range `[0,1]`.
+         *
+         * @type {UniformNode<float>}
+         */
         this.radius = uniform(radius);
+
+        /**
+         * The luminance threshold limits which bright areas contribute to the bloom effect.
+         *
+         * @type {UniformNode<float>}
+         */
         this.threshold = uniform(threshold);
+
+        /**
+         * Can be used to tweak the extracted luminance from the scene.
+         *
+         * @type {UniformNode<float>}
+         */
         this.smoothWidth = uniform(0.01);
 
+        /**
+         * An array that holds the render targets for the horizontal blur passes.
+         *
+         * @private
+         * @type {Array<RenderTarget>}
+         */
+        this._renderTargetsHorizontal = [];
+
+        /**
+         * An array that holds the render targets for the vertical blur passes.
+         *
+         * @private
+         * @type {Array<RenderTarget>}
+         */
+        this._renderTargetsVertical = [];
+
+        /**
+         * The number if blur mips.
+         *
+         * @private
+         * @type {number}
+         */
+        this._nMips = 5;
+
+        /**
+         * The render target for the luminance pass.
+         *
+         * @private
+         * @type {RenderTarget}
+         */
         this._renderTargetBright = new RenderTarget(1, 1, {
             depthBuffer: false,
             type: HalfFloatType
         });
-        this._renderTargetBright.texture.name = "Bloom.bright";
+        this._renderTargetBright.texture.name = "UnrealBloomPass.bright";
         this._renderTargetBright.texture.generateMipmaps = false;
 
-        this._renderTargetDown = new RenderTarget(1, 1, {
-            depthBuffer: false,
-            type: HalfFloatType
-        });
-        this._renderTargetDown.texture.name = "Bloom.down";
-        this._renderTargetDown.texture.generateMipmaps = false;
+        //
 
-        this._renderTargetOut = new RenderTarget(1, 1, {
-            depthBuffer: false,
-            type: HalfFloatType
-        });
-        this._renderTargetOut.texture.name = "Bloom.out";
-        this._renderTargetOut.texture.generateMipmaps = false;
+        for (let i = 0; i < this._nMips; i++) {
+            const renderTargetHorizontal = new RenderTarget(1, 1, {
+                depthBuffer: false,
+                type: HalfFloatType
+            });
 
-        this._brightTexelSize = uniform(new Vector2(1, 1));
-        this._smallTexelSize = uniform(new Vector2(1, 1));
+            renderTargetHorizontal.texture.name = "UnrealBloomPass.h" + i;
+            renderTargetHorizontal.texture.generateMipmaps = false;
 
+            this._renderTargetsHorizontal.push(renderTargetHorizontal);
+
+            const renderTargetVertical = new RenderTarget(1, 1, {
+                depthBuffer: false,
+                type: HalfFloatType
+            });
+
+            renderTargetVertical.texture.name = "UnrealBloomPass.v" + i;
+            renderTargetVertical.texture.generateMipmaps = false;
+
+            this._renderTargetsVertical.push(renderTargetVertical);
+        }
+
+        /**
+         * The material for the composite pass.
+         *
+         * @private
+         * @type {?NodeMaterial}
+         */
+        this._compositeMaterial = null;
+
+        /**
+         * The material for the luminance pass.
+         *
+         * @private
+         * @type {?NodeMaterial}
+         */
         this._highPassFilterMaterial = null;
-        this._downsampleMaterial = null;
-        this._upsampleMaterial = null;
 
+        /**
+         * The materials for the blur pass.
+         *
+         * @private
+         * @type {Array<NodeMaterial>}
+         */
+        this._separableBlurMaterials = [];
+
+        /**
+         * The result of the luminance pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
         this._textureNodeBright = texture(this._renderTargetBright.texture);
-        this._textureNodeDown = texture(this._renderTargetDown.texture);
-        this._textureOutput = passTexture(this, this._renderTargetOut.texture);
 
+        /**
+         * The result of the first blur pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
+        this._textureNodeBlur0 = texture(this._renderTargetsVertical[0].texture);
+
+        /**
+         * The result of the second blur pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
+        this._textureNodeBlur1 = texture(this._renderTargetsVertical[1].texture);
+
+        /**
+         * The result of the third blur pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
+        this._textureNodeBlur2 = texture(this._renderTargetsVertical[2].texture);
+
+        /**
+         * The result of the fourth blur pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
+        this._textureNodeBlur3 = texture(this._renderTargetsVertical[3].texture);
+
+        /**
+         * The result of the fifth blur pass as a texture node for further processing.
+         *
+         * @private
+         * @type {TextureNode}
+         */
+        this._textureNodeBlur4 = texture(this._renderTargetsVertical[4].texture);
+
+        /**
+         * The result of the effect is represented as a separate texture node.
+         *
+         * @private
+         * @type {PassTextureNode}
+         */
+        this._textureOutput = passTexture(this, this._renderTargetsHorizontal[0].texture);
+
+        /**
+         * The `updateBeforeType` is set to `NodeUpdateType.FRAME` since the node renders
+         * its effect once per frame in `updateBefore()`.
+         *
+         * @type {string}
+         * @default 'frame'
+         */
         this.updateBeforeType = NodeUpdateType.FRAME;
     }
 
+    /**
+     * Returns the result of the effect as a texture node.
+     *
+     * @return {PassTextureNode} A texture node that represents the result of the effect.
+     */
     getTextureNode() {
         return this._textureOutput;
     }
 
+    /**
+     * Sets the size of the effect.
+     *
+     * @param {number} width - The width of the effect.
+     * @param {number} height - The height of the effect.
+     */
     setSize(width, height) {
-        const brightWidth = Math.max(1, Math.round(width / 2));
-        const brightHeight = Math.max(1, Math.round(height / 2));
-        const downWidth = Math.max(1, Math.round(width / 8));
-        const downHeight = Math.max(1, Math.round(height / 8));
-        const outWidth = Math.max(1, Math.round(width / 4));
-        const outHeight = Math.max(1, Math.round(height / 4));
+        let resx = Math.round(width / 2);
+        let resy = Math.round(height / 2);
 
-        this._renderTargetBright.setSize(brightWidth, brightHeight);
-        this._renderTargetDown.setSize(downWidth, downHeight);
-        this._renderTargetOut.setSize(outWidth, outHeight);
+        this._renderTargetBright.setSize(resx, resy);
 
-        this._brightTexelSize.value.set(1 / brightWidth, 1 / brightHeight);
-        this._smallTexelSize.value.set(1 / downWidth, 1 / downHeight);
+        for (let i = 0; i < this._nMips; i++) {
+            this._renderTargetsHorizontal[i].setSize(resx, resy);
+            this._renderTargetsVertical[i].setSize(resx, resy);
+
+            this._separableBlurMaterials[i].invSize.value.set(1 / resx, 1 / resy);
+
+            resx = Math.round(resx / 2);
+            resy = Math.round(resy / 2);
+        }
     }
 
+    /**
+     * This method is used to render the effect once per frame.
+     *
+     * @param {NodeFrame} frame - The current node frame.
+     */
     updateBefore(frame) {
         const { renderer } = frame;
 
         _rendererState = RendererUtils.resetRendererState(renderer, _rendererState);
 
+        //
+
         const size = renderer.getDrawingBufferSize(_size);
         this.setSize(size.width, size.height);
 
-        if (
-            this._highPassFilterMaterial == null ||
-            this._downsampleMaterial == null ||
-            this._upsampleMaterial == null
-        ) {
-            RendererUtils.restoreRendererState(renderer, _rendererState);
-            return;
-        }
+        // 1. Extract bright areas
 
-        // 1. Luminance high-pass at 1/2 resolution.
         renderer.setRenderTarget(this._renderTargetBright);
         _quadMesh.material = this._highPassFilterMaterial;
         _quadMesh.name = "Bloom [ High Pass ]";
         _quadMesh.render(renderer);
 
-        // 2. Downsample and widen the bright signal to 1/8.
-        renderer.setRenderTarget(this._renderTargetDown);
-        _quadMesh.material = this._downsampleMaterial;
-        _quadMesh.name = "Bloom [ Downsample ]";
+        // 2. Blur all the mips progressively
+
+        let inputRenderTarget = this._renderTargetBright;
+
+        for (let i = 0; i < this._nMips; i++) {
+            _quadMesh.material = this._separableBlurMaterials[i];
+
+            this._separableBlurMaterials[i].colorTexture.value = inputRenderTarget.texture;
+            this._separableBlurMaterials[i].direction.value = _BlurDirectionX;
+            renderer.setRenderTarget(this._renderTargetsHorizontal[i]);
+            _quadMesh.name = `Bloom [ Blur Horizontal - ${i} ]`;
+            _quadMesh.render(renderer);
+
+            this._separableBlurMaterials[i].colorTexture.value =
+                this._renderTargetsHorizontal[i].texture;
+            this._separableBlurMaterials[i].direction.value = _BlurDirectionY;
+            renderer.setRenderTarget(this._renderTargetsVertical[i]);
+            _quadMesh.name = `Bloom [ Blur Vertical - ${i} ]`;
+            _quadMesh.render(renderer);
+
+            inputRenderTarget = this._renderTargetsVertical[i];
+        }
+
+        // 3. Composite all the mips
+
+        renderer.setRenderTarget(this._renderTargetsHorizontal[0]);
+        _quadMesh.material = this._compositeMaterial;
+        _quadMesh.name = "Bloom [ Composite ]";
         _quadMesh.render(renderer);
 
-        // 3. Upsample the wide kernel to 1/4 for the downstream composite.
-        renderer.setRenderTarget(this._renderTargetOut);
-        _quadMesh.material = this._upsampleMaterial;
-        _quadMesh.name = "Bloom [ Upsample ]";
-        _quadMesh.render(renderer);
+        // restore
 
         RendererUtils.restoreRendererState(renderer, _rendererState);
     }
 
+    /**
+     * This method is used to setup the effect's TSL code.
+     *
+     * @param {NodeBuilder} builder - The current node builder.
+     * @return {PassTextureNode}
+     */
     setup(builder) {
+        // luminosity high pass material
+
         const luminosityHighPass = Fn(() => {
             const texel = this.inputNode;
-            const value = luminance(texel.rgb);
-            const alpha = smoothstep(
-                this.threshold,
-                this.threshold.add(this.smoothWidth),
-                value
-            );
+            const v = luminance(texel.rgb);
+
+            const alpha = smoothstep(this.threshold, this.threshold.add(this.smoothWidth), v);
+
             return mix(vec4(0), texel, alpha);
         });
 
@@ -175,103 +387,161 @@ class BloomNode extends TempNode {
         this._highPassFilterMaterial.name = "Bloom_highPass";
         this._highPassFilterMaterial.needsUpdate = true;
 
-        const uvNode = uv();
+        // gaussian blur materials
 
-        const downsamplePass = Fn(() => {
-            const texel = this._brightTexelSize;
-            const x = vec2(1, 0).mul(texel);
-            const y = vec2(0, 1).mul(texel);
-            const x2 = x.mul(2);
-            const y2 = y.mul(2);
+        // These sizes have been changed to account for the altered coefficients-calculation to avoid blockiness,
+        // while retaining the same blur-strength. For details see https://github.com/mrdoob/three.js/pull/31528
+        const kernelSizeArray = [6, 10, 14, 18, 22];
 
-            const center = this._textureNodeBright.sample(uvNode).rgb;
-            const axial1 = this._textureNodeBright
-                .sample(uvNode.add(x))
-                .rgb.add(this._textureNodeBright.sample(uvNode.sub(x)).rgb)
-                .add(this._textureNodeBright.sample(uvNode.add(y)).rgb)
-                .add(this._textureNodeBright.sample(uvNode.sub(y)).rgb);
-            const axial2 = this._textureNodeBright
-                .sample(uvNode.add(x2))
-                .rgb.add(this._textureNodeBright.sample(uvNode.sub(x2)).rgb)
-                .add(this._textureNodeBright.sample(uvNode.add(y2)).rgb)
-                .add(this._textureNodeBright.sample(uvNode.sub(y2)).rgb);
+        for (let i = 0; i < this._nMips; i++) {
+            this._separableBlurMaterials.push(
+                this._getSeparableBlurMaterial(builder, kernelSizeArray[i])
+            );
+        }
 
-            const sum = center
-                .mul(0.5)
-                .add(axial1.mul(0.125))
-                .add(axial2.mul(0.0625))
-                .div(1.25);
+        // composite material
 
-            return vec4(sum, 1.0);
+        const bloomFactors = uniformArray([1.0, 0.8, 0.6, 0.4, 0.2]);
+        const bloomTintColors = uniformArray([
+            new Vector3(1, 1, 1),
+            new Vector3(1, 1, 1),
+            new Vector3(1, 1, 1),
+            new Vector3(1, 1, 1),
+            new Vector3(1, 1, 1)
+        ]);
+
+        const lerpBloomFactor = Fn(([factor, radius]) => {
+            const mirrorFactor = float(1.2).sub(factor);
+            return mix(factor, mirrorFactor, radius);
+        }).setLayout({
+            name: "lerpBloomFactor",
+            type: "float",
+            inputs: [
+                { name: "factor", type: "float" },
+                { name: "radius", type: "float" }
+            ]
         });
 
-        this._downsampleMaterial = this._downsampleMaterial || new NodeMaterial();
-        this._downsampleMaterial.fragmentNode = downsamplePass().context(
-            builder.getSharedContext()
-        );
-        this._downsampleMaterial.name = "Bloom_downsample";
-        this._downsampleMaterial.needsUpdate = true;
+        const compositePass = Fn(() => {
+            const color0 = lerpBloomFactor(bloomFactors.element(0), this.radius)
+                .mul(vec4(bloomTintColors.element(0), 1.0))
+                .mul(this._textureNodeBlur0);
+            const color1 = lerpBloomFactor(bloomFactors.element(1), this.radius)
+                .mul(vec4(bloomTintColors.element(1), 1.0))
+                .mul(this._textureNodeBlur1);
+            const color2 = lerpBloomFactor(bloomFactors.element(2), this.radius)
+                .mul(vec4(bloomTintColors.element(2), 1.0))
+                .mul(this._textureNodeBlur2);
+            const color3 = lerpBloomFactor(bloomFactors.element(3), this.radius)
+                .mul(vec4(bloomTintColors.element(3), 1.0))
+                .mul(this._textureNodeBlur3);
+            const color4 = lerpBloomFactor(bloomFactors.element(4), this.radius)
+                .mul(vec4(bloomTintColors.element(4), 1.0))
+                .mul(this._textureNodeBlur4);
 
-        const upsamplePass = Fn(() => {
-            const texel = this._smallTexelSize;
-            const r = mix(float(2), float(24), this.radius.clamp(0, 1));
-            const x = vec2(r, 0).mul(texel);
-            const y = vec2(0, r).mul(texel);
-            const d = vec2(r, r).mul(texel);
+            const sum = color0.add(color1).add(color2).add(color3).add(color4);
 
-            const center = this._textureNodeDown.sample(uvNode).rgb;
-            const axial = this._textureNodeDown
-                .sample(uvNode.add(x))
-                .rgb.add(this._textureNodeDown.sample(uvNode.sub(x)).rgb)
-                .add(this._textureNodeDown.sample(uvNode.add(y)).rgb)
-                .add(this._textureNodeDown.sample(uvNode.sub(y)).rgb);
-            const diagonal = this._textureNodeDown
-                .sample(uvNode.add(d))
-                .rgb.add(this._textureNodeDown.sample(uvNode.sub(d)).rgb)
-                .add(
-                    this._textureNodeDown
-                        .sample(uvNode.add(vec2(r, r.negate()).mul(texel)))
-                        .rgb
-                )
-                .add(
-                    this._textureNodeDown
-                        .sample(uvNode.add(vec2(r.negate(), r).mul(texel)))
-                        .rgb
-                );
-
-            const sum = center
-                .mul(4)
-                .add(axial.mul(2))
-                .add(diagonal)
-                .div(16);
-
-            return vec4(sum.mul(this.strength), 1.0);
+            return sum.mul(this.strength);
         });
 
-        this._upsampleMaterial = this._upsampleMaterial || new NodeMaterial();
-        this._upsampleMaterial.fragmentNode = upsamplePass().context(
-            builder.getSharedContext()
-        );
-        this._upsampleMaterial.name = "Bloom_upsample";
-        this._upsampleMaterial.needsUpdate = true;
+        this._compositeMaterial = this._compositeMaterial || new NodeMaterial();
+        this._compositeMaterial.fragmentNode = compositePass().context(builder.getSharedContext());
+        this._compositeMaterial.name = "Bloom_comp";
+        this._compositeMaterial.needsUpdate = true;
+
+        //
 
         return this._textureOutput;
     }
 
+    /**
+     * Frees internal resources. This method should be called
+     * when the effect is no longer required.
+     */
     dispose() {
+        for (let i = 0; i < this._renderTargetsHorizontal.length; i++) {
+            this._renderTargetsHorizontal[i].dispose();
+        }
+
+        for (let i = 0; i < this._renderTargetsVertical.length; i++) {
+            this._renderTargetsVertical[i].dispose();
+        }
+
         this._renderTargetBright.dispose();
-        this._renderTargetDown.dispose();
-        this._renderTargetOut.dispose();
 
         if (this._highPassFilterMaterial !== null) this._highPassFilterMaterial.dispose();
-        if (this._downsampleMaterial !== null) this._downsampleMaterial.dispose();
-        if (this._upsampleMaterial !== null) this._upsampleMaterial.dispose();
+        if (this._compositeMaterial !== null) this._compositeMaterial.dispose();
+
+        for (let i = 0; i < this._separableBlurMaterials.length; i++) {
+            this._separableBlurMaterials[i].dispose();
+        }
+    }
+
+    /**
+     * Create a separable blur material for the given kernel radius.
+     *
+     * @private
+     * @param {NodeBuilder} builder - The current node builder.
+     * @param {number} kernelRadius - The kernel radius.
+     * @return {NodeMaterial}
+     */
+    _getSeparableBlurMaterial(builder, kernelRadius) {
+        const coefficients = [];
+        const sigma = kernelRadius / 3;
+
+        for (let i = 0; i < kernelRadius; i++) {
+            coefficients.push((0.39894 * Math.exp((-0.5 * i * i) / (sigma * sigma))) / sigma);
+        }
+
+        //
+
+        const colorTexture = texture(null);
+        const gaussianCoefficients = uniformArray(coefficients);
+        const invSize = uniform(new Vector2());
+        const direction = uniform(new Vector2(0.5, 0.5));
+
+        const uvNode = uv();
+        const sampleTexel = uv => colorTexture.sample(uv);
+
+        const separableBlurPass = Fn(() => {
+            const diffuseSum = sampleTexel(uvNode).rgb.mul(gaussianCoefficients.element(0)).toVar();
+
+            Loop(
+                { start: int(1), end: int(kernelRadius), type: "int", condition: "<" },
+                ({ i }) => {
+                    const x = float(i);
+                    const w = gaussianCoefficients.element(i);
+                    const uvOffset = direction.mul(invSize).mul(x);
+                    const sample1 = sampleTexel(uvNode.add(uvOffset)).rgb;
+                    const sample2 = sampleTexel(uvNode.sub(uvOffset)).rgb;
+                    diffuseSum.addAssign(add(sample1, sample2).mul(w));
+                }
+            );
+
+            return vec4(diffuseSum, 1.0);
+        });
+
+        const separableBlurMaterial = new NodeMaterial();
+        separableBlurMaterial.fragmentNode = separableBlurPass().context(
+            builder.getSharedContext()
+        );
+        separableBlurMaterial.name = "Bloom_separable";
+        separableBlurMaterial.needsUpdate = true;
+
+        // uniforms
+        separableBlurMaterial.colorTexture = colorTexture;
+        separableBlurMaterial.direction = direction;
+        separableBlurMaterial.invSize = invSize;
+
+        return separableBlurMaterial;
     }
 }
 
 /**
  * TSL function for creating a bloom effect.
  *
+ * @tsl
+ * @function
  * @param {Node<vec4>} node - The node that represents the input of the effect.
  * @param {number} [strength=1] - The strength of the bloom.
  * @param {number} [radius=0] - The radius of the bloom.
