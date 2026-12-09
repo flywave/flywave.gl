@@ -10,7 +10,6 @@ import {
     luminance,
     mix,
     nodeObject,
-    passTexture,
     smoothstep,
     texture,
     uniform,
@@ -25,8 +24,7 @@ import {
     QuadMesh,
     RendererUtils,
     RenderTarget,
-    Vector2,
-    Vector3
+    Vector2
 } from "three/webgpu";
 import { TempNode } from "./node";
 
@@ -256,14 +254,6 @@ class BloomNode extends TempNode {
         this._textureNodeBlur4 = texture(this._renderTargetsVertical[4].texture);
 
         /**
-         * The result of the effect is represented as a separate texture node.
-         *
-         * @private
-         * @type {PassTextureNode}
-         */
-        this._textureOutput = passTexture(this, this._renderTargetsHorizontal[0].texture);
-
-        /**
          * The `updateBeforeType` is set to `NodeUpdateType.FRAME` since the node renders
          * its effect once per frame in `updateBefore()`.
          *
@@ -271,15 +261,6 @@ class BloomNode extends TempNode {
          * @default 'frame'
          */
         this.updateBeforeType = NodeUpdateType.FRAME;
-    }
-
-    /**
-     * Returns the result of the effect as a texture node.
-     *
-     * @return {PassTextureNode} A texture node that represents the result of the effect.
-     */
-    getTextureNode() {
-        return this._textureOutput;
     }
 
     /**
@@ -327,35 +308,30 @@ class BloomNode extends TempNode {
         _quadMesh.name = "Bloom [ High Pass ]";
         _quadMesh.render(renderer);
 
-        // 2. Blur all the mips progressively
-
+        // 2. Blur all the mips progressively. The composite is returned as a
+        // node expression, so the downstream material evaluates the weighted
+        // sum of the five V textures in its own pass: the standalone composite
+        // pass disappears without changing the result.
         let inputRenderTarget = this._renderTargetBright;
 
         for (let i = 0; i < this._nMips; i++) {
-            _quadMesh.material = this._separableBlurMaterials[i];
+            const blurMaterial = this._separableBlurMaterials[i];
+            _quadMesh.material = blurMaterial;
 
-            this._separableBlurMaterials[i].colorTexture.value = inputRenderTarget.texture;
-            this._separableBlurMaterials[i].direction.value = _BlurDirectionX;
+            blurMaterial.colorTexture.value = inputRenderTarget.texture;
+            blurMaterial.direction.value = _BlurDirectionX;
             renderer.setRenderTarget(this._renderTargetsHorizontal[i]);
             _quadMesh.name = `Bloom [ Blur Horizontal - ${i} ]`;
             _quadMesh.render(renderer);
 
-            this._separableBlurMaterials[i].colorTexture.value =
-                this._renderTargetsHorizontal[i].texture;
-            this._separableBlurMaterials[i].direction.value = _BlurDirectionY;
+            blurMaterial.colorTexture.value = this._renderTargetsHorizontal[i].texture;
+            blurMaterial.direction.value = _BlurDirectionY;
             renderer.setRenderTarget(this._renderTargetsVertical[i]);
             _quadMesh.name = `Bloom [ Blur Vertical - ${i} ]`;
             _quadMesh.render(renderer);
 
             inputRenderTarget = this._renderTargetsVertical[i];
         }
-
-        // 3. Composite all the mips
-
-        renderer.setRenderTarget(this._renderTargetsHorizontal[0]);
-        _quadMesh.material = this._compositeMaterial;
-        _quadMesh.name = "Bloom [ Composite ]";
-        _quadMesh.render(renderer);
 
         // restore
 
@@ -399,59 +375,26 @@ class BloomNode extends TempNode {
             );
         }
 
-        // composite material
+        // Composite expression, evaluated by the downstream material. The old
+        // standalone composite pass wrote the weighted sum of the five V
+        // textures at half resolution, which the next pass then sampled
+        // bilinearly; returning the weighted sum instead is equivalent for
+        // constant weights and linear filtering, and removes that pass.
+        const lerpBloomFactor = factor =>
+            mix(factor, float(1.2).sub(factor), this.radius);
 
-        const bloomFactors = uniformArray([1.0, 0.8, 0.6, 0.4, 0.2]);
-        const bloomTintColors = uniformArray([
-            new Vector3(1, 1, 1),
-            new Vector3(1, 1, 1),
-            new Vector3(1, 1, 1),
-            new Vector3(1, 1, 1),
-            new Vector3(1, 1, 1)
-        ]);
+        const color0 = lerpBloomFactor(float(1.0)).mul(this._textureNodeBlur0);
+        const color1 = lerpBloomFactor(float(0.8)).mul(this._textureNodeBlur1);
+        const color2 = lerpBloomFactor(float(0.6)).mul(this._textureNodeBlur2);
+        const color3 = lerpBloomFactor(float(0.4)).mul(this._textureNodeBlur3);
+        const color4 = lerpBloomFactor(float(0.2)).mul(this._textureNodeBlur4);
 
-        const lerpBloomFactor = Fn(([factor, radius]) => {
-            const mirrorFactor = float(1.2).sub(factor);
-            return mix(factor, mirrorFactor, radius);
-        }).setLayout({
-            name: "lerpBloomFactor",
-            type: "float",
-            inputs: [
-                { name: "factor", type: "float" },
-                { name: "radius", type: "float" }
-            ]
-        });
-
-        const compositePass = Fn(() => {
-            const color0 = lerpBloomFactor(bloomFactors.element(0), this.radius)
-                .mul(vec4(bloomTintColors.element(0), 1.0))
-                .mul(this._textureNodeBlur0);
-            const color1 = lerpBloomFactor(bloomFactors.element(1), this.radius)
-                .mul(vec4(bloomTintColors.element(1), 1.0))
-                .mul(this._textureNodeBlur1);
-            const color2 = lerpBloomFactor(bloomFactors.element(2), this.radius)
-                .mul(vec4(bloomTintColors.element(2), 1.0))
-                .mul(this._textureNodeBlur2);
-            const color3 = lerpBloomFactor(bloomFactors.element(3), this.radius)
-                .mul(vec4(bloomTintColors.element(3), 1.0))
-                .mul(this._textureNodeBlur3);
-            const color4 = lerpBloomFactor(bloomFactors.element(4), this.radius)
-                .mul(vec4(bloomTintColors.element(4), 1.0))
-                .mul(this._textureNodeBlur4);
-
-            const sum = color0.add(color1).add(color2).add(color3).add(color4);
-
-            return sum.mul(this.strength);
-        });
-
-        this._compositeMaterial = this._compositeMaterial || new NodeMaterial();
-        this._compositeMaterial.fragmentNode = compositePass().context(builder.getSharedContext());
-        this._compositeMaterial.name = "Bloom_comp";
-        this._compositeMaterial.needsUpdate = true;
-
-        //
-
-        return this._textureOutput;
+        return color0
+            .add(color1)
+            .add(color2)
+            .add(color3)
+            .add(color4)
+            .mul(this.strength);
     }
 
     /**
@@ -535,6 +478,7 @@ class BloomNode extends TempNode {
 
         return separableBlurMaterial;
     }
+
 }
 
 /**
