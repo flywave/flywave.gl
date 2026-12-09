@@ -1385,37 +1385,44 @@ export class NaniteSoftwareRaster {
                         });
                     }
                     if (mask) {
-                        // FBarycentrics Barycentrics = CalculateBarycentrics( Tri, C, false );
-                        // （NaniteRasterizationCommon.ush:81-104："Perspective correct derivatives are not
-                        // worth the effort for masked/PDO" → Value_dx = Tri.Barycentrics_dx）
-                        const cInvW = vec3(cx0, cx1, cx2).mul(tri.invW);
-                        const bary = cInvW.div(cInvW.x.add(cInvW.y).add(cInvW.z)).toVar();
-                        // Lerp( UV0, UV1, UV2, Barycentrics )（Barycentrics.ush:14-21）
-                        const uv = uvs[0]
-                            .mul(bary.x)
-                            .add(uvs[1].mul(bary.y))
-                            .add(uvs[2].mul(bary.z))
-                            .toVar();
-                        // TexCoords_DDX / DDY = Lerp(…, Value_dx / Value_dy)，texel 单位
-                        const ddx = uvs[0]
-                            .mul(tri.baryDx.x)
-                            .add(uvs[1].mul(tri.baryDx.y))
-                            .add(uvs[2].mul(tri.baryDx.z))
-                            .mul(mask.ts)
-                            .toVar();
-                        const ddy = uvs[0]
-                            .mul(tri.baryDy.x)
-                            .add(uvs[1].mul(tri.baryDy.y))
-                            .add(uvs[2].mul(tri.baryDy.z))
-                            .mul(mask.ts)
-                            .toVar();
-                        const mip = min(isotropicMipLevel(ddx, ddy), mask.mipMax);
-                        const alpha = texture(mask.map as never, uv as never).level(mip as never).a;
-                        // bValid = GetDitheredMaterialMask( ... ) >= 0.0：本仓 mask = alpha 过阈值
-                        // （硬阈值 + mip 渐弱，与硬件批处理材质同式；a <= 阈值丢弃）
-                        const threshold = mipFadeAlphaTest(mask.cutoff, ddx, ddy);
-                        If(alpha.lessThanEqual(threshold), () => {
-                            passed.assign(uint(0));
+                        // UE 在 EarlyDepthTest 失败后直接 return，CalculateBarycentrics / EvaluatePixel
+                        // （alpha 贴图采样）不会执行。这里必须把整段 mask 求值放进闸门内：只门控写入
+                        // 等于让每个覆盖像素都付一次 texture fetch，Early-Z 就没省到最贵的部分
+                        // （叶簇 = 小三角形 + MASK，这是软光栅的主要成本之一）。两遍回退的 payload
+                        // 遍用"深度等于胜者"作同一道闸门。
+                        If(passed.equal(uint(1)), () => {
+                            // FBarycentrics Barycentrics = CalculateBarycentrics( Tri, C, false );
+                            // （NaniteRasterizationCommon.ush:81-104："Perspective correct derivatives are not
+                            // worth the effort for masked/PDO" → Value_dx = Tri.Barycentrics_dx）
+                            const cInvW = vec3(cx0, cx1, cx2).mul(tri.invW);
+                            const bary = cInvW.div(cInvW.x.add(cInvW.y).add(cInvW.z)).toVar();
+                            // Lerp( UV0, UV1, UV2, Barycentrics )（Barycentrics.ush:14-21）
+                            const uv = uvs[0]
+                                .mul(bary.x)
+                                .add(uvs[1].mul(bary.y))
+                                .add(uvs[2].mul(bary.z))
+                                .toVar();
+                            // TexCoords_DDX / DDY = Lerp(…, Value_dx / Value_dy)，texel 单位
+                            const ddx = uvs[0]
+                                .mul(tri.baryDx.x)
+                                .add(uvs[1].mul(tri.baryDx.y))
+                                .add(uvs[2].mul(tri.baryDx.z))
+                                .mul(mask.ts)
+                                .toVar();
+                            const ddy = uvs[0]
+                                .mul(tri.baryDy.x)
+                                .add(uvs[1].mul(tri.baryDy.y))
+                                .add(uvs[2].mul(tri.baryDy.z))
+                                .mul(mask.ts)
+                                .toVar();
+                            const mip = min(isotropicMipLevel(ddx, ddy), mask.mipMax);
+                            const alpha = texture(mask.map as never, uv as never).level(mip as never).a;
+                            // bValid = GetDitheredMaterialMask( ... ) >= 0.0：本仓 mask = alpha 过阈值
+                            // （硬阈值 + mip 渐弱，与硬件批处理材质同式；a <= 阈值丢弃）
+                            const threshold = mipFadeAlphaTest(mask.cutoff, ddx, ddy);
+                            If(alpha.lessThanEqual(threshold), () => {
+                                passed.assign(uint(0));
+                            });
                         });
                     }
                 }

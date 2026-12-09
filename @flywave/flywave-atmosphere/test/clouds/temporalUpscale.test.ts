@@ -5,6 +5,7 @@ import { expect } from "chai";
 import {
     bayerMatrix,
     bayerPhaseOffset,
+    cloudUpscaleJitter,
     MAX_UPSCALE_BLOCK,
     snapUpscaleBlock,
     upscalePhaseCount
@@ -158,6 +159,90 @@ describe("bayerPhaseOffset（某相位采样点在纹素内的位置）", functi
     it("相位越界报错", function () {
         expect(() => bayerPhaseOffset(4, 16)).to.throw(RangeError);
         expect(() => bayerPhaseOffset(2, -1)).to.throw(RangeError);
+    });
+});
+
+describe("cloudUpscaleJitter（低分辨率摄像机抖动）", function () {
+    const virtualWidth = 256;
+    const virtualHeight = 256;
+
+    /** Sample offset in full-res pixels relative to the block centre (y down). */
+    const offsetPixels = (block: number, frame: number): readonly [number, number] => {
+        const [jx, jy] = cloudUpscaleJitter(block, frame, virtualWidth, virtualHeight);
+        return [jx * virtualWidth, -jy * virtualHeight];
+    };
+
+    /** The pixel whose Bayer phase matches `phase`, or (-1, -1). */
+    const displayingPixel = (block: number, phase: number): readonly [number, number] => {
+        const matrix = bayerMatrix(block);
+        for (let y = 0; y < block; y++) {
+            for (let x = 0; x < block; x++) {
+                if (matrix[y][x] === phase) return [x, y];
+            }
+        }
+        return [-1, -1];
+    };
+
+    it("B>1：采样点就是显示它的那个像素的中心（B=2/4/8 全相位）", function () {
+        for (const block of BLOCKS.slice(1)) {
+            for (let phase = 0; phase < block * block; phase++) {
+                const [px, py] = displayingPixel(block, phase);
+                const [offsetX, offsetY] = offsetPixels(block, phase);
+                expect(offsetX, `block ${block} phase ${phase} x`).to.approximately(
+                    px + 0.5 - block / 2,
+                    1e-12
+                );
+                expect(offsetY, `block ${block} phase ${phase} y`).to.approximately(
+                    py + 0.5 - block / 2,
+                    1e-12
+                );
+            }
+        }
+    });
+
+    it("B>1 的抖动周期是 B² 帧", function () {
+        for (const block of BLOCKS.slice(1)) {
+            for (let phase = 0; phase < block * block; phase++) {
+                expect(offsetPixels(block, phase), `block ${block} phase ${phase}`).to.deep.equal(
+                    offsetPixels(block, phase + block * block)
+                );
+            }
+        }
+    });
+
+    it("全分辨率（B=1）：经典 4×4 TAA 抖动，保持亚像素且 16 帧一周期", function () {
+        for (let frame = 0; frame < 16; frame++) {
+            const [offsetX, offsetY] = offsetPixels(1, frame);
+            expect(Math.abs(offsetX), `frame ${frame} x`).to.be.at.most(0.375 + 1e-12);
+            expect(Math.abs(offsetY), `frame ${frame} y`).to.be.at.most(0.375 + 1e-12);
+        }
+        expect(offsetPixels(1, 0)).to.deep.equal(offsetPixels(1, 16));
+    });
+
+    it("回归：2×2 块不再沿用 4×4 抖动（旧 max(B,4) 公式偏出中心 0～1 px）", function () {
+        const block = 2;
+        let legacyWorstError = 0;
+        for (let frame = 0; frame < 16; frame++) {
+            const phase = frame % (block * block);
+            const [px, py] = displayingPixel(block, phase);
+            const [centerX, centerY] = [px + 0.5 - block / 2, py + 0.5 - block / 2];
+
+            // The retired formula: 4×4 table indexed by frame, 4× scale.
+            const [lox, loy] = legacyOffset(frame);
+            const legacyX = (lox - 0.5) * 4;
+            const legacyY = (loy - 0.5) * 4;
+            legacyWorstError = Math.max(
+                legacyWorstError,
+                Math.abs(legacyX - centerX),
+                Math.abs(legacyY - centerY)
+            );
+
+            // The fixed helper puts the sample exactly on that pixel's centre.
+            const [offsetX, offsetY] = offsetPixels(block, frame);
+            expect(offsetX, `frame ${frame} x`).to.approximately(centerX, 1e-12);
+            expect(offsetY, `frame ${frame} y`).to.approximately(centerY, 1e-12);
+        }
+        expect(legacyWorstError).to.equal(1);
     });
 });
 

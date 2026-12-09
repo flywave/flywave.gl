@@ -31,6 +31,7 @@ import {
     type IFogLightDef,
     type IScreenSpaceShadowConfig,
     type ISharpenConfig,
+    type ITSRConfig,
     type IViewRenderManager
 } from "./vrm";
 import { packOctahedralNormal } from "./vrm/effects/ssr";
@@ -127,6 +128,9 @@ export interface IMapRenderingManager extends IPassManager {
     removeIgnoreBloomObject(object: THREE.Object3D): void;
 
     ssr: ISSREffect;
+    tsr: ITSRConfig;
+    /** Local exposure (UE Lens → Local Exposure, bilateral-grid method). */
+    localExposure: ILocalExposureEffect;
     /** Screen-space ambient occlusion config (see the property docs below). */
     ssao: ISSAOEffect;
     /** Post-AA unsharp-mask sharpening config (see the property docs below). */
@@ -406,6 +410,33 @@ export class MapRenderingManager implements IMapRenderingManager {
         shadowThresholdStrength: 1
     };
 
+    /**
+     * UE 5.8.4 TSR configuration (selected through `antialiasing: "tsr"`).
+     * `quality` selects the `sg.AntiAliasingQuality` profile
+     * (BaseScalability.ini) for history screen percentage / update quality /
+     * flickering / rejection AA / reprojection field / resurrection; those stay
+     * undefined here so the TSR node applies the selected profile, and a theme
+     * may still override any of them explicitly. Every field is read per frame
+     * by the TSR node; only switching `antialiasing` rebuilds the graph.
+     */
+    tsr: ITSRConfig = {
+        quality: 3,
+        screenPercentage: 100,
+        historySampleCount: 16,
+        shadingRejectionMode: 1,
+        shadingRejectionSampleCount: 2,
+        shadingRejectionExposureOffset: 0,
+        velocityWeightClampingSampleCount: 4,
+        velocityWeightClampingPixelSpeed: 1,
+        reprojectionFieldAntiAliasPixelSpeed: 0.125,
+        resurrectionPersistentFrameCount: 2,
+        resurrectionPersistentFrameInterval: 31,
+        flickeringPeriod: 2,
+        flickeringFrameRateCap: 60,
+        flickeringAdjustToFrameRate: true,
+        flickeringMaxParallaxVelocity: 10
+    };
+
     private m_msaaEnabled: boolean = true;
     private m_width: number = 1;
     private m_height: number = 1;
@@ -504,7 +535,9 @@ export class MapRenderingManager implements IMapRenderingManager {
                 c.ssao.applyMode,
                 c.sharpen.enabled,
                 c.screenSpaceShadow.enabled,
-                c.localExposure.enabled
+                c.localExposure.enabled,
+                c.antialiasing === "tsr" ? c.tsr.quality : -1,
+                c.antialiasing === "tsr" ? c.tsr.screenPercentage : -1
             ]);
         };
         const before = signature();
@@ -580,6 +613,8 @@ export class MapRenderingManager implements IMapRenderingManager {
         Object.assign(vrm.config.autoExposure, this.autoExposure);
 
         Object.assign(vrm.config.localExposure, this.localExposure);
+
+        Object.assign(vrm.config.tsr, this.tsr);
 
         vrm.config.taa.enabled = this.taaEnabled;
         // Resolve the active AA mode: the explicit `antialiasing` field wins,

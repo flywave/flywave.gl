@@ -51,7 +51,7 @@ async function readSet(renderer: unknown, pipelines: readonly GpuCutPipeline[]):
 
 /** 一个簇的剔除盒在屏幕上的像素矩形（CPU，f64） */
 function clusterRect(pipeline: GpuCutPipeline, record: Record, inputs: NonNullable<ReturnType<GpuCutPipeline["cullInputsForTest"]>>) {
-    const lod = pipeline.resource.clusterLodBounds(record.clusterIndex);
+    const lod = pipeline.resource.clusterSphere(record.clusterIndex);
     const i = record.instanceId;
     if (i >= inputs.count) return null;
     const center: [number, number, number] = [lod[0], lod[1], lod[2]];

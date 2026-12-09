@@ -216,6 +216,19 @@ let adapterMaxStorageBufferBindingSize = 0;
 /** 适配器的 maxStorageBuffersPerShaderStage（软光栅 compute 内核加入 alpha 测试
  *  的 uvs 绑定后达 9 条 storage binding，超 WebGPU 默认 8——管线创建失败硬墙）。 */
 let adapterMaxStorageBuffersPerShaderStage = 0;
+/** 适配器的 maxTextureDimension2D（WebGPU 默认 8192；TSR 的历史图集把 FrameStorageCount
+ *  个 slice 竖向叠在一张 2D 纹理里，200% history × 4 slice 在输出高度 > 1024 时就越过默认
+ *  上限而被降级——请求适配器自己的上限（桌面 Metal 常见 16384）把门槛抬到 2048）。 */
+let adapterMaxTextureDimension2D = 0;
+/** 适配器的 maxComputeWorkgroupStorageSize（WebGPU 默认 16384；TSR 的 LDS 平铺拒绝
+ *  网络 16×16 tile 需要 32 KiB——请求适配器上限，取不到时 TSR 自动退到 10×10 tile）。 */
+let adapterMaxComputeWorkgroupStorageSize = 0;
+/** 适配器的 maxStorageTexturesPerShaderStage（WebGPU 默认 4；UE 的 RejectShading
+ *  一个 pass 写 7 个 UAV，TSR 合并内核需要最多 8 个——请求适配器上限）。 */
+let adapterMaxStorageTexturesPerShaderStage = 0;
+/** 适配器的 maxComputeInvocationsPerWorkgroup（WebGPU 默认 256；UE 的 TSR tile
+ *  是 32×32，按 lane 配置需要 512–1024 线程/workgroup——请求适配器上限）。 */
+let adapterMaxComputeInvocationsPerWorkgroup = 0;
 
 /**
  * Queries the adapter's `maxColorAttachmentBytesPerSample` so the device can be
@@ -242,6 +255,10 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
                     maxBufferSize?: number;
                     maxStorageBufferBindingSize?: number;
                     maxStorageBuffersPerShaderStage?: number;
+                    maxTextureDimension2D?: number;
+                    maxComputeWorkgroupStorageSize?: number;
+                    maxStorageTexturesPerShaderStage?: number;
+                    maxComputeInvocationsPerWorkgroup?: number;
                 };
             } | null
         )?.limits;
@@ -260,6 +277,18 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
         // 超 WebGPU 默认 8；适配器支持更高时一并请求）
         if (typeof limits?.maxStorageBuffersPerShaderStage === "number") {
             adapterMaxStorageBuffersPerShaderStage = limits.maxStorageBuffersPerShaderStage;
+        }
+        if (typeof limits?.maxTextureDimension2D === "number") {
+            adapterMaxTextureDimension2D = limits.maxTextureDimension2D;
+        }
+        if (typeof limits?.maxComputeWorkgroupStorageSize === "number") {
+            adapterMaxComputeWorkgroupStorageSize = limits.maxComputeWorkgroupStorageSize;
+        }
+        if (typeof limits?.maxStorageTexturesPerShaderStage === "number") {
+            adapterMaxStorageTexturesPerShaderStage = limits.maxStorageTexturesPerShaderStage;
+        }
+        if (typeof limits?.maxComputeInvocationsPerWorkgroup === "number") {
+            adapterMaxComputeInvocationsPerWorkgroup = limits.maxComputeInvocationsPerWorkgroup;
         }
     } catch {
         // Keep the default — pipeline creation errors are reported by three.
@@ -1301,6 +1330,31 @@ export class MapView extends EventDispatcher {
                 if (adapterMaxStorageBuffersPerShaderStage > 8) {
                     Object.assign(rendererParams.requiredLimits!, {
                         maxStorageBuffersPerShaderStage: adapterMaxStorageBuffersPerShaderStage
+                    });
+                }
+                // 纹理边长上限（默认 8192）：TSR 历史/引导图集按 slice 竖向叠放，
+                // 高分辨率下需要适配器自己的更高上限；值 = 适配器 limit，请求必然满足。
+                if (adapterMaxTextureDimension2D > 8192) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxTextureDimension2D: adapterMaxTextureDimension2D
+                    });
+                }
+                // TSR 的 LDS 平铺内核（16×16 tile）需要 32 KiB workgroup 共享内存
+                if (adapterMaxComputeWorkgroupStorageSize > 16384) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxComputeWorkgroupStorageSize: adapterMaxComputeWorkgroupStorageSize
+                    });
+                }
+                // TSR 合并 RejectShading 需要 7–8 个 storage texture / pass
+                if (adapterMaxStorageTexturesPerShaderStage > 4) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxStorageTexturesPerShaderStage: adapterMaxStorageTexturesPerShaderStage
+                    });
+                }
+                // UE 的 32×32 tile lane 布局需要 512–1024 线程/workgroup
+                if (adapterMaxComputeInvocationsPerWorkgroup > 256) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxComputeInvocationsPerWorkgroup: adapterMaxComputeInvocationsPerWorkgroup
                     });
                 }
                 return this.m_renderer.init();
@@ -3839,6 +3893,23 @@ export class MapView extends EventDispatcher {
             highlightThresholdStrength: 1,
             shadowThresholdStrength: 1
         };
+        this.mapRenderingManager.tsr = {
+            quality: 3,
+            screenPercentage: 100,
+            historySampleCount: 16,
+            shadingRejectionMode: 1,
+            shadingRejectionSampleCount: 2,
+            shadingRejectionExposureOffset: 0,
+            velocityWeightClampingSampleCount: 4,
+            velocityWeightClampingPixelSpeed: 1,
+            reprojectionFieldAntiAliasPixelSpeed: 0.125,
+            resurrectionPersistentFrameCount: 2,
+            resurrectionPersistentFrameInterval: 31,
+            flickeringPeriod: 2,
+            flickeringFrameRateCap: 60,
+            flickeringAdjustToFrameRate: true,
+            flickeringMaxParallaxVelocity: 10
+        };
 
         if (this.m_postEffects !== undefined) {
             if (this.m_postEffects.bloom !== undefined) {
@@ -3914,6 +3985,9 @@ export class MapView extends EventDispatcher {
                     this.mapRenderingManager.localExposure,
                     this.m_postEffects.localExposure
                 );
+            }
+            if (this.m_postEffects.tsr !== undefined) {
+                Object.assign(this.mapRenderingManager.tsr, this.m_postEffects.tsr);
             }
             if (this.m_postEffects.antialiasing !== undefined) {
                 this.mapRenderingManager.antialiasing = this.m_postEffects.antialiasing;

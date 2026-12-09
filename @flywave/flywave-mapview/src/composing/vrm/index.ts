@@ -2,7 +2,7 @@
 
 export { ViewRenderManager } from "./ViewRenderManager";
 export type { IViewRenderManager, IViewRenderConfig, AntialiasingMode } from "./ViewRenderTypes";
-export type { IBloomConfig, IVignetteConfig, ILensFlareConfig } from "./ViewRenderTypes";
+export type { IBloomConfig, IVignetteConfig, ILensFlareConfig, ITSRConfig } from "./ViewRenderTypes";
 export type { IFogLightDef, IFogLightConfig } from "./ViewRenderTypes";
 export type { IDecalDef, IDecalsConfig, IDecalWorldFrame } from "./ViewRenderTypes";
 export { DECAL_MAX_CAPACITY, decalCapacityFor } from "./effects/decal";

@@ -159,10 +159,10 @@ function mainPassDecision(
     cluster: number,
     wpo: NaniteInstanceWpo | null
 ): { occluded: boolean; margin: number; nearW: number; rect: ScreenRectRules | null } {
-    const lod = pipeline.resource.clusterLodBounds(cluster);
+    const lod = pipeline.resource.clusterSphere(cluster);
     const center: [number, number, number] = [lod[0], lod[1], lod[2]];
     // Bounds.BoxExtent += LocalWPOExtent，只在 bEnableWPO 时（NaniteCullingCommon.ush:486-505、NaniteClusterCulling.usf:459-469）；
-    // 本仓剔除盒 = LOD 球外接立方体，各轴加同一个最大分量
+    // 本仓剔除盒 = 簇自身几何球外接立方体（UE 是 Cluster.BoxBounds；LODBounds 只做 LOD 判据）
     const wpoOn = wpo !== null && wpo.limitDistanceSq >= 0 && wpo.distanceSq < wpo.limitDistanceSq;
     const expand = wpoOn
         ? Math.max(Math.abs(wpo.extent[0]), Math.abs(wpo.extent[1]), Math.abs(wpo.extent[2]))
@@ -328,7 +328,7 @@ function compareWithCpu(
                 continue;
             }
             if (decision.occluded) {
-                const lod = pipelines[p].resource.clusterLodBounds(record.clusterIndex);
+                const lod = pipelines[p].resource.clusterSphere(record.clusterIndex);
                 const cur = inputs.uvpRows.subarray(record.instanceId * 16, record.instanceId * 16 + 16);
                 const pre = inputs.prevUvpRows.subarray(record.instanceId * 16, record.instanceId * 16 + 16);
                 let drift = 0;

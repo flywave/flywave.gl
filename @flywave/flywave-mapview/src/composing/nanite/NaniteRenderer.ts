@@ -161,7 +161,7 @@ interface BatchedSegments {
     chunk: number;
     root: Group;
     segments: Mesh[];
-    /** 挂载父节点（anchor 链）；每帧取其 matrixWorld 的逆做恒等化 */
+    /** 段根挂载点：渲染器自有根（不是实例父节点）；每帧取其 matrixWorld 的逆做恒等化 */
     parent: Object3D;
 }
 
@@ -338,8 +338,18 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 光栅化路径（UE RenderFlags）：hardware = NANITE_RENDER_FLAG_FORCE_HW_RASTER（全部簇走硬件
      * 光栅）；software = 剔除阶段逐簇路由（UE SmallEnoughToDraw）+ 软光栅 + resolve。
      */
-    rasterizer: "hardware" | "software" = "hardware";
-    /** r.Nanite.MinPixelsPerEdgeHW：簇的最大边长投影不足该像素数时走硬件光栅（UE 默认 32） */
+    /**
+     * 光栅模式。默认 = UE 的混合口径（`r.Nanite.MinPixelsPerEdgeHW = 32`：投影最长边超过阈值的簇走
+     * 硬件光栅，其余走软件光栅写 VisBuffer 再单次 resolve）。本机实测近景森林（884×1237，
+     * 118 实例 / ~9600 簇）：纯硬件 16.2ms、混合 11.5ms（远机位 4.8 vs 5.7，均 60fps）——
+     * 近景的差距就是 UE 设计里"每像素只着色一次"的收益（纯硬件是逐片元材质 + alpha 测试过绘制）。
+     */
+    rasterizer: "hardware" | "software" = "software";
+    /**
+     * r.Nanite.MinPixelsPerEdgeHW：簇的保守投影最长边超过该像素数时走硬件光栅（UE 默认 32）。
+     * 实际喂给割管线的值还会被钳到软件光栅的 64px 有效域（≤63），见
+     * `NaniteCullingRules.effectiveMinPixelsPerEdgeHW`。
+     */
     private m_hwEdgePx = NaniteSoftwareRaster.DEFAULT_HW_EDGE_PX;
     get hardwareRasterEdgePx(): number {
         return this.m_hwEdgePx;
@@ -434,6 +444,13 @@ export class NaniteRenderer implements NaniteRenderBackend {
     private m_mainCamera: Camera | null = null;
     private m_hookedScene: Object3D | null = null;
     private m_hookedPrevious: ((...args: unknown[]) => void) | null = null;
+    /**
+     * 绘制段根（渲染器自有）：同资产跨父节点/锚点共享批处理段，段根不能挂任何
+     * 用户节点——首个实例的父节点被移除时，所有实例的段会一起被带走。段根挂在
+     * 帧场景根，showSegments 每帧仍按父链逆矩阵恒等化（与 models 的 RTE 世界矩阵同帧）。
+     */
+    private m_renderRoot: Group | null = null;
+    private m_renderRootScene: Object3D | null = null;
     private readonly m_scratchViewProjection = new Matrix4();
     /** 合并剔除的相机位姿推导用临时量（three LightShadow.updateMatrices 的 _lookTarget 等价物） */
     private readonly m_lookTarget = new Vector3();
@@ -643,6 +660,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_instances = instances;
         this.m_mainCamera = camera;
         this.hookScene(frame.scene);
+        // 段根 = 渲染器自有（同资产跨父节点共享批处理段，生命周期不随用户节点）
+        const renderRoot = this.ensureRenderRoot(frame.scene);
 
         // windSway 图元自动接线（在批处理编译前）；全局相位按 dt 推进（UE WindGlobal.x）
         {
@@ -753,7 +772,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
 
         for (const [asset, meshes] of groups) {
             // 槽位决定分块，分块内实例号每帧按提交顺序重排（间接命令随之重写）。
-            // 批处理段挂【实例的父节点】（anchor 复制路径上的容器），按分块惰性创建
+            // 批处理段挂渲染器自有根（不是实例父节点），按分块惰性创建
             const batches = new Map<GpuCutPipeline, PipelineBatch>();
             for (const mesh of meshes) {
                 const entry = this.ensureRenderables(mesh);
@@ -828,15 +847,14 @@ export class NaniteRenderer implements NaniteRenderBackend {
         // 硬件绘制段消费；软件/混合模式再让光栅器在场景 pass 里消费软件段并点亮 resolve 网格。
         // 必须在分箱 SCATTER 之后：绘制段的 drawIndirect 参数与分箱条目此时才就绪。
         for (const { asset, pipeline, batch } of this.m_pending) {
-            // 槽位决定分块；段挂实例的父节点（anchor 复制路径上的容器）
+            // 槽位决定分块；段挂渲染器自有根（不挂实例父节点）
             const chunk = Math.floor(batch.entries[0].slot / this.m_maxInstances);
-            const parent = batch.meshes[0].parent as Object3D;
-            this.showSegments(this.ensureBatchedChunk(asset, chunk, parent, renderer));
+            this.showSegments(this.ensureBatchedChunk(asset, chunk, renderRoot, renderer));
             if (software) {
                 // 割结果在可见簇缓冲 / 分箱条目：光栅器消费软件段写可见性缓冲
                 // 后遍硬件段（UE PostPass 的 "HW Rasterize (Triangles)"）：与主遍段同一套材质置换，
                 // 消费后遍分箱的绘制参数；后遍没有簇时实例数为 0
-                this.showSegments(this.ensurePostSegments(asset, pipeline, parent, renderer));
+                this.showSegments(this.ensurePostSegments(asset, pipeline, renderRoot, renderer));
                 const raster = this.getRaster(pipeline, asset);
                 if (raster) {
                     // 两遍遮挡：有 resolve 网格（会触发 onScenePass）的光栅器计入本帧主遍派发
@@ -881,6 +899,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
     dispose(): void {
         this.unhookScene();
         this.m_shadowDepthMesh?.removeFromParent();
+        // 段根归渲染器所有：销毁时整棵摘除（缓存里的 BatchedSegments.parent 指向它）
+        this.m_renderRoot?.removeFromParent();
+        this.m_renderRoot = null;
+        this.m_renderRootScene = null;
         for (const mesh of this.m_active) {
             this.release(mesh);
         }
@@ -918,7 +940,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 每分块的硬件绘制段惰性创建：每 pipeline 分块 × 材质（光栅组）一个 Mesh，一条 drawIndirect
      * （UE HWRasterizeVS：实例化绘制，instanceCount = 该组硬件段簇数，每实例 NANITE_MAX_CLUSTER_TRIANGLES
      * × 3 个顶点；顶点着色器按 (InstanceID, VertexID) 从分箱硬件段拉取簇与三角形，材质 positionNode
-     * 里解码）。段挂实例的父节点（anchor 复制路径上的容器），自身恒等矩阵——顶点级实例矩阵由
+     * 里解码）。段挂渲染器自有根（不是实例父节点），自身恒等矩阵——顶点级实例矩阵由
      * positionNode 从 models 取。
      * 透明材质（UE bTranslucent）在分箱时进硬件段，同样由这里的段绘制（材质自身透明）。
      */
@@ -961,7 +983,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 一个割管线分块的硬件绘制段：每材质（光栅组）一个 Mesh + 一条 drawIndirect（UE HWRasterizeVS：
      * 实例化绘制，instanceCount = 该组硬件段簇数，每实例 NANITE_MAX_CLUSTER_TRIANGLES × 3 个顶点；
      * 顶点着色器按 (InstanceID, VertexID) 从分箱硬件段拉取簇与三角形，材质 positionNode 里解码）。
-     * 段挂实例的父节点（anchor 复制路径上的容器），自身恒等矩阵——顶点级实例矩阵由 positionNode
+     * 段挂渲染器自有根（不是实例父节点），自身恒等矩阵——顶点级实例矩阵由 positionNode
      * 从 models 取。透明材质（UE bTranslucent）在分箱时进硬件段，同样由这里的段绘制。
      * shadow = 阴影视图的段：只存在于阴影专用图层、投射阴影、包围球取无界（见 SHADOW_LAYER_BIT /
      * SHADOW_CASTER_BOUNDS）。创建后整体隐藏，由 showSegments 点亮。
@@ -1641,7 +1663,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     perView,
                     rowBases,
                     wpo,
-                    parent: chunkMeshes[0].parent as Object3D,
+                    parent: this.m_renderRoot ?? (chunkMeshes[0].parent as Object3D),
                     cut
                 });
             }
@@ -1842,6 +1864,30 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_hookedScene = scene;
         this.m_hookedPrevious = previous;
         this.attachShadowDepthMesh();
+    }
+
+    /**
+     * 渲染器自有的绘制段根。所有批处理段（主遍/后遍/阴影）都挂在它下面，绝不挂
+     * 用户节点：同资产在多父节点/多锚点间共享段时，首个实例的父节点被移除不能
+     * 带走其他实例的绘制段。段根挂在帧场景根，showSegments 仍按父链逆矩阵把段
+     * 恒等化到世界空间（models 里的实例矩阵是 RTE 世界矩阵）。
+     */
+    private ensureRenderRoot(scene: Object3D): Group {
+        if (this.m_renderRoot) {
+            if (this.m_renderRootScene !== scene || this.m_renderRoot.parent !== scene) {
+                // 换场景/被外部 clear：整棵段根子树搬过去；BatchedSegments.parent 仍是同一对象
+                scene.add(this.m_renderRoot);
+                this.m_renderRootScene = scene;
+            }
+            return this.m_renderRoot;
+        }
+        const root = new Group();
+        root.name = "nanite-render-root";
+        root.matrixAutoUpdate = false;
+        scene.add(root);
+        this.m_renderRoot = root;
+        this.m_renderRootScene = scene;
+        return root;
     }
 
     private unhookScene(): void {
@@ -2052,7 +2098,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         // 硬件段：路由到硬件的簇由阴影视图的批处理段直接画进阴影图（阴影 pass 的绘制命令）
         const rasters: NaniteSoftwareRaster[] = [];
         for (const item of work) {
-            const parent = item.meshes[0].parent as Object3D;
+            const parent = this.m_renderRoot ?? (item.meshes[0].parent as Object3D);
             this.showSegments(this.ensureShadowSegments(item.asset, item.pipeline, parent, compute));
             this.shadowStats.instances += item.meshes.length;
             if (software) {
@@ -2099,7 +2145,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     this.ensureShadowPostSegments(
                         item.asset,
                         item.pipeline,
-                        item.meshes[0].parent as Object3D,
+                        this.m_renderRoot ?? (item.meshes[0].parent as Object3D),
                         compute
                     )
                 );
@@ -2165,6 +2211,25 @@ export class NaniteRenderer implements NaniteRenderBackend {
             id = this.m_nextTargetId++;
             this.m_targetIds.set(target, id);
         }
+        // UE BuildHZBFurthest 的 SceneDepth 输入（NaniteCullRaster.cpp:7040-7055）：本引擎割跑在
+        // 场景 pass 之前，唯一可得的场景深度是上一帧那张纹理（主遍 HZB 同源）；尺寸与光栅缓冲
+        // 不一致时（换缓冲的瞬间）不并入，回到纯光栅深度。
+        const occlusion = this.m_occlusion;
+        const depthImage = occlusion?.depthTexture.image as
+            | { width: number; height: number }
+            | undefined;
+        const sceneDepth =
+            occlusion !== null &&
+            depthImage !== undefined &&
+            depthImage.width === target.width &&
+            depthImage.height === target.height
+                ? {
+                      texture: occlusion.depthTexture,
+                      depthA: occlusion.projection.elements[10],
+                      depthB: occlusion.projection.elements[14],
+                      ortho: occlusion.ortho === true
+                  }
+                : undefined;
         this.m_sharedCut.setPostHzbSource({
             id,
             width: target.width,
@@ -2172,7 +2237,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
             depthWord: (pixel: Node) => target.depthWordAt(pixel),
             depthA: -inputs.view.clipZ[0],
             depthB: inputs.view.clipZ[1],
-            ortho: inputs.view.ortho > 0.5
+            ortho: inputs.view.ortho > 0.5,
+            sceneDepth
         });
         this.m_sharedCut.dispatchPostHzb(renderer);
     }

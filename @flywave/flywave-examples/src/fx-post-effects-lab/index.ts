@@ -101,9 +101,70 @@ const LOCAL_EXPOSURE_DEFAULTS = {
     shadowThresholdStrength: 1
 };
 
+/** sg.AntiAliasingQuality profiles 0..3 (BaseScalability.ini, TSR group). */
+const TSR_QUALITY_PROFILES = [
+    {
+        historyScreenPercentage: 100,
+        historyUpdateQuality: 0,
+        flickering: false,
+        rejectionAntiAliasingQuality: 0,
+        reprojectionField: false,
+        resurrection: false
+    },
+    {
+        historyScreenPercentage: 100,
+        historyUpdateQuality: 1,
+        flickering: false,
+        rejectionAntiAliasingQuality: 1,
+        reprojectionField: false,
+        resurrection: true
+    },
+    {
+        historyScreenPercentage: 100,
+        historyUpdateQuality: 2,
+        flickering: true,
+        rejectionAntiAliasingQuality: 1,
+        reprojectionField: true,
+        resurrection: true
+    },
+    {
+        historyScreenPercentage: 200,
+        historyUpdateQuality: 3,
+        flickering: true,
+        rejectionAntiAliasingQuality: 2,
+        reprojectionField: true,
+        resurrection: true
+    }
+];
+
+/** TSR defaults: UE AntiAliasingQuality=2 (High) values, scene at 100%. */
+const TSR_DEFAULTS = {
+    quality: 2,
+    screenPercentage: 100,
+    historySampleCount: 16,
+    historyScreenPercentage: 100,
+    historyUpdateQuality: 2,
+    shadingRejectionMode: 1,
+    shadingRejectionSampleCount: 2,
+    shadingRejectionExposureOffset: 0,
+    velocityWeightClampingSampleCount: 4,
+    velocityWeightClampingPixelSpeed: 1,
+    reprojectionField: true,
+    reprojectionFieldAntiAliasPixelSpeed: 0.125,
+    rejectionAntiAliasingQuality: 1,
+    resurrection: true,
+    resurrectionPersistentFrameCount: 2,
+    resurrectionPersistentFrameInterval: 31,
+    flickering: true,
+    flickeringPeriod: 2,
+    flickeringFrameRateCap: 60,
+    flickeringAdjustToFrameRate: true,
+    flickeringMaxParallaxVelocity: 10
+};
+
 /** GUI state mirrored into the theme through {@link applyLabState}. */
 interface ILabState {
-    antialiasing: "none" | "taa" | "smaa";
+    antialiasing: "none" | "taa" | "smaa" | "tsr";
     ssr: { enabled: boolean; resolutionScale: number; intensity: number; debug: number };
     ssao: {
         enabled: boolean;
@@ -142,6 +203,7 @@ interface ILabState {
         highlightThresholdStrength: number;
         shadowThresholdStrength: number;
     };
+    tsr: typeof TSR_DEFAULTS;
 }
 
 /** Build the inline theme: daylight atmosphere + neutral post effects. */
@@ -173,7 +235,8 @@ function buildTheme(): Theme {
                 speedUp: 3,
                 speedDown: 1
             },
-            localExposure: { ...LOCAL_EXPOSURE_DEFAULTS }
+            localExposure: { ...LOCAL_EXPOSURE_DEFAULTS },
+            tsr: { ...TSR_DEFAULTS }
         }
     };
 }
@@ -258,7 +321,8 @@ function applyLabState(mapView: MapView, state: ILabState): void {
             hueSaturation: { ...state.hueSaturation },
             sepia: { ...state.sepia },
             autoExposure: { ...state.autoExposure },
-            localExposure: { ...state.localExposure }
+            localExposure: { ...state.localExposure },
+            tsr: { ...state.tsr }
         }
     });
     mapView.update();
@@ -285,7 +349,8 @@ function setupLabGui(mapView: MapView): void {
             speedUp: 3,
             speedDown: 1
         },
-        localExposure: { ...LOCAL_EXPOSURE_DEFAULTS }
+        localExposure: { ...LOCAL_EXPOSURE_DEFAULTS },
+        tsr: { ...TSR_DEFAULTS }
     };
 
     const apply = (): void => applyLabState(mapView, state);
@@ -313,8 +378,44 @@ function setupLabGui(mapView: MapView): void {
     ssaoFolder.open();
 
     const aaFolder = gui.addFolder("Antialiasing");
-    aaFolder.add(state, "antialiasing", ["none", "taa", "smaa"]).name("mode").onChange(apply);
+    aaFolder
+        .add(state, "antialiasing", ["none", "taa", "smaa", "tsr"])
+        .name("mode")
+        .onChange(apply);
     aaFolder.open();
+
+    const tsrFolder = gui.addFolder("TSR (UE temporal upscaler)");
+    tsrFolder
+        .add(state.tsr, "quality", [0, 1, 2, 3])
+        .name("quality (sg.AA)")
+        .onChange(() => {
+            // Landing on a quality level applies its scalability group; the
+            // other TSR controls below stay available as per-cvar overrides.
+            Object.assign(state.tsr, TSR_QUALITY_PROFILES[state.tsr.quality]);
+            // dat.gui 没有 controllersRecursive()（那是 lil-gui 的 API），刷新显示
+            // 走它实际暴露的控制器表（每个 controller 都有 updateDisplay）。
+            (
+                tsrFolder as unknown as {
+                    __controllers?: Array<{ updateDisplay(): void }>;
+                }
+            ).__controllers?.forEach(controller => controller.updateDisplay());
+            apply();
+        });
+    tsrFolder.add(state.tsr, "screenPercentage", 25, 100, 1).name("screen %").onChange(apply);
+    tsrFolder.add(state.tsr, "historySampleCount", 8, 32, 1).name("history samples").onChange(apply);
+    tsrFolder
+        .add(state.tsr, "historyScreenPercentage", [100, 200])
+        .name("history %")
+        .onChange(apply);
+    tsrFolder
+        .add(state.tsr, "historyUpdateQuality", [0, 1, 2, 3])
+        .name("update quality")
+        .onChange(apply);
+    tsrFolder.add(state.tsr, "reprojectionField").name("reprojection field").onChange(apply);
+    tsrFolder.add(state.tsr, "flickering").name("flickering heuristic").onChange(apply);
+    tsrFolder.add(state.tsr, "resurrection").name("resurrection").onChange(apply);
+    tsrFolder.add(state.tsr, "rejectionAntiAliasingQuality", [0, 1, 2]).name("rejection AA").onChange(apply);
+    tsrFolder.close();
 
     const sharpenFolder = gui.addFolder("Sharpen (post-AA)");
     sharpenFolder.add(state.sharpen, "enabled").name("enabled").onChange(apply);

@@ -39,6 +39,12 @@
   入口 `DecoderBundleMain.ts`），exports 子路径 `./decoder`。
 - **类型**：`build-typings` = tsc + api-extractor 滚平成单文件
   `dist/flywave.d.ts`（bundledPackages 见包内 `api-extractor.json`）。
+  **公开 API 禁止引用未声明的全局类型**：本仓不依赖 `@webgpu/types`，所以
+  `GPUAdapter` / `GPUDevice` / `GPUFeatureName` 这类 WebGPU 全局在这里没有声明。
+  文件头的 `@ts-nocheck` 只让 tsc 不报错，声明文件 emit 仍会原样写出这些名字，
+  api-extractor 跟不到符号就报 `Internal Error: Unable to follow symbol for "GPUAdapter"`
+  并把 `npm run build-typings` 打挂（2026-12-09 实例：`requiredNaniteFeatures`）。
+  导出签名只用结构类型（如 `NaniteGpuFeaturesLike = { features: { has(string): boolean } }`）。
 - exports 映射：`.`（import/require/types）、`./decoder`、`./package.json`。
 
 ## 外部应用接入指引（回答"怎么用"时的标准答案）

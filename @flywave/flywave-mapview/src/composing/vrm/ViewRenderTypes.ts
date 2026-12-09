@@ -215,8 +215,8 @@ export type ToneMappingMode =
     | "agx-punchy"
     | "neutral";
 
-/** Anti-aliasing strategy: "none" | "taa" | "smaa" (mutually exclusive). */
-export type AntialiasingMode = "none" | "taa" | "smaa";
+/** Anti-aliasing strategy: "none" | "taa" | "smaa" | "tsr" (mutually exclusive). */
+export type AntialiasingMode = "none" | "taa" | "smaa" | "tsr";
 
 /**
  * Screen-space reflections config (VRM side, mirrors the theme-facing
@@ -251,6 +251,38 @@ export interface ISSRConfig {
  * `enabled` feeds uniforms / JS-side node props, so edits never rebuild the
  * node graph (see MapRenderingManager.syncConfigToViewRenderManager).
  */
+/**
+ * Temporal Super Resolution config (VRM side, mirrors the theme-facing
+ * `ITSREffect`). `quality` selects the UE `sg.AntiAliasingQuality` profile;
+ * `screenPercentage` is the scene-pass resolution fraction. All fields are
+ * read per frame by the TSR node (permutation changes rebuild its kernels, not
+ * the graph). WebGPU only.
+ */
+export interface ITSRConfig {
+    quality: number;
+    screenPercentage: number;
+    historySampleCount: number;
+    /** Profile-controlled (sg.AntiAliasingQuality); omit to use the quality profile. */
+    historyScreenPercentage?: number;
+    historyUpdateQuality?: number;
+    shadingRejectionMode: number;
+    shadingRejectionSampleCount: number;
+    shadingRejectionExposureOffset: number;
+    velocityWeightClampingSampleCount: number;
+    velocityWeightClampingPixelSpeed: number;
+    reprojectionField?: boolean;
+    reprojectionFieldAntiAliasPixelSpeed: number;
+    rejectionAntiAliasingQuality?: number;
+    resurrection?: boolean;
+    resurrectionPersistentFrameCount: number;
+    resurrectionPersistentFrameInterval: number;
+    flickering?: boolean;
+    flickeringPeriod: number;
+    flickeringFrameRateCap: number;
+    flickeringAdjustToFrameRate: boolean;
+    flickeringMaxParallaxVelocity: number;
+}
+
 /** Mirrors the theme-facing `ISharpenEffect` from datasource-protocol. */
 export interface ISharpenConfig {
     enabled: boolean;
@@ -390,6 +422,7 @@ export interface IViewRenderConfig {
     screenSpaceShadow: IScreenSpaceShadowConfig;
     autoExposure: IAutoExposureConfig;
     localExposure: ILocalExposureConfig;
+    tsr: ITSRConfig;
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;

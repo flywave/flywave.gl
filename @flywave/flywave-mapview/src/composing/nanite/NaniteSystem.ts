@@ -36,7 +36,11 @@ export interface NaniteRenderBackend {
     rasterizer?: "hardware" | "software";
     /** 全局风（UE WindDirectionalSource）：作用范围 = 显式声明 mesh.windSway 的资产 */
     setWind?(params: { directionDeg?: number; strength?: number; speed?: number }): void;
-    /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件） */
+    /**
+     * 软光栅模式的硬件路由阈值（像素，簇的保守投影最长边）。≤ 0 = 关闭阈值判据；
+     * 软件光栅仍守住 UE SetupTriangle 的 64px 有效域，>63px 的簇一律交硬件
+     * （见 `NaniteCullingRules.effectiveMinPixelsPerEdgeHW`）。
+     */
     hardwareRasterEdgePx?: number;
     /** 目标屏幕误差（像素），驱动逐簇 LOD 选择 */
     errorTargetPx?: number;
@@ -121,9 +125,13 @@ export class NaniteSystem {
         this.m_pageByteBudget = Math.max(0, Math.floor(budget));
     }
 
-    /** 光栅化路径（转发给 backend；缺省 hardware） */
+    /**
+     * 光栅化路径（转发给 backend）。默认 software = UE 的混合口径
+     * （r.Nanite.MinPixelsPerEdgeHW=32：小簇软件光栅 + VisBuffer 单次 resolve，大簇硬件）；
+     * 实测近景森林比纯硬件快 4.7ms（884×1237：11.5 vs 16.2）。`hardware` 仅作对照/回退。
+     */
     get rasterizer(): "hardware" | "software" {
-        return this.m_backend?.rasterizer ?? "hardware";
+        return this.m_backend?.rasterizer ?? "software";
     }
     set rasterizer(mode: "hardware" | "software") {
         if (this.m_backend) {
@@ -131,7 +139,7 @@ export class NaniteSystem {
         }
     }
 
-    /** 软光栅模式的硬件路由阈值（像素，三角形最长投影边；≤ 0 = 纯软件），转发给 backend */
+    /** 软光栅模式的硬件路由阈值（像素，簇的保守投影最长边；≤ 0 = 关闭阈值判据，>63px 仍交硬件），转发给 backend */
     get hardwareRasterEdgePx(): number {
         return this.m_backend?.hardwareRasterEdgePx ?? NaniteSoftwareRaster.DEFAULT_HW_EDGE_PX;
     }

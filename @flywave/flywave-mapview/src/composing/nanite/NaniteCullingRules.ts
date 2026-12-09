@@ -65,6 +65,28 @@ export function getProjectedEdgeScaleMin(
     return 0;
 }
 
+/**
+ * UE 软件光栅的硬边界 = `SetupTriangle` 的 `Tri.MaxPixel = min( MaxPixel, MinPixel + 63 )`
+ * （NaniteRasterizer.ush:73；同处注释 "Max triangle size should only be 7x7 pixels"）。
+ * 超过 64px 的三角形会被该钳位静默裁掉右/下角，所以软件光栅只接收投影最长边 ≤ 63px 的簇
+ * （子像素量化最多再加 1/256px，包围盒最坏 64×64，恰好落进钳位内）。
+ *
+ * UE 默认 `r.Nanite.MinPixelsPerEdgeHW = 32` 时这条边界天然成立，源码里没有独立判据；
+ * 这里把它显式写进路由，是为了让台架把阈值设为 +∞（本仓的"纯软"配置，UE 的 cvar 超域
+ * 用法）时也不会把 >63px 的簇送进软件光栅——那种配置在 UE 里同样会裁三角形。
+ */
+export const NANITE_MAX_SOFTWARE_EDGE_PX = 63;
+
+/**
+ * 有效 `MinPixelsPerEdgeHW`：钳到软件光栅的 64px 有效域。
+ * `≤ 0`（台架"不按阈值路由"）先映射为 +∞，再钳到 63——大簇仍然交硬件。
+ * 返回值就是内核用的阈值：簇的投影最长边 > 返回值时走硬件（`SmallEnoughToDraw`）。
+ */
+export function effectiveMinPixelsPerEdgeHW(value: number): number {
+    const threshold = value > 0 ? value : Number.POSITIVE_INFINITY;
+    return Math.min(threshold, NANITE_MAX_SOFTWARE_EDGE_PX);
+}
+
 /** UE SmallEnoughToDraw 的输入与结果（NaniteClusterCulling.usf:287-312） */
 export interface SmallEnoughInput {
     /** GetProjectedEdgeScales(...).x */

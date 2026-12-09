@@ -72,3 +72,38 @@ export function bayerPhaseOffset(n: number, phase: number): readonly [number, nu
     }
     throw new RangeError(`bayerPhaseOffset: phase ${phase} is out of range for n = ${n}`);
 }
+
+/**
+ * NDC offset (half of the NDC shift) of the low-res sample that the cloud pass
+ * traces for one frame of the upscale cycle.
+ *
+ * For a BLOCK×BLOCK block this is the centre of the pixel displaying the frame
+ * minus the block centre, in full-res pixels:
+ *
+ *     (bayerPhaseOffset(BLOCK, phase) - 0.5) * BLOCK
+ *
+ * which is exactly what UnrealEngine's volumetric render target does
+ * (`TargetCoord = CurrentPixelOffset + 0.5`, `CenterCoord =
+ * DownSampleFactor / 2` in `VolumetricRenderTarget.cpp`). The table size and
+ * the pixel scale must not be conflated: reusing the 4×4 table for a 2×2 block
+ * (the retired `Math.max(block, 4)`) puts every displayed sample 0..1 px off
+ * its own centre and cycles it at the block cadence, which reads as a small
+ * jitter of the cloud image.
+ *
+ * Full resolution (BLOCK = 1) keeps the classic 4×4 TAA jitter, whose offsets
+ * stay sub-pixel (scale 1, not the table size).
+ *
+ * The caller adds the returned value to projection-matrix elements [8]/[9] as
+ * `2 * jitter`, and divides by the virtual (upscaled) buffer size.
+ */
+export function cloudUpscaleJitter(
+    block: number,
+    frame: number,
+    virtualWidth: number,
+    virtualHeight: number
+): readonly [number, number] {
+    const table = block > 1 ? block : 4;
+    const scale = block > 1 ? block : 1;
+    const [ox, oy] = bayerPhaseOffset(table, frame % upscalePhaseCount(table));
+    return [((ox - 0.5) / virtualWidth) * scale, -((oy - 0.5) / virtualHeight) * scale];
+}

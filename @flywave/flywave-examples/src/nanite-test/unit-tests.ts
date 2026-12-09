@@ -312,6 +312,7 @@ const CASES: NaniteTestCase[] = [
                         const i = record.instanceId;
                         if (i >= inputs.count || c >= resource.clusterCount) continue;
                         const lod = resource.clusterLodBounds(c);
+                        const own = resource.clusterSphere(c);
                         const m = inputs.model.subarray(i * 16, i * 16 + 16); // 列主序
                         const center = [
                             m[0] * lod[0] + m[4] * lod[1] + m[8] * lod[2] + m[12],
@@ -334,11 +335,11 @@ const CASES: NaniteTestCase[] = [
                             lodScale,
                             lodScaleHW
                         });
-                        // bNeedsClipping：包围盒（= LOD 球外接立方体）8 角点是否碰近/远平面
+                        // bNeedsClipping：剔除盒（UE = Cluster.BoxBounds；本仓 = 簇自身几何球外接立方体）8 角点是否碰近/远平面
                         // uvpRows = LocalToWorld × ViewToClip 的列向量（列主序）
                         // UE BoxCullFrustum：if (bIsOrtho || !bNearClip) → BoxCullFrustumOrtho，否则透视 8 角点
-                        const boxCenter: [number, number, number] = [lod[0], lod[1], lod[2]];
-                        const boxExtent: [number, number, number] = [lod[3], lod[3], lod[3]];
+                        const boxCenter: [number, number, number] = [own[0], own[1], own[2]];
+                        const boxExtent: [number, number, number] = [own[3], own[3], own[3]];
                         const cull =
                             view.ortho > 0.5 || !view.nearClip
                                 ? boxCullFrustumOrtho(boxCenter, boxExtent, inputs.uvpRows.subarray(i * 16, i * 16 + 16), view.nearClip)

@@ -67,7 +67,7 @@ import {
 } from "../clouds/QualityPresets";
 import { ShapeDetailOverride } from "../clouds/ShapeDetailOverride";
 import { isGroundBounceActive } from "../clouds/sunPenumbra";
-import { bayerPhaseOffset, snapUpscaleBlock, upscalePhaseCount } from "../clouds/temporalUpscale";
+import { cloudUpscaleJitter, snapUpscaleBlock, upscalePhaseCount } from "../clouds/temporalUpscale";
 import { computeCloudReprojectionMatrices } from "../clouds/viewReprojection";
 import { resolveResourceUrl } from "../resourceResolver";
 import { inverseProjectionMatrix } from "../tsl/accessors";
@@ -701,14 +701,25 @@ export class CloudRenderNode extends TempNode {
         // ── Reference-parity fields ───────────────────────────────────────
         // JS-side switches persisted on the node; consumed in updateBefore.
         if (config.temporalUpscale != null) {
-            this.m_temporalUpscale = config.temporalUpscale;
             // The resolve Fn bakes BLOCK (= m_resolutionScale or 1) as a build-
             // time constant, so switching temporalUpscale needs a rebuild.
             this._fragmentNodesBuilt = false;
+            if (config.temporalUpscale !== this.m_temporalUpscale) {
+                this.m_temporalUpscale = config.temporalUpscale;
+                // A different block layout invalidates the Bayer phase; the
+                // history buffers were laid out for the previous one.
+                this._cloudResolveFrameCount = 0;
+            }
         }
         if (config.resolutionScale != null) {
-            this.m_resolutionScale = snapUpscaleBlock(config.resolutionScale);
             this._fragmentNodesBuilt = false;
+            const block = snapUpscaleBlock(config.resolutionScale);
+            if (block !== this.m_resolutionScale) {
+                this.m_resolutionScale = block;
+                // Restart the display/jitter cycle so every pixel takes the
+                // new block's sample in its first cycle.
+                this._cloudResolveFrameCount = 0;
+            }
         }
         if (config.lightShafts != null) {
             // lightShafts is implemented as maxShadowLengthIterationCount > 0:
@@ -1370,14 +1381,19 @@ export class CloudRenderNode extends TempNode {
         let jitterDx = 0;
         let jitterDy = 0;
         if (this.m_temporalUpscale) {
-            // An N×N block cycles its own N×N Bayer pattern (one jittered
-            // sample per pixel of the block); full resolution (block 1)
-            // keeps the classic 4×4 TAA jitter across neighbouring pixels.
-            const jitterBlock = Math.max(this.m_resolutionScale, 4);
-            const frame = this._cloudResolveFrameCount % upscalePhaseCount(jitterBlock);
-            const [ox, oy] = bayerPhaseOffset(jitterBlock, frame);
-            jitterDx = ((ox - 0.5) / virtualWidth) * jitterBlock;
-            jitterDy = -((oy - 0.5) / virtualHeight) * jitterBlock;
+            // Put the frame's low-res sample at the centre of the pixel that
+            // displays it. A 2×2 block uses a 2×2 table (4-frame cycle); full
+            // resolution keeps the classic 4×4 sub-pixel TAA jitter. (A shared
+            // 4×4 table with a block-sized scale used to break the 2×2 block:
+            // its displayed samples sat 0..1 px off their own centre.)
+            const jitter = cloudUpscaleJitter(
+                this.m_resolutionScale,
+                this._cloudResolveFrameCount,
+                virtualWidth,
+                virtualHeight
+            );
+            jitterDx = jitter[0];
+            jitterDy = jitter[1];
         }
         this.temporalJitter.value.set(jitterDx, jitterDy);
         this.cloudUniforms.temporalJitter.value.set(jitterDx, jitterDy);

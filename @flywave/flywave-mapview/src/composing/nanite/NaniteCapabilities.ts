@@ -1,5 +1,4 @@
 /* Copyright (C) 2025 flywave.gl contributors */
-// @ts-nocheck — TSL-typed node graph (same convention as ViewRenderManager)
 
 /**
  * Runtime capability probe for the Nanite renderer.
@@ -25,6 +24,19 @@ import type { WebGPURenderer } from "three/webgpu";
 
 export type VisibilityWriteMode = "vec2u64" | "native64" | "fallback32";
 
+/**
+ * 取 feature 能力所需的最小 WebGPU 结构面（浏览器的 GPUAdapter / GPUDevice 都满足）。
+ *
+ * 本仓没有依赖 `@webgpu/types`：`GPUAdapter` / `GPUDevice` / `GPUFeatureName` 在这里是
+ * **未声明的全局**。旧实现靠文件头的 `@ts-nocheck` 让 tsc 放过它们，但声明文件 emit
+ * 会把类型名原样写进 lib/*.d.ts，api-extractor 打包时报
+ * `Unable to follow symbol for "GPUAdapter"`（build-typings 挂掉）。
+ * 公开 API 一律用这个结构类型，别再把 WebGPU 全局写进导出签名。
+ */
+export interface NaniteGpuFeaturesLike {
+    features: { has(feature: string): boolean };
+}
+
 export interface NaniteCapabilities {
     /** Compute passes available (WebGPU backend). */
     compute: boolean;
@@ -47,18 +59,18 @@ const VEC2U_ATOMIC_FEATURES = ["atomic-vec2u-min-max", "atomic_vec2u_min_max"];
 const NATIVE64_ATOMIC_FEATURES = ["atomic64", "shader-atomic-int64", "shader-int64-atomics"];
 
 interface DeviceAccessor {
-    backend?: { device?: GPUDevice };
+    backend?: { device?: NaniteGpuFeaturesLike };
 }
 
 /** 探测设备已启用的 feature；three r187 不会请求扩展 feature，需宿主建设备时请求。 */
-function atomicFeaturesOf(device: GPUDevice): { vec2u: string[]; native64: string[] } {
+function atomicFeaturesOf(device: NaniteGpuFeaturesLike): { vec2u: string[]; native64: string[] } {
     const vec2u: string[] = [];
     const native64: string[] = [];
     for (const name of VEC2U_ATOMIC_FEATURES) {
-        if (device.features.has(name as GPUFeatureName)) vec2u.push(name);
+        if (device.features.has(name)) vec2u.push(name);
     }
     for (const name of NATIVE64_ATOMIC_FEATURES) {
-        if (device.features.has(name as GPUFeatureName)) native64.push(name);
+        if (device.features.has(name)) native64.push(name);
     }
     return { vec2u, native64 };
 }
@@ -98,12 +110,16 @@ export function detectNaniteCapabilities(renderer: WebGPURenderer): NaniteCapabi
  * three r187 的设备创建只请求它自己的 GPUFeatureName 常量表，不含
  * `atomic-vec2u-min-max`；需要 64 位可见性缓冲单次原子写的宿主应自建设备并
  * 把本函数的结果放进 `requiredFeatures`，再传给 WebGPURenderer 的 device 参数。
+ *
+ * 返回 feature 名（string）而不是 `GPUFeatureName[]`：本仓不依赖 `@webgpu/types`，
+ * 未声明的全局类型进导出签名会让 api-extractor 打包失败（见 NaniteGpuFeaturesLike）。
+ * 依赖了 @webgpu/types 的宿主自己收窄：`requiredFeatures: requiredNaniteFeatures(adapter) as GPUFeatureName[]`。
  */
-export function requiredNaniteFeatures(adapter: GPUAdapter | null): GPUFeatureName[] {
+export function requiredNaniteFeatures(adapter: NaniteGpuFeaturesLike | null): string[] {
     if (!adapter) return [];
-    const out: GPUFeatureName[] = [];
+    const out: string[] = [];
     for (const name of [...NATIVE64_ATOMIC_FEATURES, ...VEC2U_ATOMIC_FEATURES]) {
-        if (adapter.features.has(name as GPUFeatureName)) out.push(name as GPUFeatureName);
+        if (adapter.features.has(name)) out.push(name);
     }
     return out;
 }

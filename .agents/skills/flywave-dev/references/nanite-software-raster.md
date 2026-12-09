@@ -13,7 +13,11 @@
 
 `rasterizer="software"` 现在是**混合光栅**：最长投影边超过 `hardwareRasterEdgePx`
 （缺省 32px）或碰近裁剪面的三角形交给硬件（硬件路由段，批处理材质直接画进主 pass），
-其余进软件光栅 + resolve；`hardwareRasterEdgePx ≤ 0` 才是纯软件。
+其余进软件光栅 + resolve。`hardwareRasterEdgePx ≤ 0` = 关闭阈值判据（映射为 +∞），
+但软件光栅仍守住 UE `SetupTriangle` 的 64px 有效域：投影最长边 >63px 的簇仍走硬件
+（`NaniteCullingRules.effectiveMinPixelsPerEdgeHW`）。UE 默认 32px 时这条边界天然成立，
+源码里没有独立判据；把 `r.Nanite.MinPixelsPerEdgeHW` 调到超域（+∞）在 UE 才会裁 >64px
+三角形，本仓不再允许进入那个状态。
 
 ## 验收口径（2026-12-03 定案）
 
@@ -538,7 +542,15 @@ UE 顺序（NaniteCullRaster.cpp:7003-7084）：OCCLUSION_MAIN（上一帧 HZB�
   `v.hz`（上一帧 / 帧中金字塔读取器）、`v.prevUvpRows`（主遍 = 上一帧视图投影，后遍 = null）与
   `v.onOccluded`（记候选 / 丢弃）。
 - **帧中 HZB** = `NaniteSharedCutResources.hzbPost`，从光栅目标的 `depthWordAt(pixel)` 起算
-  （`setPostHzbSource` + `dispatchPostHzb`）；只含软件光栅深度（硬件段直画场景）。
+  （`setPostHzbSource` + `dispatchPostHzb`）；**同时并入场景深度**（`PostHzbSource.sceneDepth`，
+  UE `BuildHZBFurthest(SceneDepth, RasterizedDepth)` 的非 DepthOnly 分支，NaniteCullRaster.cpp:7040-7055）：
+  逐像素取"较近者"（任一方有近表面即算遮挡物）再按 furthest 金字塔取格内最远。
+  **本引擎割跑在场景 pass 之前**，SceneDepth 只能是上一帧那张纹理（与主遍 HZB 同源）；静态机位
+  与 UE 逐位一致，运动时上一帧表面在屏幕上错位只会让格子更近（抑制后遍找回），不会凭空多剔。
+  缺了这项时，盒子/建筑这类非 Nanite 遮挡物在"后遍重测"里永远不算遮挡 —— 主遍按它们剔掉的簇会被
+  后遍全部救回，端到端三角形数一点都不降（2026-12-09 实测：120m 盒插在相机与森林之间，
+  球面/平面都是 drawnTriangles 前后完全相同；补上场景深度后 −6.3%（球面）/ −79%（平面，
+  盒子正对视线时 193373→39927）。
 - **后遍**：`GpuCutPipeline.dispatchPost`（候选重测）→ `dispatchPostBinning`（第二套分箱缓冲
   `*PostAttr`，只给主遍计数之后的记录分箱：偏移取 `mainCountsAttr`）→ `NaniteSoftwareRaster.dispatchPost`
   （后遍组内核，惰性构建）+ 后遍硬件段（`hwDrawArgsPostAttr`）。
@@ -554,6 +566,61 @@ UE 顺序（NaniteCullRaster.cpp:7003-7084）：OCCLUSION_MAIN（上一帧 HZB�
 - 坑：后遍分箱线程号要加起始偏移、软件/硬件段按"后遍局部下标"判别再各加主遍段基数；惰性构建组内核前
   必须设 `m_groupIndex`；回读的硬件段记录是**缓冲序 = 发射序的逆序**（最后发射的在最前），取"主遍前
   N 条"要取末尾 N 条。
+
+### 光栅默认 = UE 混合（2026-12-08 实测切默认）
+
+`NaniteRenderer.rasterizer` 默认从 `"hardware"` 改为 `"software"`（= UE 的混合口径：
+`r.Nanite.MinPixelsPerEdgeHW=32`，小簇走软件光栅写 VisBuffer 再单次 resolve，大簇走硬件）。
+884×1237 近景森林（118 实例 / ~9600 簇）无 vsync 实测：**纯硬件 16.2ms vs 混合 11.5ms**；
+远机位（163 实例）4.8 vs 5.7ms（均 60fps 余量充足）。近景差距的根因：纯硬件是逐片元完整材质 +
+alpha 测试过绘制（隐藏森林后整帧只剩 4.7ms，即森林光栅 11.5ms）；UE 的 VisBuffer+resolve
+每像素只着色一次。切换后滚轮抖动帧时间 = 静止帧时间（16.6ms@60Hz，无掉帧）。`?mode=hw`
+仍可切回纯硬件；套件（软光栅+阴影模式）20/0。
+
+### 平面（mercator）投影模式 `?planar=1`（2026-12-09 打通）
+
+同一张 nanite-test 台架换平面投影：`createExampleMap({ projection: "mercator" })` + **必须换平面主题**
+`resources/tilezen_base.json`（globe 主题在 mercator 下同样不出底图）；锚点姿态 `upDir = (0,0,1)`
+（平面世界 Z 就是上，再按 ECEF 法向摆整片林会斜）；地理→锚点局部的换算一律走 `mapView.projection`
+（球面 = ECEF、平面 = mercator，同一段代码两种投影成立）；`?solo=1` 的 ECEF 相机矩阵在平面下无意义，已忽略。
+- **机位语义**：`tilt` 从天底起算，相机高度 = `distance·cos(tilt)`、水平位移 = `distance·sin(tilt)`。
+  球面默认机位（target 在锚点外 219m、distance 99m）在平面下相机只有 50m 高、俯角 30°，森林整个
+  在视锥外 → `visible:0` 是真实结果。平面默认机位单独一套：`target = 锚点, distance 260, tilt 55, heading -145`
+  （277/500 实例可见、2218 簇 / 193373 三角形，1280×720 16.7ms）。
+- **已验证**：割集/软光栅+resolve/SMAA/HZB 遮挡/卡车资产（3 实例，混合光栅 48 软 + 27 硬）全部正常；
+  遮挡 A/B（120m 盒插在相机与森林之间）2218→496 簇、193373→39927 三角形。
+- **阴影是引擎缺口，不是 Nanite 缺口**：`?shadows=1` 下 `shadowStats.views = 0`、场景无影 ——
+  `AtmosphereSystem.applyAtmosphereEnabled` 的 `effective = m_atmosphereEnabled && isSpherical` 在平面把
+  AtmosphereLight 的 `visible/castShadow` 关掉，CSM（`shadow.shadowNode`）从没被材质引用 → 级联灯
+  `csm.lights.length = 0`、阴影 pass 不跑。给主题里的 `sunLight` 手动 `castShadow = true` 后 Nanite
+  阴影立刻工作（views=1、500 投射实例），说明缺的是平面桥接 CSM/主题的接线。
+- **页内套件**：平面（HW 与 SW+阴影）都是 14 passed / 1 failed / 9 skipped；唯一失败是 `hzbPrevView`
+  的前置条件 "no record decides differently … cannot tell them apart"（伪造常量金字塔 + 1.5° 俯仰在
+  该平面机位下判定没有翻转，测试无法区分两种视图；与硬件/软光栅无关，`hzbExact` 精确对账通过）。
+
+### 割集主遍：UE 候选队列（2026-12-08，替换每实例 DFS）
+
+运动态掉帧的根因是割集主内核：旧实现每实例 `SEED_CAP=64` 个种子线程各自深度优先下探
+（线程私有 64 深栈），派发 = 实例数×64，节点访问是依赖型 storage 读 + 原子操作，延迟无法隐藏
+——884×1237、118 实例时 `m_mainKernel` 单核 **4.95–5.74ms**（HZB 建塔只有 0.35ms）。
+UE 的 `AddPass_NodeAndClusterCull`（NaniteCullRaster.cpp:4500-4625）是**候选驱动**的：实例剔除只产生
+候选根（`NaniteClusterCulling.usf:976 PersistentNodeAndClusterCull` 或逐层 `NodeCull_<level>` +
+`ClusterCull` 的间接派发，`QueueState` 里 NodeCount/ReadOffset/WriteOffset），一线程一候选节点。
+
+本仓已按“逐层间接派发”分支重写（`buildQueueNodeKernel/buildQueueSeedKernel/buildQueueArgsKernel`）：
+- 候选队列 = (instanceId, clusterIndex) 2×u32、双半区 ping-pong，容量 = 行数 × 簇数
+  （每个 (实例,簇) 经 atomicMax 认领后至多入队一次）；**层计数放在队列缓冲尾部**（`m_countsBase`），
+  不要单独开 buffer——节点内核 storage binding 已到设备上限 10，多一个就整帧
+  “Invalid ComputePipeline / 11 > 10”。
+- 流程：清计数 → 种子内核（一线程一实例把根认领入队）→ 每层 [参数内核（count→ceil(count/64) 的
+  间接派发参数，并清另一侧计数）→ 节点内核（`IndirectStorageBufferAttribute` 派发）]，
+  层数 = 资源最大簇 mip 级 + 1。间接派发属性要进 `declareBuffers()` 的
+  `createIndirectStorageAttribute` 列表（用途“谁先用谁定”）。
+- 实测：主遍 7 层合计 0.3–0.5ms（单层 0.02–0.39ms），运动态整帧 compute 5.96 → 1.11ms，
+  滚轮抖动帧时间 22.9 → 20.2ms（静止 16.6ms）。
+- **后遍（两遍遮挡）仍是旧 DFS**，但从根级候选起 DFS 需要更深的栈：`SUBSTACK` 64→128，
+  否则 `occlusionPost` 用例丢 52/8730 条（根候选单线程栈溢出）。改 SUBSTACK 时 counter 的
+  每行栈区（`SEED_CAP × SUBSTACK`）与 `m_postWave` 同步放大，容量刚好等于后遍线程数×SUBSTACK。
 
 ### HZB 判定（UE 原式）与视图槽（2026-12-05 下午落地——此前是自拟的"球投影正方形 + 1.02×/5cm 余量"）
 
@@ -575,7 +642,15 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
 5. **足迹**（`GetMinDepthFromHZB` 逐采样分支 :167-201）：所选级 x ∈ [x0, min(x0+3, x1)]、y 同理，全部纹素
    取最远表面；`visible ⟺ Rect.Depth >= MinDepth`。本仓金字塔存视轴距离 W（`BuildHZBFurthest` 的 furthest），
    同一投影下与设备深度单调对应：`visible ⟺ W_near <= max(W_footprint)`。无余量、无"投影过大不判"。
-   包围盒 = LOD 球外接立方体（保守包含 UE 的 `Cluster.BoxBounds`，本仓资产格式没有簇包围盒）。
+   **剔除包围体 = `Cluster.SphereBounds`（簇自身几何球，`resource.clusterSphere`）外接立方体**，保守包含
+   UE 的 `Cluster.BoxBounds`（本仓资产格式没有逐簇盒）。**不得用 `clusterLodBounds` 做剔除**：UE 里
+   `LODBounds` 对父簇 = 生成组的组球（`ClusterDAG.cpp:1592`），可覆盖整棵树，rect 恒 300px+，HZB 粗 mip
+   足迹必然混进背景 → 局部遮挡净剔除恒 0（实测 40m 盒 0 簇；修复后 60m 盒 8683→7094 簇 /
+   714846→573043 三角形）。`LODBounds` 只用于 LOD 误差与 `SmallEnoughToDraw` 的
+   `GetProjectedEdgeScales(Bounds.Sphere)`（`NaniteClusterCulling.usf:267/:297`，同样是 LODBounds）。
+   端到端复现：`nanite-test.html?pose=far&occluder=<边长米>`，`naniteTest.occluder.setVisible(false/true)`
+   做 A/B，`await naniteTest.cutReport()` 回读 `drawnClusters / drawnTriangles / occludedCandidates`；
+   `?nooccl=1` 是不做遮挡判定的对照组。
 
 - **金字塔**：最细一级 = **半分辨率 2×2 像素**（UE HZB mip 0，`Rect.HZBTexels >> 1`），之上逐级 ×2 到 1×1
   （2560×1440 = 12 级，2048² 阴影图 = 11 级）。**16px 基底在正射林地净剔除为 0**：格子越粗越容易混进一个

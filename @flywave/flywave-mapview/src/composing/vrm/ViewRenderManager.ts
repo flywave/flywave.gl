@@ -93,6 +93,7 @@ import {
 } from "./effects/colorGrading";
 import { colorGradingLut, ColorGradingLutController } from "./effects/colorGradingLUT";
 import { localExposure, type LocalExposureNode } from "./effects/localExposure";
+import { temporalSuperResolution, type TemporalSuperResolutionNode } from "./effects/tsr";
 import {
     type IDecalUniforms,
     createDecalUniforms,
@@ -243,6 +244,23 @@ export class ViewRenderManager implements IViewRenderManager {
             highlightThresholdStrength: 1,
             shadowThresholdStrength: 1
         },
+        tsr: {
+            quality: 3,
+            screenPercentage: 100,
+            historySampleCount: 16,
+            shadingRejectionMode: 1,
+            shadingRejectionSampleCount: 2,
+            shadingRejectionExposureOffset: 0,
+            velocityWeightClampingSampleCount: 4,
+            velocityWeightClampingPixelSpeed: 1,
+            reprojectionFieldAntiAliasPixelSpeed: 0.125,
+            resurrectionPersistentFrameCount: 2,
+            resurrectionPersistentFrameInterval: 31,
+            flickeringPeriod: 2,
+            flickeringFrameRateCap: 60,
+            flickeringAdjustToFrameRate: true,
+            flickeringMaxParallaxVelocity: 10
+        },
         outline: {
             enabled: false,
             thickness: 2,
@@ -254,7 +272,10 @@ export class ViewRenderManager implements IViewRenderManager {
         clouds: { enabled: false },
         heightFog: { enabled: false },
         localFogVolumes: { enabled: false },
-        antialiasing: "taa",
+        // SMAA is the default: it is the fastest of the temporal/AA modes on
+        // the measured hardware (43 fps vs TAA 33 / TSR 22 at 3456x2234) and
+        // has no temporal history to invalidate.  TSR stays opt-in.
+        antialiasing: "smaa",
         lensFlare: {
             enabled: true,
             // The glare (diffraction spikes), halo and ghosts are what makes a
@@ -525,6 +546,7 @@ export class ViewRenderManager implements IViewRenderManager {
      * settings are uniforms, so `applyUniformParams` retunes it in place.
      */
     private m_localExposureNode?: LocalExposureNode;
+    private m_tsrNode?: TemporalSuperResolutionNode;
     /** SSAO node of the CURRENT graph build (see config.ssao; recreated per rebuild). */
     private ssaoNode?: SSAONode;
     /**
@@ -917,7 +939,9 @@ export class ViewRenderManager implements IViewRenderManager {
         // determined by the camera transform — feed current/previous
         // view-projection matrices as FRAME-scoped uniforms instead
         // (`ensureCameraVelocity`), which measures exactly zero at rest.
-        if (taaEnabled) mrtEntries.velocity = this.ensureCameraVelocity();
+        if (taaEnabled || this.config.antialiasing === "tsr") {
+            mrtEntries.velocity = this.ensureCameraVelocity();
+        }
         if (bloomEnabled) mrtEntries.bloomIntensity = float(0);
         if (ssrEnabled) {
             // SSR reflectivity mask: default vec4(0) = NOT reflective (the
@@ -1008,6 +1032,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // own AA, so nothing is lost in that mode.
         const sceneSamples =
             this.config.antialiasing === "taa" ||
+            this.config.antialiasing === "tsr" ||
             ssrEnabled ||
             ssaoEnabled ||
             decalsEnabled ||
@@ -1019,6 +1044,13 @@ export class ViewRenderManager implements IViewRenderManager {
             Object.keys(mrtEntries).length > 1
                 ? pass(scene, camera, { samples: sceneSamples }).setMRT(mrt(mrtEntries))
                 : pass(scene, camera, { samples: sceneSamples });
+        // TSR renders the scene at `screenPercentage` (UE r.ScreenPercentage);
+        // the pass node scales its internal render target while every
+        // downstream consumer samples by UV.
+        if (this.config.antialiasing === "tsr") {
+            const scale = Math.min(1, Math.max(0.1, this.config.tsr.screenPercentage / 100));
+            this.passNode.setResolutionScale(scale);
+        }
 
         const colorNode = this.passNode.getTextureNode("output");
         const depthNode = this.passNode.getTextureNode("depth");
@@ -1060,6 +1092,30 @@ export class ViewRenderManager implements IViewRenderManager {
 
         let outputNode = colorNode;
 
+        // TSR: UE applies TSR to the linear HDR scene colour before bloom and
+        // tone mapping (PostProcessing.cpp: TAA/TSR upscale sits right after
+        // motion blur, before bloom).  The engine's chain applies atmosphere/
+        // fog/SSR as post-tonemap-ordered expressions, so TSR is inserted at
+        // the head (raw scene colour + depth + velocity) and the rest of the
+        // chain consumes its resolved output (documented in effects/tsr.ts).
+        if (this.config.antialiasing === "tsr" && !webglBackend) {
+            const velocityNode = this.passNode.getTextureNode("velocity");
+            this.m_tsrNode?.dispose();
+            this.m_tsrNode = temporalSuperResolution(colorNode, depthNode, velocityNode, camera);
+            this.m_tsrNode.setConfig(this.config.tsr);
+            // Materialise the resolved colour so downstream effects can tap it
+            // with TextureNode.sample() (SSR and friends require a texture
+            // node, exactly like `convertToTexture(finalNode)` for the TAA
+            // input).
+            outputNode = convertToTexture(this.m_tsrNode, {
+                name: "TSR [Output]",
+                updateBeforeType: NodeUpdateType.RENDER
+            });
+        } else if (this.m_tsrNode != null) {
+            this.m_tsrNode.dispose();
+            this.m_tsrNode = undefined;
+        }
+
         // SSR first in the chain (linear, pre-tonemap, pre-atmosphere): it
         // needs the raw lit scene + depth + reflectivity mask, and its
         // composite becomes the input the rest of the chain grades. Recreated
@@ -1068,7 +1124,7 @@ export class ViewRenderManager implements IViewRenderManager {
         if (ssrEnabled) {
             const ssrDataNode = this.passNode.getTextureNode("ssrData");
             this.ssrNode?.dispose();
-            this.ssrNode = ssr(colorNode, depthNode, ssrDataNode, camera);
+            this.ssrNode = ssr(outputNode, depthNode, ssrDataNode, camera);
             this.ssrNode.setConfig(this.config.ssr);
             outputNode = this.ssrNode;
         } else if (this.ssrNode != null) {
@@ -1350,7 +1406,7 @@ export class ViewRenderManager implements IViewRenderManager {
         if (bloomEnabled) {
             const bloomIntensityPass = this.passNode.getTextureNode("bloomIntensity");
             const bloomInput =
-                bloomIntensityPass != null ? colorNode.mul(bloomIntensityPass) : colorNode;
+                bloomIntensityPass != null ? outputNode.mul(bloomIntensityPass) : outputNode;
             // Keep the handle: strength/radius/threshold are uniforms, so
             // subsequent theme edits are applied in place by
             // `applyUniformParams` instead of rebuilding the graph.
@@ -1679,7 +1735,12 @@ export class ViewRenderManager implements IViewRenderManager {
         }
         this.renderSsaoIblTarget();
 
+        // TSR consumes the jittered scene pass: apply the frame's jitter and
+        // refresh the reprojection matrices right before the pipeline renders
+        // (the scene pass runs inside it), then restore the camera after.
+        this.m_tsrNode?.beginFrame(this.renderer);
         this.pipeline.render();
+        this.m_tsrNode?.endFrame();
 
         // The scene pass above is also the first shadow pass, which is what
         // creates the CSM cascade lights. If the graph was built before they
@@ -1931,6 +1992,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // are applied by its own updateBefore sizing).
         this.ssrNode?.setConfig(this.config.ssr);
         this.m_localExposureNode?.setConfig(this.config.localExposure);
+        this.m_tsrNode?.setConfig(this.config.tsr);
 
         if (this.ssaoNode != null) {
             this.ssaoNode.radius.value = this.config.ssao.radius;

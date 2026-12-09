@@ -5,11 +5,13 @@ import { assert } from "chai";
 import {
     boxCullFrustumOrtho,
     boxCullFrustumPerspective,
+    effectiveMinPixelsPerEdgeHW,
     getProjectedEdgeScaleMin,
     getScreenRect,
     hzbVisible,
     mipLevelForRect,
     mirrorClusterDecision,
+    NANITE_MAX_SOFTWARE_EDGE_PX,
     screenErrorRatio,
     smallEnoughToDraw,
     type MirrorView,
@@ -100,6 +102,36 @@ describe("NaniteCullingRules (UE GetProjectedEdgeScales / SmallEnoughToDraw / Bo
             const r = smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 1e6, forceHardwareRaster: true });
             assert.equal(r.useHardwareRaster, true);
             assert.equal(r.visible, true);
+        });
+    });
+
+    describe("effectiveMinPixelsPerEdgeHW (software raster's 64px validity bound, UE SetupTriangle MinPixel+63)", () => {
+        it("keeps every positive threshold inside the bound (UE default 32 unchanged)", () => {
+            assert.equal(NANITE_MAX_SOFTWARE_EDGE_PX, 63);
+            assert.equal(effectiveMinPixelsPerEdgeHW(32), 32);
+            assert.equal(effectiveMinPixelsPerEdgeHW(1), 1);
+            assert.equal(effectiveMinPixelsPerEdgeHW(63), 63);
+        });
+
+        it("clamps out-of-domain thresholds instead of letting the software raster crop >64px triangles", () => {
+            assert.equal(effectiveMinPixelsPerEdgeHW(64), 63);
+            assert.equal(effectiveMinPixelsPerEdgeHW(1000), 63);
+            // 台架"不按阈值路由"（≤0 映射为 +∞）同样落在 63：大簇仍交硬件
+            assert.equal(effectiveMinPixelsPerEdgeHW(0), 63);
+            assert.equal(effectiveMinPixelsPerEdgeHW(-1), 63);
+            assert.equal(effectiveMinPixelsPerEdgeHW(Number.POSITIVE_INFINITY), 63);
+        });
+
+        it("routes clusters whose projected longest edge exceeds 63px to hardware even at the +∞ bench setting", () => {
+            const k = 1000; // ViewToPixels
+            const threshold = effectiveMinPixelsPerEdgeHW(0); // 63
+            const lodScaleHW = k / threshold;
+            const input = { lodError: 0.5, edgeLength: 1, uniformScale: 1, maxScale: 1, lodScale: 1000, lodScaleHW };
+            // 投影边长 = edgeLength · k / pes：62.9px → 软件；63.1px → 硬件
+            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 62.9 }).useHardwareRaster, false);
+            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63.1 }).useHardwareRaster, true);
+            // 恰好 63px 走软件（判据是严格 >，与 UE SmallEnoughToDraw 的 "<" 同向）
+            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63 }).useHardwareRaster, false);
         });
     });
 

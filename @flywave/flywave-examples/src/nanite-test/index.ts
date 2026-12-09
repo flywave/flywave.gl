@@ -15,6 +15,7 @@ import {
     GeoCoordinates,
     NaniteLoader,
     setNaniteDebugFlags,
+    unpackVisibleClusterWords,
     type NaniteWpoDefinition
 } from "@flywave/flywave.gl";
 import {
@@ -141,10 +142,38 @@ async function main(): Promise<void> {
     const params = new URLSearchParams(window.location.search);
     // ?solo=1：单树标定台（机位写死；声明须在 createExampleMap 之前）
     const solo = params.get("solo") === "1";
+    // ?planar=1：平面（mercator）投影台架——同一套 Nanite 场景换平面投影，
+    // 检查割集/RTE/锚点/阴影/后处理在无曲率世界上是否出问题。
+    const planar = params.get("planar") === "1";
     // ?themenanite=1：验证 theme.nanite 接线（主题注入 err5/纯软/阈值64/bias3/遮挡关，
     // 页面自身的旋钮写入全部让位；系统就绪 1.5s 后再 patchTheme 把 err 改 7 —— 状态栏
     // 最终应显示 "err 7px · mode software · 阴影 LOD bias 3"，且 sharedCut.occlusionActive=false）
     const themenanite = params.get("themenanite") === "1";
+    // 抗锯齿模式（?aa=smaa|taa|none|tsr）。tsr 为 opt-in 实验特性（?tsrq=0..3
+    // 质量档默认 2、?tsrsp=10..100 场景渲染百分比默认 67）——本机实测任何档位都
+    // 比 SMAA 慢（见 references/postprocessing-vrm.md 的 TSR 价值判决），仅用于
+    // 观感对比，不参与默认配置。
+    const aaParam = params.get("aa");
+    const aaQuality = Number.parseInt(params.get("tsrq") ?? "", 10);
+    const aaScreen = Number.parseFloat(params.get("tsrsp") ?? "");
+    const aaPostEffects =
+        aaParam === "none"
+            ? { antialiasing: "none" as const }
+            : aaParam === "taa"
+              ? { antialiasing: "taa" as const }
+              : aaParam === "tsr"
+                ? {
+                      antialiasing: "tsr" as const,
+                      tsr: {
+                          quality: Number.isFinite(aaQuality)
+                              ? Math.min(3, Math.max(0, aaQuality))
+                              : 2,
+                          screenPercentage: Number.isFinite(aaScreen)
+                              ? Math.min(100, Math.max(10, aaScreen))
+                              : 67
+                      }
+                  }
+                : { antialiasing: "smaa" as const };
     /**
      * 用户人工摆定的冠内近景固定机位（2026-12-04，12m 冠层内部视角）：
      * 直接写死【相机世界矩阵】（列主序）——控件滚轮缩放在低帧下与引擎 lookAt
@@ -176,8 +205,11 @@ async function main(): Promise<void> {
     const { mapView, controls } = await createExampleMap(canvas, {
         // Globe-projected base map + atmosphere (same baseline as the other
         // 3D benches); the flat tilezen theme renders nothing on the globe.
+        // ?planar=1 换平面投影时必须换平面主题（globe 主题在 mercator 下同样
+        // 渲染不出底图；两者是配对的）。
+        projection: planar ? "mercator" : "globe",
         themeObject: {
-            extends: "resources/tilezen_base_globe.json",
+            extends: planar ? "resources/tilezen_base.json" : "resources/tilezen_base_globe.json",
             // 固定灯光：atmo=0 时大气太阳不存在，PBR 树模型会全黑
             // （同 data-occlusion-test 的固定台架灯光）
             lights: [
@@ -200,15 +232,8 @@ async function main(): Promise<void> {
             // 历史拉出鬼影），SMAA 无历史、无拖影，静态观感好。
             // antialiasing 由 ?aa= 切换，默认 smaa（无历史 = 无拖影）。taa 于
             // 2026-12-04 按用户裁定退出默认（拖影严重），仅 ?aa=taa 显式开启；
-            // ?aa=none 全关。
-            postEffects: {
-                antialiasing:
-                    params.get("aa") === "taa"
-                        ? "taa"
-                        : params.get("aa") === "none"
-                          ? "none"
-                          : "smaa",
-            },
+            // ?aa=none 全关；?aa=tsr 开 TSR（opt-in，见上面的 aaPostEffects）。
+            postEffects: aaPostEffects,
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
             // 开关会被这次重置抹掉）
@@ -227,6 +252,10 @@ async function main(): Promise<void> {
         },
         // 关闭原生 MSAA（配合上面的 SMAA）
         enableNativeWebglAntialias: false,
+        // 用户机位（52m 级近景）对应 zoom ≈ 21.46，引擎默认 maxZoomLevel = 20 会把
+        // zoomLevel 钳在 20——保存/还原视角时用 zoomLevel 会退到 117m。按 design-core
+        // 的保存口径（target + zoomLevel + tilt + heading 一次 lookAt 还原）必须放开上限。
+        maxZoomLevel: 24,
         lookAt: solo
             ? {
                   // 单树标定机位（用户人工摆定，引擎态写死）
@@ -235,49 +264,63 @@ async function main(): Promise<void> {
                   tilt: 60.13346745224822,
                   heading: 155.1179671034464
               }
-            : {
-                  // 用户 2026-12-04 摆定并裁定的基准机位（正射俯视：相机高 306.25m、
-                  // heading 175.576°）——写死为默认机位，热重载/刷新后原样恢复，不再
-                  // 要求用户重摆。数值由钉住的相机矩阵反推（target 取地面点，
-                  // distance 306.2459m 对应引擎态 zoom 19.9476），矩阵偏差 < 1e-3。
-                  target: { lat: 37.39997834399809, lng: 123.79982434119637, alt: 0 },
-                  zoomLevel: 19.94759881914659,
-                  tilt: 0,
-                  heading: 175.57598042150448
-              }
+            : planar
+              ? {
+                    // 平面（mercator）默认机位：直接框住锚点森林。球面那套默认机位
+                    // （target 在锚点外 219m、distance 99m）在平面语义下相机高度只有
+                    // 99·cos59.8°≈50m、视线俯角 30°，森林整个落在视锥外 → 割集
+                    // visible=0。同一个 lookAt 状态在球面/平面得到的世界机位不同
+                    // （球面 tilt 在目标切空间度量），平面模式需要自己的目标点。
+                    target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
+                    distance: 260,
+                    tilt: 55,
+                    heading: -145
+                }
+              : params.get("pose") === "far"
+                ? {
+                      // `?pose=far`：306m 正射机位，供远近两档对照（保持原值）。
+                      target: { lat: 37.39997834399809, lng: 123.79982434119637, alt: 0 },
+                      zoomLevel: 19.94759881914659,
+                      tilt: 0,
+                      heading: 175.57598042150448
+                  }
+                : {
+                      // 用户当前机位（50m / Tilt 59.8° / Hdg −145.1°）。
+                      // 读取口径同 flywave-map-viewer useCameraState / design-core
+                      // getVisualizationConfig：target = mapView.target（lng/lat/alt）+ zoomLevel/tilt/heading
+                      // + distance = mapView.targetDistance；
+                      // 还原口径同 design-core _applyMapViewConfig：一次 lookAt({ target, distance, tilt, heading })。
+                      //
+                      // 本场景视线中心常命中树冠（本次 target alt=13.14），lookAt 会把非地面 target
+                      // **垂直投影到地面**再按 distance 放相机（实测机位下沉 14m）。所以默认值存的是
+                      // 视线与椭球面的地面交点（alt=0）+ 相机到该点的 distance；distance 优先于
+                      // zoomLevel（lookAtImpl 中 params.zoomLevel 存在时会覆盖 distance），故不写 zoomLevel。
+                      target: { lat: 37.39933003854496, lng: 123.80152738600984, alt: 0 },
+                      distance: 99.08335521702307,
+                      tilt: 59.77064910650686,
+                      heading: -145.12389964235211
+                  }
     });
     logExampleInfo("nanite-test", mapView);
 
-    // 非 solo 默认机位 = 用户 2026-12-04 亲定的基准视角（82.6m 俯视、heading −117.24°、
-    // zoom 20）：直接写死相机世界矩阵，任何重载/热更新后原样恢复。引擎 lookAt 态在这台引擎
-    // 上有漂移，复现不了该位姿，故以矩阵为准；nanite 割集/剔除跟随渲染相机（RTE copy），
-    // matrixAutoUpdate 保持 true（false 会被 RTE copy 继承而卡住剔除）。
-    // `?pose=far` = 上午的 306m 正射机位（上面的 lookAt 参数），供远近两档对照。
-    if (!solo && params.get("pose") !== "far") {
-        // 用户指定默认机位（2026-12-07 亲定：32m / Tilt 25.3° / Hdng −118.0°，双盒影子实验位）
-        const USER_VIEW_MATRIX = [
-            0.6799163033607454, -0.19173274044218908, 0.7078244402991788, 0,
-            0.3232089534724023, 0.9447593713332326, -0.05455269885505718, 0,
-            -0.6582423281982993, 0.26585761808120834, 0.7043035981854322, 0,
-            -2822176.8585773865, 4215683.174166972, 3852834.013799585, 1
-        ];
-        const cam = mapView.camera;
-        cam.matrixAutoUpdate = true;
-        cam.matrix.fromArray(USER_VIEW_MATRIX);
-        cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
-        cam.updateMatrixWorld(true);
-    }
+    // 非 solo 默认机位由上面 createExampleMap 的 lookAt 一次性设定（design-core 口径：
+    // target + zoomLevel + tilt + heading 一次提交；不要再叠加世界矩阵覆盖——矩阵只改相机、
+    // 不改引擎的 lookAt 状态，页面加载后的状态过渡会把机位慢慢拉走）。
+    // `?pose=far` = 306m 正射机位（上面的 lookAt 参数），供远近两档对照。
 
     // ?solo=1：钉死用户标定的相机世界矩阵（不依赖 lookAt 状态机——低帧下
     // 控件/状态漂移会让 lookAt 参数复现不出该位姿）。矩阵钉死后禁矩阵自动
     // 更新并禁画布输入；引擎 RTE 相机每帧 copy 渲染相机 → 割集跟随。
-    if (solo && params.get("nopin") !== "1") {
+    if (solo && !planar && params.get("nopin") !== "1") {
         const cam = mapView.camera;
         cam.matrixAutoUpdate = false;
         cam.matrix.fromArray(SOLO_CAMERA_MATRIX);
         cam.matrix.decompose(cam.position, cam.quaternion, cam.scale);
         cam.updateMatrixWorld(true);
         mapView.renderer.domElement.style.pointerEvents = "none";
+    } else if (solo && planar) {
+        // SOLO_CAMERA_MATRIX 是 ECEF 世界的绝对位姿，平面投影下没有意义。
+        console.warn("[nanite-test] ?solo=1 与 ?planar=1 不兼容（ECEF 相机矩阵），已忽略钉死机位");
     }
 
     // three 渲染器自建 GPU device：把 uncapturederror 钩到真设备上（adapter 级
@@ -524,9 +567,13 @@ async function main(): Promise<void> {
 
     // One tangent frame at the anchor; instances live in its local Z-up space.
     const group = new Group() as unknown as MapAnchor;
-    const upDir = ellipsoidProjection
-        .projectPoint(new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt), new Vector3())
-        .normalize();
+    // 球面：锚点 ECEF 法向即“上”；平面（mercator）：世界 Z 轴本身就是上，
+    // 再按 ECEF 法向摆姿态会把整片林子和地面摆成斜的。
+    const upDir = planar
+        ? new Vector3(0, 0, 1)
+        : ellipsoidProjection
+              .projectPoint(new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt), new Vector3())
+              .normalize();
     group.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), upDir);
     group.anchor = new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt);
     mapView.mapAnchors.add(group);
@@ -557,6 +604,75 @@ async function main(): Promise<void> {
             red: box,
             blue: box2
         };
+    }
+
+    // ─── 遮挡剔除端到端台架（?occluder=<边长米>）─────────────────────────────
+    // 盒子固定放在“上一个机位”的地表点（用户指定坐标），不再取加载时相机视线交点——
+    // 否则每次改默认机位，盒子都会重新落在视野正中，掩盖机位变化、让人误以为默认视角没生效。
+    // 盒子是普通 three 网格：走原生场景 pass，写入 VRM 的深度纹理；下一帧起 HZB 把它
+    // 后面的 Nanite 簇判为遮挡 → 割集与实际绘制的三角形数应大幅下降。A/B 对照：
+    //   `await naniteTest.occluder.setVisible(false)`   盒隐藏（基线）
+    //   `await naniteTest.occluder.setVisible(true)`    盒显示（HZB 生效）
+    //   `await naniteTest.cutReport()`                  逐管线回读绘制簇/三角形数
+    //   `?nooccl=1`                                     遮挡判定整体关闭（证明下降来自 HZB）
+    let occluderHandle: {
+        mesh: Mesh;
+        setVisible(visible: boolean): Promise<void>;
+    } | null = null;
+    {
+        const occluderSide = Number.parseFloat(params.get("occluder") ?? "");
+        if (Number.isFinite(occluderSide) && occluderSide > 0) {
+            // 上一个机位（46m / Tilt 55.9° / Hdg −149.5°）的地表交点，锚点切空间
+            const OCCLUDER_AT = { lat: 37.39992807696924, lng: 123.80071414290721 };
+            // 地理→锚点局部换算走 mapView.projection（球面=ECEF，平面=mercator
+            // 世界坐标），同一段代码两种投影都成立。
+            const anchorEcef = mapView.projection.projectPoint(
+                new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt),
+                new Vector3()
+            );
+            const anchorInv = group.quaternion.clone().invert();
+            const ground = mapView.projection
+                .projectPoint(new GeoCoordinates(OCCLUDER_AT.lat, OCCLUDER_AT.lng, 0), new Vector3())
+                .sub(anchorEcef)
+                .applyQuaternion(anchorInv);
+            const box = new Mesh(
+                new BoxGeometry(occluderSide, occluderSide, occluderSide),
+                new MeshStandardNodeMaterial({ color: 0x9aa4b2, roughness: 0.85 })
+            );
+            box.name = "nanite-occluder";
+            box.castShadow = false;
+            box.receiveShadow = false;
+            box.position.set(ground.x, ground.y, occluderSide / 2);
+            group.add(box);
+            const nextFrames = (count: number): Promise<void> =>
+                new Promise(resolve => {
+                    let left = count;
+                    const step = (): void => {
+                        if (--left <= 0) resolve();
+                        else requestAnimationFrame(step);
+                    };
+                    requestAnimationFrame(step);
+                });
+            const occluderPipelines = (): Array<{ invalidateCut(): void }> => {
+                const backend = (
+                    mapView as unknown as {
+                        m_naniteSystem?: { m_backend?: { pipelines?: Array<{ invalidateCut(): void }> } };
+                    }
+                ).m_naniteSystem?.m_backend;
+                return backend?.pipelines ?? [];
+            };
+            occluderHandle = {
+                mesh: box,
+                setVisible: async (visible: boolean) => {
+                    box.visible = visible;
+                    // HZB 消费的是上一帧深度：先等新深度落地，再让静态相机下被
+                    // 视图指纹缓存的割重跑，最后等 HZB 与割各推进一帧。
+                    await nextFrames(2);
+                    for (const pipeline of occluderPipelines()) pipeline.invalidateCut();
+                    await nextFrames(2);
+                }
+            };
+        }
     }
 
     for (let i = 0; i < spawnCount; i++) {
@@ -698,6 +814,55 @@ async function main(): Promise<void> {
             }
         } catch (error) {
             console.error("source tree load failed", error);
+        }
+    }
+
+    // `?truck=1`：把 Nanite 卡车资产（/nanite/truck.nanite.json）放进同一场景，
+    // 摆在林外空地并把相机对准它们，用来直接看卡车模型的渲染效果。
+    // 位置按锚点切空间换算（与遮挡盒同一套换算），实例 z 抬到资产包围盒底面贴地。
+    // `?truck=1&pose=` 指定的默认机位会被卡车展示视角覆盖（只影响本模式）。
+    if (params.get("truck") === "1") {
+        try {
+            const truckAsset = await loader.load("/nanite/truck.nanite.json");
+            // 同遮挡盒：走 mapView.projection，球面/平面通用。
+            const anchorEcef = mapView.projection.projectPoint(
+                new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt),
+                new Vector3()
+            );
+            const lift = -truckAsset.asset.meta.boundsMin[2];
+            // 展示视角：目标点 = 锚点局部 (0, -260)（森林半径 ~180m，林外空地）。
+            // 先摆好相机，再把三辆沿【相机右方向】排开、车身长轴对齐该方向，
+            // 从南侧正视卡车侧面（锚点局部 x/y 不是 ENU，不能直接按局部轴排）。
+            const targetLocal = new Vector3(0, -260, 0);
+            const targetEcef = targetLocal.clone().applyQuaternion(group.quaternion).add(anchorEcef);
+            const targetGeo = mapView.projection.unprojectPoint(targetEcef);
+            mapView.lookAt({
+                target: { lat: targetGeo.latitude, lng: targetGeo.longitude, alt: 0 },
+                distance: 190,
+                tilt: 45,
+                heading: 0
+            });
+            mapView.camera.updateMatrixWorld(true);
+            const rightLocal = new Vector3(1, 0, 0)
+                .applyQuaternion(mapView.camera.quaternion)
+                .applyQuaternion(group.quaternion.clone().invert());
+            const yaw = Math.atan2(rightLocal.y, rightLocal.x);
+            for (const offset of [-24, 0, 24]) {
+                const truck = truckAsset.instantiate();
+                truck.position.set(
+                    targetLocal.x + rightLocal.x * offset,
+                    targetLocal.y + rightLocal.y * offset,
+                    lift
+                );
+                truck.rotation.z = yaw;
+                truck.castShadow = params.get("shadows") === "1";
+                group.add(truck);
+            }
+            console.info(
+                `[nanite-test] truck asset loaded (3 instances) row @ local (0,-260), lift ${lift.toFixed(2)}m`
+            );
+        } catch (error) {
+            console.error("truck asset load failed", error);
         }
     }
 
@@ -1035,8 +1200,9 @@ async function main(): Promise<void> {
                     bluePos: new Vector3().setFromMatrixPosition(boxes.blue.matrixWorld).toArray(),
                     sunElev: sunDir.dot(camPos.clone().normalize()),
                     boxNdc: (() => {
+                        // Vector3.applyMatrix4 已做透视除法（返回 NDC），不存在 .w
                         const c = new Vector3().setFromMatrixPosition(boxes.red.matrixWorld).applyMatrix4(vp);
-                        return [c.x / (c.w || 1), c.y / (c.w || 1)];
+                        return [c.x, c.y];
                     })(),
                     tree0: treeCenters.length > 0 ? treeCenters[0].toArray() : null,
                     lights: lights.length
@@ -1276,14 +1442,13 @@ async function main(): Promise<void> {
     const abModeParam = params.get("mode");
     const abEdgeSteps = [0, 1, 2, 4, 8, 16, 32, 64];
     const abBlinkMs = Math.max(100, Number.parseFloat(params.get("ab") ?? "") || 700);
+    // 默认混合（UE 口径：小簇软件光栅 + VisBuffer resolve，大簇硬件）；?mode=hw 可切纯硬件。
     let abMode: AbRasterMode =
         abModeParam === "hw"
             ? "hardware"
-            : abModeParam === "hybrid" ||
-                abModeParam === "pure" ||
-                params.get("sw") === "1"
+            : abModeParam === "hybrid" || abModeParam === "pure" || params.get("sw") === "1"
               ? "software"
-              : "hardware";
+              : "software";
     /** 混合阈值（px）；0 = 纯软件。URL 未指定时首次接触系统后取系统当前值 */
     let abEdge = abModeParam === "pure" ? 0 : (hwEdge ?? Number.NaN);
     let abHybridEdge = Number.isFinite(abEdge) && abEdge > 0 ? abEdge : 8;
@@ -1726,9 +1891,117 @@ async function main(): Promise<void> {
         loader,
         tree,
         group,
-        wpo: { mode: wpoMode, amplitude: wpoAmp, disableDistance: wpoDist, offsetOf: wpoOffsetOf }
+        occluder: occluderHandle,
+        wpo: { mode: wpoMode, amplitude: wpoAmp, disableDistance: wpoDist, offsetOf: wpoOffsetOf },
+        // 与 flywave-map-viewer `useCameraState` / flywave-design-core
+        // `MapRenderEngine.getVisualizationConfig` + `_applyMapViewConfig` 同口径：
+        //   读 = { longitude, latitude, altitude } ← mapView.target，+ zoomLevel / tilt / heading，
+        //        再加 distance ← mapView.targetDistance（MapViewConfig.distance）；
+        //   还原 = 一次 lookAt({ target, distance, tilt, heading })（distance 优先，避免 zoom 限位）。
+        // 注意：target 若不在街面（如树冠 alt≠0），lookAt 会把它垂直投到地面再定位——要精确还原
+        // 请传视线与地面的交点 + 相机到该点的 distance（本页默认机位就是这么存的）。
+        // 控制台用法：JSON.stringify(naniteTest.cameraState()) / naniteTest.applyCameraState(saved)
+        cameraState: () => {
+            const target = mapView.target;
+            return {
+                longitude: target.longitude,
+                latitude: target.latitude,
+                altitude: target.altitude ?? 0,
+                zoomLevel: mapView.zoomLevel,
+                tilt: mapView.tilt,
+                heading: mapView.heading,
+                distance: mapView.targetDistance
+            };
+        },
+        applyCameraState: (state: {
+            longitude: number;
+            latitude: number;
+            altitude?: number;
+            zoomLevel?: number;
+            tilt: number;
+            heading: number;
+            distance?: number;
+        }): void => {
+            mapView.lookAt({
+                target: [state.longitude, state.latitude, state.altitude ?? 0],
+                // distance 优先：zoomLevel 存在时 lookAtImpl 会用它换算 distance，忽略 distance
+                ...(state.distance !== undefined
+                    ? { distance: state.distance }
+                    : { zoomLevel: state.zoomLevel }),
+                tilt: state.tilt,
+                heading: state.heading
+            });
+        }
     };
     Object.assign(window, { naniteTest });
+    // 遮挡剔除 A/B 的数字回读（?occluder= 台架配套）：
+    //   drawnClusters      本帧实际发射的簇数（counter[M]，UE QueueState.TotalClusters）
+    //   drawnTriangles     这些簇的真实三角形数（可见簇记录 → 资产每簇三角形数之和；
+    //                      硬件段按簇的 NumTriangles 计，不是 128 的绘制上界）
+    //   occludedCandidates 主遍被上一帧 HZB 判遮挡、进后遍重测的节点数（counter[M+4]）
+    //   occlusionActive    本视图遮挡判定是否启用
+    Object.assign(naniteTest, {
+        cutReport: async (): Promise<unknown[]> => {
+            const backend = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: {
+                            pipelines?: Array<{
+                                counterAttribute: StorageBufferAttribute;
+                                occlusionActive: boolean;
+                                resource: { clusterTriangles(cluster: number): number };
+                                readbackForTest(renderer: unknown): Promise<{
+                                    instances: number;
+                                    materialCount: number;
+                                    drawnClusters: number;
+                                    software: Uint32Array;
+                                    hardware: Uint32Array;
+                                }>;
+                            }>;
+                        };
+                    };
+                }
+            ).m_naniteSystem?.m_backend;
+            const pipelines = backend?.pipelines ?? [];
+            const renderer = mapView.renderer;
+            const read = (
+                renderer as unknown as {
+                    getArrayBufferAsync(attribute: StorageBufferAttribute): Promise<ArrayBuffer>;
+                }
+            ).getArrayBufferAsync.bind(renderer);
+            const report: unknown[] = [];
+            for (const pipeline of pipelines) {
+                const [readback, counterBuffer] = await Promise.all([
+                    pipeline.readbackForTest(renderer),
+                    read(pipeline.counterAttribute)
+                ]);
+                const counter = new Uint32Array(counterBuffer);
+                let triangles = 0;
+                let software = 0;
+                let hardware = 0;
+                const accumulate = (words: Uint32Array, isHardware: boolean): void => {
+                    for (let k = 0; k + 1 < words.length; k += 2) {
+                        const record = unpackVisibleClusterWords(words[k], words[k + 1]);
+                        triangles += pipeline.resource.clusterTriangles(record.clusterIndex);
+                        if (isHardware) hardware++;
+                        else software++;
+                    }
+                };
+                accumulate(readback.software, false);
+                accumulate(readback.hardware, true);
+                report.push({
+                    instances: readback.instances,
+                    drawnClusters: readback.drawnClusters,
+                    softwareClusters: software,
+                    hardwareClusters: hardware,
+                    drawnTriangles: triangles,
+                    occludedCandidates: counter[readback.materialCount + 4] ?? 0,
+                    occlusionActive: pipeline.occlusionActive
+                });
+            }
+            return report;
+        }
+    });
     // 调试 / 对拍：导出各级联阴影图（覆盖 + 深度分段，比较采样），见 shadow-debug.ts。
     // 用法：await naniteTest.dumpShadowMaps(size)；结果带 length 的 typed array，经 CDP 回传需先 Array.from。
     // 调试：像素中心剔除审计（见 hzb-debug.ts）。用法：await naniteTest.hzbAudit()

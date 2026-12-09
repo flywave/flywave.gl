@@ -572,6 +572,199 @@ pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有
 0.8/0.8 时 94% 像素变化（阴影抬升，亮部压缩）；仅高光 0.6/1.0 时只有
 1.3% 像素变化且全部变暗（亮的柱面/山脊）——空间选择性正确。
 
+## TSR（UE 5.8.4 时域超分：2026-12-07 移植 / 审核，2026-12-08 LDS 平铺重写）
+
+文件：`vrm/effects/tsr.ts`（`TemporalSuperResolutionNode`）+ `vrm/effects/tsr/`
+（`common` 数学库、`uniforms`、`dilate`、`reject`、`moire`、`tile`、`history`、
+`spatialAA`、`build`）。主题开关 `postEffects.antialiasing: "tsr"`
+（仅 WebGPU；`screenPercentage` < 100 时场景 pass 低分辨率、TSR 放大）。
+UE 参考全部在 `Engine/Shaders/Private/TemporalSuperResolution/` 与
+`TemporalSuperResolution.cpp`（3780 行）。
+
+**每帧 pass 顺序**（= `TemporalSuperResolution.cpp` 的 AddTSR 流程）：
+MeasureFlickeringLuma（flickering 开）→ ClearPrevTextures（atomic 计数清零）
+→（history 失效时）ResetTemporalA/B/C 清历史资源 → DilateVelocity
+（3×3 深度/速度膨胀、静止速度、FindClosestDepthOffset、双边 jacobian、
+深度边缘浏览、reprojection field 编码、moving mask）→ DecimateHistory
+（散点最近遮挡 atomic、Catmull 重投影 guide/moire、bitmask、hole-fill 向量）
+→ PrepareScene → Exposed → **moire 平铺链**（C2 / Stat / MedianMax / Final）
+→ **MeasureRejection 平铺链**（C2 共享 / StatA / StatB / Final）→ GuideUpdate
+（含 resurrection reprojection-field 覆写）→ SpatialAntiAliasing（AAQ 1/2）
+→ UpdateHistory（ping-pong 图集）→ ResolveHistory（仅当 history 分辨率 ≠ 输出）。
+q2 每帧 17 次 `compute`（旧分阶段实现 27 次）。
+
+**执行模型：UE 的 LDS 分阶段交换，不再是分阶段全局纹理**（`tsr/tile.ts`）：
+UE 的 `RejectShadingCS` 把每个 3×3 算子的**当前级**值写进 LDS
+（`Write1x3CenterToLDS` → `GroupMemoryBarrierWithGroupSync` →
+`AccessNeighborTexels3x1`），邻居半径恒为 1、链深不放大 halo。WebGPU 版用
+`workgroupArray` 复刻：16×16 workgroup（能量核 14×14）、每级一次 barrier、
+每级值只算一次。只有后续 pass 真正消费的阶段结果留在 VRAM：`c2iA/c2hA/
+c2iB/c2hB`、`energyA/deltaA/energyB/deltaB`、`rejA/rejB`、`mC2/mBlur/mStat/
+mMax + moireError`；其余中间量全在共享内存里。实测单像素全局流量从约
+4–5KB/帧降到几百 B/帧。
+
+- **workgroup 共享内存**：最宽核（InputC2）需要 32KiB。`MapView` 把适配器的
+  `maxComputeWorkgroupStorageSize`（≥16384 时）并入 requiredLimits；取不到
+  32768 的设备自动退到 10×10 tile（所有核 ≤16KiB，算子数学不变）。
+- **History 目前用 rgba16f 2D 图集竖向叠 FrameStorageCount 个 slice + 双图集
+  乒乓**。根因只有一条：**可写的 2D 数组纹理在 WebGPU 不存在**（Dawn 的
+  `textureStore` 只有 1d/2d/3d，原生 WGSL 实测），只能 2D 竖叠。
+  **格式不是限制**（2026-12-08 在 IAB/Metal 实测更正）：适配器
+  `texture-formats-tier1` + `rg11b10ufloat-renderable` 下，`rg11b10ufloat`、
+  `r16float`、`rg16float` 都可作 storage 且可双线性采样（实派发无 validation
+  error）。所以 UE 的 R11G11B10 历史（4B/texel）可以照搬，rgba16f 只是当前
+  实现的保守选择，尚未切换。
+- **图集上限**：`histH × F ≤ maxTextureDimension2D`。`MapView` 已把适配器的
+  `maxTextureDimension2D` 并入 requiredLimits（本机 16384 → Epic 200%×4 slice
+  的输出高度门槛 2048）。再往上要把 slice 排成 ⌈√F⌉ 列近方形网格
+  （未做；UV 映射从"V 偏移"换成二维 scale/offset）。
+- **时序资源必须先清零**：WebGPU storage texture 初值未定义（半浮点位型可能是
+  NaN），而 TSR 在首帧、以及 ring 里尚未写过的 slice 上会**先采样后写入**
+  （guide / moire 历史）。UE 靠 RHI 新分配 RT 的确定性内容规避。现在
+  `historyValid == false` 的帧先派发三个清零核（guide+reprojGuide+moire+
+  reprojMoire；四个 history 图集；aaOffset+rejection+decimateMask）。
+- 32 位编码负载（boundary/jacobian/hole-fill/AA offset）走 **rgba8 字节
+  打包** + 纯浮点 decode。**storage 纹理每 pass 上限不是 4**（2026-12-08 实测
+  更正）：设备默认 4 是从未申请导致的，适配器报 `maxStorageTexturesPerShaderStage
+  = 8`（同时 `maxComputeInvocationsPerWorkgroup=1024`、`subgroups`、
+  `shader-f16` 都在），在 MapView requiredLimits 里请求即可。UE 的
+  RejectShading 是 **一个 pass 7 个 UAV**，对齐后可以一次写完（guide/moire/
+  rejection/field vector/field jacobian/sceneColor/LDR luma/AA mask = 8）。
+  当前的 18 个 pass 是被这个"以为只有 4"的假设逼出来的分阶段。
+- ResolveHistory 用 UE `DIM_NYQUIST_WAVE_SIZE=0` 的参考路径（4×4
+  Mitchell-Netravali，B=C=1/3）。100% history 时 `hist==out`，与 UE 一样
+  **不派发 Resolve**（UpdateHistory 直接写 output）；只有 200% 才走 Resolve，
+  且必须读**本帧写入的目标图集**的 current slice。
+- 无镜头畸变 LUT、无单独 translucency（引擎颜色已是合成色，等价
+  BlackAlphaOneDummy）、无 alpha 通道、不生成输出 Mip1。
+- **ThinGeometry 编译关闭**：UE `r.TSR.ThinGeometryDetection` 默认 **0**
+  （只有 `r.Nanite.Foliage` 非 0 才自动开），且 coverage 生产走 GBuffer
+  着色范围，本引擎无对应物；与 UE 在 `DIM_THIN_GEOMETRY_DETECTION=0`
+  下绑定 black dummy 的行为一致。相关 uniform 保留但恒为 0。
+
+**质量档**（`sg.AntiAliasingQuality`，BaseScalability.ini 原文）：
+
+| quality | history% | UpdateQuality | Flickering | RejectionAA | ReprojectionField | Resurrection |
+|---|---|---|---|---|---|---|
+| 0 | 100 | 0 | 0 | 0 | 0 | 0 |
+| 1 | 100 | 1 | 0 | 1 | 0 | 1 |
+| 2 | 100 | 2 | 1 | 1 | 1 | 1 |
+| 3 (默认) | 200 | 3 | 1 | 2 | 1 | 1 |
+
+配置链：`ITSRConfig` 中这 6 项是**可选**的——MapRenderingManager / VRM /
+MapView 默认值都不写它们，由 `TemporalSuperResolutionNode.setConfig` 按
+`quality` 套 profile；主题显式给值则覆盖（lab 的 quality 滑杆会先套
+`TSR_QUALITY_PROFILES` 再允许单项微调）。不要把六项写回默认值，否则
+quality 永远不生效。
+
+**实机验证**（fx-post-effects-lab / IAB WebGPU / Metal，2026-12-08 重写后）：
+- q0/q1/q2/q3 全部编译并跑通：q1 起 `StatB`，q2 起四个 moire 核，q3
+  hist=2560×1440 并派发 `ResolveA/ResolveB`；输出纹理无 NaN、无 Inf。
+- 逐级回读（正确按纹理类型取 4/8/16 B/texel）：exInput/c2/energy/rejA/rejB/
+  mC2/mBlur/mStat/mMax/rejection/decimateMask 全部有限；运动 80 帧后
+  rejA ∈ [0,1] 且有 4% 以上像素 <0.9，rejB 同样有效；decimateMask 字节在
+  运动中非零（0x10 resurrection-offscreen 位）。
+- 25% 上采样（320×180 → 1280×720）视觉正确，无 16px tile 接缝。
+
+**开销实测（2026-12-08，GPU 硬件时间戳；此前的差分法数字作废）**：
+测法：`renderer.backend.trackTimestamp = true` → 每帧后
+`renderer.resolveTimestampsAsync('compute')`，读
+`backend.timestampQueryPool.compute.timestamps`（uid=`c:…:<nodeId>:f<frame>`），
+按 node id 映射回 `node.kernels` 的 key。这是纯 GPU 时间，不含 CPU 提交。
+
+1440p（2560×1440，q2@100，三次一致）：**TSR 合计 45.0–54.0ms（中位 45.6）**，
+逐 kernel：StatA 5.7、StatB 5.0–5.9、Final 3.5–4.6、Decimate 3.0–4.4、
+Update 3.4–4.4、Dilate 2.8、moireFinal 2.4、moireStat 2.2、C2A 2.2、
+C2B 2.3、moireC2 1.8、Exposed 1.8、Guide 1.6、Luma 1.6–2.7、Prepare 0.8、
+moireMedianMax 0.7、Clear 0.6、SpatialAA 0.6。
+q0 = 24.0–24.7ms，q1 = 35.3–38.7ms，q2 = 45.0–54.0ms →
+**resurrection+AA ≈ +13ms，moire ≈ +8.4ms**。场景+后处理只有约 4ms
+（45.6+4≈50ms ↔ 实测 20fps，自洽）。
+720p（1280×720）q2 合计 **11.3–12.3ms**，场景约 4ms → 60fps 封顶；各 kernel
+0.2–1.3ms，最大 StatA/StatB 各 1.25ms。
+
+**UE 的真实执行模型（`TSRConvolutionNetworkPass.ush`/`LaneVectorization.ush` 实证）**：
+- 32×32 tile；wave=32 时 `LANE_STRIDE_X=1`、`LANE_STRIDE_Y=2`（fp16 平台 4），
+  `LANE_COUNT_X=32`、`WAVE_COUNT_Y=16` → **512 线程/workgroup、每 lane 2 像素**；
+- 3×3 邻居交换走 **wave shuffle**（`AccessNeighborTexels3x1/1x3`，WAVE_COUNT_X==1 时
+  全用 `WaveAccessNeighborElement`），LDS 只用于 VGPR despill（fp16 8KB）；
+- `TileOverscan` 由 C++ 传入（本地稀疏检出无 C++）；按 RejectShading 的依赖半径
+  （final 对 C2 半径 4、C2 对输入半径 2）可推出 overscan 至少 6，即 32×32 tile 里
+  只有 20×20 是有效输出；我们目前的“全局纹理读”等价于 overscan=∞，所以正确但慢。
+- 结论：**性能差距是执行模型未 port**，不是 UE 不快，也不是 WebGPU 做不到
+  （1024 线程、subgroups、8 UAV、r11b10 均已实测可用）。
+
+**与 UE 的未对齐项（都带实测代价）**：
+1. **pass 数 18 vs 7**：UE 的 RejectShading 一个 pass（7 UAV，含 moire/两条链/
+   guide/field）在 LDS 数组模型下放不下——依赖半径逐级放大（final←median r1←
+   energy r2←blur/tv r3←c2 r3←inner r4←input r5），T=8 需 ≈63.5KB、T=4 仍
+   ≈32.8KB。UE 靠 lane-vector 寄存器交换 + overscan，不是 LDS 数组。
+2. **resurrection B 链无条件计算**：C2B 2.3 + StatB 5.9 ≈ 8.2ms@1440p；UE 用
+   `IsWorthMeasuringRejectionOfResurrectedFrame` 按 tile 条件跳过。
+3. **moire 链 4 个 pass** ≈ 8.3ms；UE 在 RejectShading 内联。
+4. **StatA/StatB/Final 分开**（合计 15.7ms@1440p）：energy/delta/rej 中间纹理
+   的写读往返；UE 一个 pass 内完成。合并实验（4 输出）实测 18–19fps vs 19.6–19.9，
+   无收益且掩码编码回归，已回退。
+5. **历史/guide 是 rgba16f（8B）**，UE 是 R11G11B10（4B）：Decimate 4.3、
+   Update 4.1、Guide 1.6 里有约一半是多余带宽；适配器实测 rg11b10ufloat 可写可
+   过滤，切换还差 UE 的 quantization-error 常量（C++ 不在稀疏检出）。
+6. **1 像素/线程**，UE 每线程 4 像素 + wave 交换：所有 pass 的 ALU/LDS 效率差。
+7. **Dilate 实现不同**（我们 atomic+closest-occluder；UE tile/velocity 5 UAV 路径）。
+
+**移植/审核硬坑（全部踩过，改前先看）**：
+- **TSL 没有 shader 级 `return`**：`If(cond, () => { return; })` 只是从 JS 回调返回，
+  生成的 WGSL 是**空 if 块**，后续计算照常全量执行（实测捕获 WGSL 证实）。要“跳过”
+  必须把每个阶段包进 `If(uniformGate)`、`workgroupBarrier` 留在分支外；或重构成条件
+  表达式。这一条曾让 UE 的 B 链条件执行完全失效（flag=0 仍满额跑 C2B/StatB）。
+- **AA mask 的归属**：UE 在 RejectShading 里算 `ShouldSpatialAntiAlias`
+  (`bAliasingIsVisible && (RejectionBlendFinal<0.25 || (isDisoccluded && !bResurrect))`)
+  并写 AntiAliasMask；SpatialAA 只消费 mask + LDR luma。我们把它写进 rejection.a 的
+  bit2（bit0=未遮挡、bit1=resurrect），SpatialAA 只读位不重算（省 18 次采样，0.52→0.33ms）。
+- **LDS 级交换的三条铁律**：①每个 workgroup 数组在读取前必须**整块写完**
+  （未写槽是未定义值；填充循环用 `localIndex + k·tile²` 跨步覆盖 side² 个
+  槽）；②`workgroupBarrier()` 之前**不能有 early return**；③tile 边缘的
+  halo 要用 clamp 后的世界坐标填充，下标映射（stage 坐标系差 1/2 像素）
+  逐级核对。
+- **同一 pass 不能既采样又写同一纹理**：清零核的边界必须来自 uniform，
+  用 `textureSize(目标纹理)` 会让整次派发被 WebGPU 校验静默丢弃（不报错、
+  写入全无）。
+- **回读探针必须按纹理真实字节宽度解码**：moire/reprojMoire/rejection 是
+  rgba8unorm（4 B/texel），f16 纹理是 8 B。把 u8 当 f16 解码会凭空造出
+  NaN 和 60000 级"垃圾值"，据此判定的"NaN bug"是假的。
+- **帧外 `renderer.compute()` 是静默空操作**（引擎既有陷阱）；验证内核写入
+  必须走 `updateBefore` 内的派发路径。
+- **JS 负数位掩码常量是 float 常量**：`x.bitAnd(~0xf)` 的 `u32()` 转换是
+  实现定义，Metal 上得 **0** → 整个深度被抹成 0 却不报错。必须写
+  `bitAnd(uint(0xfffffff0))`。
+- **i32 节点的 `>>` 是算术移位**：PCG 随机入口不 `.toUint()` 会让一半随机数
+  变负。任何 `shiftRight` 前确认左值是 uint。
+- **jitter 方向**：UE 的投影抖动让内容**右/下移 +J 像素**，TSR 用
+  `InputPPCo = UV×Size + J`；three 的 `setViewOffset(+off)` 让内容左/上移，
+  所以偏移要取负，否则历史重投影每帧偏 2×jitter（最大约 1 像素）。
+- `setTransform` 只能吃原始 `{sx,sy,bx,by}`：传 uniform 包装对象 `sx` 是
+  undefined → NaN（曾把整个 resurrection 重投影变成噪声）。
+- 每个输入分辨率纹理**必须**出现在 `ensureSizes` 的尺寸列表里（moire 历史
+  曾一直是 1×1，所有像素共享一个纹素）。
+- **moire 的 C2 通道序**：UE 是 `Concatenate(InputC2, InputLumaModification,
+  HistoryC2)`（TSRShadingAnalysis.ush:291）。旧分阶段实现写成
+  `(inputC2, historyC2, lumaMod)`，消费端却按 UE 序读 `.g`=lumaMod、
+  `.b`=history、`.b`=lumaMod（final），filtered history 与 luma 修正被互换。
+  平铺核已按 UE 序存储/读取（`.r` input、`.g` lumaMod、`.b` history）。
+- rejection 纹理 `.a` 是 UE 的 **2 位输出掩码**（bit0=未被遮挡，bit1=
+  resurrect），不是 decimate 掩码原字节；消费端按 UE 语义解码。
+- `vec2.add(scalar)` 会广播到两个分量（kernel 采样点 1 只该移 X）。
+- `loadTex` 用纹素中心 `texture()` 采样：换成 `textureLoad` 在 Apple GPU 上
+  反而慢 18%。
+- `MitchellNetravali` 的 `if (d < 1)` 是每像素值，不能写 JS 分支（Node 无
+  valueOf → 权重 0 → `0 * node` 变 NaN → WGSL 出现 `NaN` 字面量，Resolve
+  管线编译失败并卡死渲染线程）；必须 TSL `select`。
+- `t.movingMask` 这类参数在重排纹理预算时容易留成 undefined；moving mask
+  真源是 `dilateAux.b`。
+- 下游 `.sample()` 需要 `convertToTexture(tsrNode)`；setup 里必须
+  `outputTexture(this, tex)` 注册；嵌套 `convertToTexture` 的 before/after
+  回调不可靠 → 由 VRM 在 `pipeline.render()` 前后显式
+  `m_tsrNode.beginFrame(renderer)/endFrame()`。
+
 ## 坑清单（全部源码实证）
 
 - **TSL 嵌套循环只能用双参数形式 `Loop(n, m, ({ i, j }) => …)`**：单参数
@@ -602,7 +795,7 @@ pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有
 |---|---|
 | `examples/src/post-processing-effects/` | bloom 全家桶 + 选择性 bloom 对象 + inspector 的 PostProcessingGUI 调参面板 |
 | `examples/src/color-grading-lut/` | LUT 调色：10 预设热切换 + opacity；`?lut=off`/`?lut=neutral` 调试参数 |
-| `examples/src/fx-post-effects-lab/` | 全部 postEffects 联调台：SSR/SSAO/AA/锐化/AE/**Local Exposure**（网格局部曝光）逐项开关 + `__postLabDebug.mapView` 自动化钩子 |
+| `examples/src/fx-post-effects-lab/` | 全部 postEffects 联调台：SSR/SSAO/AA（none/taa/smaa/**tsr**）/锐化/AE/**Local Exposure**（网格局部曝光）逐项开关 + `__postLabDebug.mapView` 自动化钩子 |
 | `examples/src/cloud-mapview/` | AA 运行时切换、太阳时刻滑杆、toneMapping 时序处理（"VRM 可能还没建"） |
 | `examples/src/cloud-render/` | 脱离 MapView 的独立云渲染预览（验证云节点本身） |
 | `examples/src/3dtiles-terrain-overlay/` | 数据源级 translucentDepth（地下半透明） |
@@ -627,3 +820,24 @@ pass 会把天空再画一遍（深度写到远平面、无视觉影响，但有
 - **测量方法论**：rAF 间隔≠呈现帧率（Chrome Frame Rate 表为真值）；GPU
   执行时间用 rAF 内 `await device.queue.onSubmittedWorkDone()`；可按需
   `beginAnimation()` 维持连续渲染。
+- **TSR opt-in**：`antialiasing: "tsr"` 仅 WebGPU；WebGL 回退时 VRM 会
+  dispose TSR 节点并走原链路。TSR 自带时域累积，吃掉抖动/闪烁，适合静态
+  或慢速相机；地图快速旋转时 `quality` profile 会降 history 权重（见上节）。
+
+## TSR lane-vector port pitfalls (2026-12-08, all verified on device)
+
+- **Lazy LDS reads alias**: `workgroupArray.element(i)` is a *lazy* node evaluated where it is used.
+  With one shared exchange buffer, a later stage's write silently replaces an earlier stage's
+  neighbour read (every level ends up seeing the last field). Fix: `.toVar()` every LDS read at the
+  exchange (`exchangeVertical`, `ldsAt`). Symptom: chain output ~0.5× input; CPU parity fails everywhere.
+- **StorageTexture resize does not invalidate bind groups**: `dispose()` + `image.width/height` change
+  is not enough; previously-created compute bind groups keep sampling the old GPUTexture. Fix:
+  `tex.needsUpdate = true` after the size change (version bump -> updateTexture -> generation -> rebuild).
+  Detect: after a canvas resize, kernel reads differ from a `copyTextureToBuffer` readback of the same texture.
+- **`subgroupShuffle` operand typing**: TSL infers the result type from the shorter of (value, id).
+  `subgroupShuffle(float, uint)` is typed `int`, so the float is numerically converted (`i32(...)`) and
+  every value < 1 truncates to 0. Fix: shuffle the raw bits — `bitcast(subgroupShuffle(bitcast(v,'uint'), id), 'float')`, id as uint.
+- **Readback decode**: `DataView.getUint16(off)` defaults to **big-endian**; f16 readbacks must pass `true`.
+  Wrong endianness looks like plausible tiny floats (0x4700 -> 0x0047 = 5e-6), not an obvious error.
+- **Bundle staleness**: after editing, wait for webpack to finish before driving the page (a syntax error in
+  one edit leaves the dev server serving the previous bundle and every measurement is meaningless).
