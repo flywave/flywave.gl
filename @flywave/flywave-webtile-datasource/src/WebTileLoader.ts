@@ -67,6 +67,14 @@ export class WebTileLoader extends BaseTileLoader {
                         .isRenderTargetTexture
                 ) {
                     texture.flipY = false;
+                    // Raster web tiles are sRGB-encoded color images
+                    // (JPEG/PNG). Without this flag three samples them as
+                    // linear data and the ground plane renders washed out
+                    // (mid-tones ~2.4x too bright against glTF content,
+                    // whose loader tags sRGB). Render-target textures
+                    // (vector tiles) already hold the renderer's
+                    // working-space colors and keep their own colorSpace.
+                    texture.colorSpace = THREE.SRGBColorSpace;
                 }
                 // This is required because the WebTileDataSource uses the default setting of
                 // useGeometryLoader on the DataSource, so it has to clear the tile's objects

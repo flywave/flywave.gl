@@ -49,9 +49,10 @@ const DEFAULTS = {
     shadows: true,
     clouds: "low" as "off" | "low" | "high",
     // Cloud raymarch runs at 1/N resolution and is upscaled back with temporal
-    // accumulation; 4 is the default, 1 renders full resolution. The finer the
+    // accumulation; 4 is the default, 8 renders 1/8 resolution (cheaper march,
+    // 64-frame convergence cycle), 1 renders full resolution. The finer the
     // softer the speckle (measured grain 4.8 → 1.3), the higher the cost.
-    cloudResolution: "4" as "1" | "2" | "4",
+    cloudResolution: "4" as "1" | "2" | "4" | "8",
     // Samples the high-frequency shape-detail texture that carves the fine
     // "cauliflower" structure into the cloud surfaces. Off reads much softer
     // (user's pick on the live scene, 2026-11-30): the layers'
@@ -211,11 +212,11 @@ function setupGui(mapView: MapView): void {
     // upscaled; the speckle in the clouds is the upscale. 1 = full resolution,
     // softest clouds, noticeably more GPU time. Switching recompiles the cloud
     // shader once (a short hitch).
-    sun.add(state, "cloudResolution", ["4", "2", "1"])
+    sun.add(state, "cloudResolution", ["8", "4", "2", "1"])
         .name("clouds resolution")
         .onChange(value => {
             patchAtmosphere(mapView, {
-                clouds: { resolutionScale: Number(value) as 1 | 2 | 4 }
+                clouds: { resolutionScale: Number(value) as 1 | 2 | 4 | 8 }
             });
         });
     // Shape structure, not speckle: this toggles the detail texture that gives

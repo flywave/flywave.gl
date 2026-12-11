@@ -1,19 +1,22 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 /**
- * flywave-nanite CLI：build / verify / stats / crack（Node 环境）。
+ * flywave-nanite CLI：build / pack / verify / stats / crack（Node 环境）。
  *
  *   build  <in.glb> <outDir> [--name x] [--up-axis y|z] [--max-tris N] [--max-verts N]
  *     --up-axis = 源 GLB 的上方向（glTF 规范缺省 y）；资源坐标恒为引擎坐标系（Z-up）
- *   verify <resource.json>   六项数值验收（Phase A 门槛）：
+ *     输出唯一格式 = v4 单文件 `<name>.nanite`（header + TOC，贴图恒内嵌）
+ *   pack   <resource.json> <out.nanite>
+ *     把旧的 v3 多文件资源迁移成 v4 单文件（不重跑简化、不需要 GLB；唯一的 v3 读取入口）
+ *   verify <resource.nanite>   六项数值验收（Phase A 门槛）：
  *     1. 可达链完整：每个非根簇必须出现在其生成组的孩子表里
  *     2. 误差单调：child.lodError ≤ 生成组 parentLodError ≤ 更上层
  *     3. 簇形约束：三角/顶点数不超上限、索引槽位 < 顶点数
  *     4. 材质拓扑：同一顶点槽位只被一种材质的三角形引用
  *     5. LOD 数据：父簇的 LOD 球/误差 == 其生成组的（GPU 逐簇判定的前提）
  *     6. 包围球包含：子簇 LOD 球 ⊆ 消费者组 LOD 球（逐簇判定无需检查祖先链的前提）
- *   stats <resource.json>    打印层级/簇/字节统计
- *   crack  <resource.json> <source.glb> [--up-axis y|z]   混合层级割的水密性验收
+ *   stats <resource.nanite>    打印层级/簇/字节统计
+ *   crack  <resource.nanite> <source.glb> [--up-axis y|z]   混合层级割的水密性验收
  *     --up-axis 须与 build 时一致（源网格要转到与资源同一坐标系才能按位置比对开边）
  */
 
@@ -32,8 +35,9 @@ interface PngJsModule {
 }
 import { buildNaniteResource } from './build/nanite';
 import { setPixelCodec } from './build/dilate';
-import { NANITE_FORMAT, NANITE_FORMAT_VERSION, NANITE_FORMAT_VERSION_V2 } from './build/encode';
-import type { NaniteResourceMeta } from './build/encode';
+import { NANITE_FORMAT, NANITE_FORMAT_VERSION } from './build/encode';
+import type { EncodedResource, NaniteResourceMeta } from './build/encode';
+import { packNaniteContainer, readNaniteContainer } from './build/container';
 import type { SourceUpAxis } from './build/types';
 import { NaniteResource } from './runtime/resource';
 import { crackTest } from './runtime/crack';
@@ -125,7 +129,13 @@ function parseBuildArgs(args: string[]): BuildArgs {
         else if (a === '--up-axis') upAxis = parseUpAxis(args[++i]);
         else if (a === '--max-tris') maxTris = Number(args[++i]);
         else if (a === '--max-verts') maxVerts = Number(args[++i]);
-        else positional.push(a);
+        else if (a === '--container' || a === '--single-file') {
+            // 单文件已是唯一输出；保留旧参数以兼容现有脚本。
+        } else if (a === '--external-textures') {
+            throw new Error('松散文件格式已停止支持；贴图恒内嵌进单文件容器');
+        } else if (a === '--embed-textures') {
+            // 恒内嵌，兼容旧参数。
+        } else positional.push(a);
     }
     const [input, outDir] = positional;
     if (!input || !outDir) {
@@ -161,16 +171,13 @@ async function cmdBuild(args: string[]): Promise<number> {
         }
     );
     fs.mkdirSync(parsed.outDir, { recursive: true });
-    const binPath = path.join(parsed.outDir, `${name}.nanite.bin`);
-    const jsonPath = path.join(parsed.outDir, `${name}.nanite.json`);
-    fs.writeFileSync(binPath, result.bin);
-    fs.writeFileSync(jsonPath, JSON.stringify(result.meta));
-    for (const page of result.pages) {
-        fs.writeFileSync(path.join(parsed.outDir, page.file), page.bytes);
-    }
-    for (const tex of result.textures) {
-        fs.writeFileSync(path.join(parsed.outDir, tex.file), tex.bytes);
-    }
+    const containerPath = path.join(parsed.outDir, `${name}.nanite`);
+    const containerBytes = packNaniteContainer(result);
+    fs.writeFileSync(containerPath, containerBytes);
+    console.log(
+        `  单文件容器 ${containerPath} ${(containerBytes.byteLength / 1048576).toFixed(2)} MB` +
+            `（含 ${result.textures.length} 张贴图）`
+    );
     const sec = ((performance.now() - t0) / 1000).toFixed(1);
     const s = result.meta.stats;
     const pageBytes = result.meta.pages.reduce((sum, p) => sum + p.bytes, 0);
@@ -191,37 +198,88 @@ async function cmdBuild(args: string[]): Promise<number> {
     return 0;
 }
 
-function loadResource(jsonPath: string): {
+/**
+ * 把已有 v3 多文件资源重打包成 v4 单文件容器——不重跑 C++ 简化、不需要源 GLB。
+ * 用于把现网资产直接转成一个可上传的文件。
+ */
+function cmdPack(args: string[]): number {
+    const positional: string[] = [];
+    for (const a of args) {
+        if (a === '--external-textures') {
+            throw new Error('松散文件格式已停止支持；pack 恒把贴图内嵌进单文件容器');
+        }
+        if (a === '--embed-textures') continue;
+        positional.push(a);
+    }
+    const [resourcePath, outPath] = positional;
+    if (!resourcePath || !outPath) {
+        throw new Error('pack 需要 <resource.json> <out.nanite>');
+    }
+    const meta = JSON.parse(fs.readFileSync(resourcePath, 'utf8')) as NaniteResourceMeta;
+    if (meta.format !== NANITE_FORMAT || meta.version < NANITE_FORMAT_VERSION) {
+        throw new Error(`pack 只支持 v3+ 资源（收到 ${meta.format} v${meta.version}）`);
+    }
+    const binDefaultPath = resourcePath.replace(/\.json$/, '.bin');
+    const binPath = fs.existsSync(binDefaultPath)
+        ? binDefaultPath
+        : resourcePath.replace(/\.nanite\.json$/, '.nanite.bin');
+    const binBuf = fs.readFileSync(binPath);
+    const bin = new Uint8Array(binBuf.buffer, binBuf.byteOffset, binBuf.byteLength);
+    const dir = path.dirname(resourcePath);
+    const pages = meta.pages.map(page => {
+        const buf = fs.readFileSync(path.join(dir, page.file));
+        const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+        if (bytes.byteLength !== page.bytes) {
+            throw new Error(
+                `页 ${page.file} 实际 ${bytes.byteLength} B ≠ manifest ${page.bytes} B`
+            );
+        }
+        return { file: page.file, bytes };
+    });
+    const textures = meta.textures.map(texture => {
+        const buf = fs.readFileSync(path.join(dir, texture.file));
+        return {
+            file: texture.file,
+            mime: texture.mime,
+            bytes: new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+        };
+    });
+    const result: EncodedResource = { meta, bin, pages, textures };
+    const container = packNaniteContainer(result);
+    fs.mkdirSync(path.dirname(outPath), { recursive: true });
+    fs.writeFileSync(outPath, container);
+    const pageBytes = pages.reduce((sum, page) => sum + page.bytes.byteLength, 0);
+    const textureBytes = textures.reduce((sum, texture) => sum + texture.bytes.byteLength, 0);
+    console.log(
+        `pack ✓ ${path.basename(resourcePath)} → ${outPath} ` +
+            `(${(container.byteLength / 1048576).toFixed(2)} MB，` +
+            `结构 ${(bin.byteLength / 1048576).toFixed(2)} MB + ` +
+            `页 ${pages.length} 个 ${(pageBytes / 1048576).toFixed(2)} MB + ` +
+            `贴图 ${textures.length} 张 ${(textureBytes / 1048576).toFixed(2)} MB)`
+    );
+    return 0;
+}
+
+function loadResource(resourcePath: string): {
     meta: NaniteResourceMeta;
     bin: Uint8Array;
     resource: NaniteResource;
 } {
-    const meta = JSON.parse(fs.readFileSync(jsonPath, 'utf8')) as NaniteResourceMeta;
-    if (
-        meta.format !== NANITE_FORMAT ||
-        (meta.version !== NANITE_FORMAT_VERSION && meta.version !== NANITE_FORMAT_VERSION_V2)
-    ) {
+    if (!resourcePath.endsWith('.nanite')) {
         throw new Error(
-            `资源格式不符：${meta.format} v${meta.version}（期望 ${NANITE_FORMAT} v${NANITE_FORMAT_VERSION}）`
+            `松散文件格式（.nanite.json/.bin/pages）已停止支持：${resourcePath}；` +
+                `请先 flywave-nanite pack 成 .nanite`
         );
     }
-    const binDefaultPath = jsonPath.replace(/\.json$/, '.bin');
-    const binPath = fs.existsSync(binDefaultPath)
-        ? binDefaultPath
-        : jsonPath.replace(/\.nanite\.json$/, '.nanite.bin');
-    const buf = fs.readFileSync(binPath);
-    const bin = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const buf = fs.readFileSync(resourcePath);
+    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    const { meta, bin, pages } = readNaniteContainer(bytes);
+    if (meta.format !== NANITE_FORMAT) {
+        throw new Error(`资源格式不符：${meta.format}（期望 ${NANITE_FORMAT}）`);
+    }
     const resource = new NaniteResource(meta, bin);
-    // v3：读入全部顶点页（验收 = 全量语义；页解码顺序即页表顺序）
-    if (resource.isPaged) {
-        const dir = path.dirname(jsonPath);
-        for (let i = 0; i < meta.pages.length; i++) {
-            const pageBuf = fs.readFileSync(path.join(dir, meta.pages[i].file));
-            resource.decodePage(
-                i,
-                new Uint8Array(pageBuf.buffer, pageBuf.byteOffset, pageBuf.byteLength)
-            );
-        }
+    for (let i = 0; i < pages.length; i++) {
+        resource.decodePage(i, pages[i]);
     }
     return { meta, bin, resource };
 }
@@ -458,13 +516,14 @@ function cmdVerify(jsonPath: string, statsOnly: boolean): number {
 export async function cliMain(argv: string[]): Promise<number> {
     const [cmd, ...rest] = argv;
     if (cmd === 'build') return cmdBuild(rest);
+    if (cmd === 'pack') return cmdPack(rest);
     if (cmd === 'verify' || cmd === 'stats') {
-        if (!rest[0]) throw new Error(`${cmd} 需要 <resource.json>`);
+        if (!rest[0]) throw new Error(`${cmd} 需要 <resource.nanite>`);
         return cmdVerify(rest[0], cmd === 'stats');
     }
     if (cmd === 'crack') {
         if (!rest[0] || !rest[1]) {
-            throw new Error('crack 需要 <resource.json> <source.glb>');
+            throw new Error('crack 需要 <resource.nanite> <source.glb>');
         }
         let upAxis: SourceUpAxis | undefined;
         for (let i = 2; i < rest.length; i++) {
@@ -473,11 +532,13 @@ export async function cliMain(argv: string[]): Promise<number> {
         return cmdCrack(rest[0], rest[1], upAxis);
     }
     console.error(
-        '用法: flywave-nanite <build|verify|stats|crack> ...\n' +
+        '用法: flywave-nanite <build|pack|verify|stats|crack> ...\n' +
             '  build  <in.glb> <outDir> [--name x] [--up-axis y|z] [--max-tris N] [--max-verts N]\n' +
-            '  verify <resource.json>\n' +
-            '  stats  <resource.json>\n' +
-            '  crack  <resource.json> <source.glb> [--up-axis y|z]   混合层级割的水密性验收'
+            '         输出单文件 <name>.nanite（贴图恒内嵌；松散格式已停止支持）\n' +
+            '  pack   <resource.json> <out.nanite>   v3 松散资产迁移为单文件（唯一 v3 读取入口）\n' +
+            '  verify <resource.nanite>\n' +
+            '  stats  <resource.nanite>\n' +
+            '  crack  <resource.nanite> <source.glb> [--up-axis y|z]   混合层级割的水密性验收'
     );
     return 2;
 }
@@ -508,7 +569,10 @@ function cmdCrack(jsonPath: string, glbPath: string, upAxis?: SourceUpAxis): num
         const status = v.errors.length === 0 ? '✓' : '✗';
         console.log(
             `  ${status} 距离 ${v.distance}×半径：割 ${v.cutClusters} 簇 / ${v.triangles} tris` +
-                (v.errors.length ? `，${v.errors.length}+ 处裂缝` : '，水密')
+                (v.errors.length ? `，${v.errors.length}+ 处裂缝` : '，水密') +
+                (v.unanchored
+                    ? `，${v.unanchored} 个未锚定角点（简化内部位移，跳过锁校验）`
+                    : '')
         );
         for (const e of v.errors) console.error(`      ${e}`);
     }

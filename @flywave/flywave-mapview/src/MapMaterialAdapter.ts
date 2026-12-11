@@ -11,7 +11,7 @@ import { disableBlending, enableBlending, RawShaderMaterial } from "@flywave/fly
 import { SRGBColorSpace } from "three/webgpu";
 import * as THREE from "three/webgpu";
 
-import { evaluateColorProperty } from "./DecodedTileHelpers";
+import { evaluateColorProperty, isColorTextureProperty } from "./DecodedTileHelpers";
 import { type MapView } from "./MapView";
 
 /**
@@ -254,6 +254,11 @@ export class MapMaterialAdapter {
         }
 
         if (newTexture) {
+            // Dynamic color maps (albedo/emission) are sRGB-encoded images;
+            // data maps (normal, roughness, ...) keep the working space.
+            if (isColorTextureProperty(propName)) {
+                newTexture.colorSpace = SRGBColorSpace;
+            }
             newTexture.wrapS = oldTexture.wrapS;
             newTexture.wrapT = oldTexture.wrapT;
             newTexture.magFilter = oldTexture.magFilter;

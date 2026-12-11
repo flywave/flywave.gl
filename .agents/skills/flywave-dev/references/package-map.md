@@ -69,7 +69,7 @@
 
 | 包 | 能力 | 详见 |
 |---|---|---|
-| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体；`composing/nanite/` 是 Nanite 运行时（`NaniteLoader` 资源加载 → `NaniteMesh` 场景对象；`NaniteSystem` 场景级总管理 + 页调度；`NaniteRenderer` GPU 割/间接绘制；`NaniteCapabilities` 原子能力探测） | `api-surface.md`（API 面）、`architecture.md`（因果链） |
+| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体；`composing/nanite/` 是 Nanite 运行时（`NaniteLoader` 资源加载 → `NaniteMesh` 场景对象；`NaniteContainer` v4 单文件 `.nanite` 的 HTTP Range 读取；`NaniteSystem` 场景级总管理 + 页调度；`NaniteRenderer` GPU 割/间接绘制；`NaniteCapabilities` 原子能力探测） | `api-surface.md`（API 面）、`architecture.md`（因果链） |
 
 ## 中间层（数据源 / 控件 / 模型）
 

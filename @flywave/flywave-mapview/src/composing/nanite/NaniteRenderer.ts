@@ -176,7 +176,7 @@ interface RendererWithBufferSize {
 }
 
 /** three 渲染目标（阴影 pass 的当前目标 = 阴影图；NaniteEmitShadow 的 DestRect 尺寸） */
-interface RenderTargetSize {
+export interface RenderTargetSize {
     width: number;
     height: number;
     depthTexture?: Texture | null;
@@ -465,7 +465,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 阴影视图割集 / 深度缓冲 / 阴影图用——帧内各阴影视图依次复用同一批阴影视图割管线，
      * 帧末它们的回读结果就对应这最后一个视图。
      */
-    lastShadowView: ShadowViewRecord | null = null;
+    lastShadowView: NaniteShadowViewRecord | null = null;
     /**
      * 两遍遮挡的后遍阶段协调（UE 主 pass → BuildHZBFurthest → OCCLUSION_POST → PostPassBinning →
      * 后遍光栅，NaniteCullRaster.cpp:7003-7084）：本帧会派发主遍光栅的光栅器、尚未完成主遍派发的
@@ -575,6 +575,15 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (params.speed !== undefined) {
             this.m_windSpeed = params.speed;
         }
+    }
+
+    /** 当前全局风状态（面板回读；与 setWind 输入同口径，缺省 = 关风） */
+    get wind(): { directionDeg: number; strength: number; speed: number } {
+        return {
+            directionDeg: this.m_windDirectionDeg,
+            strength: this.m_windStrength,
+            speed: this.m_windSpeed
+        };
     }
     private m_windDirectionDeg = 0;
     private m_windStrength = 0;
@@ -2802,7 +2811,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (existing) {
             return existing;
         }
-        const materials = createNaniteMaterials(asset.manifestUrl, asset.meta);
+        const materials = createNaniteMaterials(
+            asset.meta,
+            asset.textureLoader,
+            index => asset.textureUrl(index)
+        );
         this.m_materials.set(asset, materials);
         return materials;
     }

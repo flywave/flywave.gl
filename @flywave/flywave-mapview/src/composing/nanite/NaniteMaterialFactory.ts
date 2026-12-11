@@ -17,18 +17,21 @@ import {
     MeshStandardNodeMaterial,
     RepeatWrapping,
     SRGBColorSpace,
-    TextureLoader,
     type Material,
     type Texture
 } from "three/webgpu";
 
 import type { NaniteResourceMeta } from "./NaniteResource";
 
-function siblingUrl(manifestUrl: string, file: string): string {
-    return manifestUrl.replace(/[^/]*$/, "") + file;
+/**
+ * `TextureLoader` 的最小面：容器贴图加载器保持同步 `load()` 契约，先返回空
+ * Texture，字节解码完成后再挂 image。
+ */
+export interface TextureLoaderLike {
+    load(url: string): Texture;
 }
 
-function loadTexture(loader: TextureLoader, url: string, srgb: boolean): Texture {
+function loadTexture(loader: TextureLoaderLike, url: string, srgb: boolean): Texture {
     const texture = loader.load(url);
     texture.flipY = false;
     texture.wrapS = RepeatWrapping;
@@ -44,12 +47,18 @@ function loadTexture(loader: TextureLoader, url: string, srgb: boolean): Texture
     return texture;
 }
 
-/** Creates one material per manifest entry; textures load asynchronously. */
+/**
+ * Creates one material per manifest entry; textures load asynchronously.
+ *
+ * `textureUrl` 返回容器贴图伪 URL（由容器的 `textureLoader` 按 Range 懒加载）。
+ * 单文件容器是唯一支持的格式，因此不再有兄弟文件回退。
+ */
 export function createNaniteMaterials(
-    manifestUrl: string,
     meta: NaniteResourceMeta,
-    loader: TextureLoader = new TextureLoader()
+    loader: TextureLoaderLike,
+    textureUrl: (index: number) => string
 ): Material[] {
+    const urlOf = (index: number): string => textureUrl(index);
     return meta.materials.map(definition => {
         // glTF baseColor = baseColorFactor × baseColorTexture；因子是【线性】RGBA
         // （贴图才是 sRGB），省略即 [1,1,1,1]。此前整个因子被丢弃：无贴图材质
@@ -67,7 +76,7 @@ export function createNaniteMaterials(
         const baseColor = definition.baseColorTexture;
         const baseColorTexture =
             baseColor !== undefined && meta.textures[baseColor]
-                ? loadTexture(loader, siblingUrl(manifestUrl, meta.textures[baseColor].file), true)
+                ? loadTexture(loader, urlOf(baseColor), true)
                 : undefined;
         const normalTexture = definition.normalTexture;
         const metallicRoughness = definition.metallicRoughnessTexture;
@@ -77,6 +86,8 @@ export function createNaniteMaterials(
             const material = new FlywaveStandardMaterial({
                 ...options,
                 alphaTest: definition.alphaCutoff ?? 0.5,
+                // SpeedTree 叶子（glTF extras.foliage）：UE Two Sided Foliage 透光项
+                foliage: definition.foliage === true,
                 ...(baseColorTexture
                     ? { alphaCoverage: { texture: baseColorTexture, uvChannel: 0 } }
                     : {})
@@ -84,14 +95,10 @@ export function createNaniteMaterials(
             material.map = baseColorTexture ?? null;
             material.normalMap =
                 normalTexture !== undefined && meta.textures[normalTexture]
-                    ? loadTexture(loader, siblingUrl(manifestUrl, meta.textures[normalTexture].file), false)
+                    ? loadTexture(loader, urlOf(normalTexture), false)
                     : null;
             if (metallicRoughness !== undefined && meta.textures[metallicRoughness]) {
-                const mr = loadTexture(
-                    loader,
-                    siblingUrl(manifestUrl, meta.textures[metallicRoughness].file),
-                    false
-                );
+                const mr = loadTexture(loader, urlOf(metallicRoughness), false);
                 material.metalnessMap = mr;
                 material.roughnessMap = mr;
             }
@@ -110,18 +117,10 @@ export function createNaniteMaterials(
             material.transparent = true;
         }
         if (normalTexture !== undefined && meta.textures[normalTexture]) {
-            material.normalMap = loadTexture(
-                loader,
-                siblingUrl(manifestUrl, meta.textures[normalTexture].file),
-                false
-            );
+            material.normalMap = loadTexture(loader, urlOf(normalTexture), false);
         }
         if (metallicRoughness !== undefined && meta.textures[metallicRoughness]) {
-            const mr = loadTexture(
-                loader,
-                siblingUrl(manifestUrl, meta.textures[metallicRoughness].file),
-                false
-            );
+            const mr = loadTexture(loader, urlOf(metallicRoughness), false);
             material.metalnessMap = mr;
             material.roughnessMap = mr;
         }

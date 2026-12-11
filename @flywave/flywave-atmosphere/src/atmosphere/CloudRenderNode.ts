@@ -534,7 +534,10 @@ export class CloudRenderNode extends TempNode {
         this.compositeShadowLengthNode = texture(this.resolveRT.textures[1]);
 
         if (renderer != null) {
-            this.ensureCloudInit(renderer).catch(() => {});
+            this.ensureCloudInit(renderer).catch((error: unknown) => {
+                // eslint-disable-next-line no-console
+                console.error("[CloudRenderNode] cloud init failed:", error);
+            });
         }
     }
 
@@ -814,7 +817,11 @@ export class CloudRenderNode extends TempNode {
 
         try {
             stbnTexture.url = resolveResourceUrl("resources/clouds/stbn.bin");
-            this.cloudTextures = await CloudTextures.load(resolveResourceUrl("resources/clouds/"));
+            // CloudTextures.load resolves its assets path against
+            // FLYWAVE_BASE_URL itself: handing it a pre-resolved path applies the
+            // base twice ("/vendor/" -> "/vendor/vendor/..."), and every texture
+            // then 404s. Pass the relative path so the base is applied once.
+            this.cloudTextures = await CloudTextures.load("resources/clouds/");
 
             this.cloudUniforms.localWeatherTexture = this.cloudTextures.localWeatherTexture;
             this.cloudUniforms.shapeTexture = this.cloudTextures.shapeTexture;
@@ -869,7 +876,9 @@ export class CloudRenderNode extends TempNode {
             if (this.onReady) {
                 this.onReady();
             }
-        } catch {
+        } catch (error) {
+            // eslint-disable-next-line no-console
+            console.error("[CloudRenderNode] cloud init failed:", error);
             this.cloudInitialized = false;
         }
     }

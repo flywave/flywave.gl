@@ -236,9 +236,42 @@ describe("DecodedTileHelpers", function () {
             expect(assert.isTrue(textureLoaded));
             expect(assert.exists(material!.map));
             assert.strictEqual(material!.map!.image, fakeImageElement);
+            // `map` is a color slot: the loaded image is sRGB-encoded.
+            assert.strictEqual(material!.map!.colorSpace, THREE.SRGBColorSpace);
         });
 
-        it("creates texture from raw texture buffer", function () {
+        it("keeps a normal map texture linear", async function () {
+            const fakeImageElement: HTMLImageElement = {} as any;
+            const technique: StandardTechnique = {
+                name: "standard",
+                renderOrder: 0,
+                normalMap: "normal.png"
+            };
+            let onImageLoad: ((image: HTMLImageElement) => void) | undefined;
+            sandbox.stub(THREE.ImageLoader.prototype, "load").callsFake((_url, onLoad?) => {
+                onImageLoad = onLoad;
+                return fakeImageElement;
+            });
+
+            const callbackSpy = sandbox.spy();
+            const material = createMaterial(
+                rendererCapabilities,
+                {
+                    technique,
+                    env
+                },
+                callbackSpy
+            ) as MapMeshStandardMaterial;
+
+            onImageLoad!(fakeImageElement);
+            await callbackSpy.firstCall.args[0];
+
+            expect(assert.exists(material.normalMap));
+            // Normal maps are data textures: no sRGB decode.
+            assert.strictEqual(material.normalMap!.colorSpace, THREE.NoColorSpace);
+        });
+
+        it("creates texture from raw texture buffer", async function () {
             const callbackSpy = sinon.spy();
             const technique: StandardTechnique = {
                 name: "standard",
@@ -264,7 +297,10 @@ describe("DecodedTileHelpers", function () {
             expect(assert.exists(material.map));
             expect(assert.isTrue(callbackSpy.called));
             const texturePromise = callbackSpy.firstCall.args[0];
-            return assert.isFulfilled(texturePromise);
+            await assert.isFulfilled(texturePromise);
+            // Raw image buffers arrive as DataTextures in the working space:
+            // even the `map` slot must not be tagged sRGB.
+            assert.strictEqual(material.map!.colorSpace, THREE.NoColorSpace);
         });
 
         it("rejects texture promise if raw texture buffer does not have properties", function () {

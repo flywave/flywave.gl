@@ -166,6 +166,15 @@ function initTextureProperties(texture: THREE.Texture, properties?: TexturePrope
     }
 }
 
+/**
+ * Technique texture slots that carry color (albedo/emission) and therefore
+ * hold sRGB-encoded images. Every other texture slot (normal, roughness,
+ * metalness, displacement, bump, alpha) is data and must stay linear.
+ */
+export function isColorTextureProperty(propertyName: string): boolean {
+    return propertyName === "map" || propertyName === "emissiveMap";
+}
+
 function createTexture(
     material: THREE.Material,
     texturePropertyName: string,
@@ -183,6 +192,14 @@ function createTexture(
                 texturePropertyName + "Properties"
             ];
             initTextureProperties(texture, properties);
+            // URL/blob images are sRGB-encoded color images; raw image buffers
+            // arrive as DataTextures and keep the renderer's working space.
+            if (
+                isColorTextureProperty(texturePropertyName) &&
+                !(texture as THREE.DataTexture).isDataTexture
+            ) {
+                texture.colorSpace = SRGBColorSpace;
+            }
             (material as any)[texturePropertyName] = texture;
             material.needsUpdate = true;
             resolve(texture);

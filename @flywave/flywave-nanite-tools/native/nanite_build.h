@@ -355,6 +355,8 @@ struct FClusterGroup
     uint32 MeshIndex = 0;
     TArray<FClusterRef> Children;
     TArray<uint32> Parents; // 本仓磁盘格式需要父链（UE 由 consumerGroup 反查；等价数据）
+    /** UE FClusterGroup::bRoot（ClusterDAG.h）：根组，Children 即 DAG 起点。 */
+    bool bRoot = false;
 };
 
 struct FClusterSettings

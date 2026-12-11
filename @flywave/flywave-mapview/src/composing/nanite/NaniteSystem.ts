@@ -57,6 +57,8 @@ export interface NaniteRenderBackend {
     readonly shadowPipelines?: readonly GpuCutPipeline[];
     /** 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset）；实例级开关在 NaniteMesh 上 */
     setWorldPositionOffset?(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void;
+    /** 当前全局风状态（面板回读；与 setWind 输入同口径） */
+    getWind?(): { directionDeg: number; strength: number; speed: number };
     dispose(): void;
 }
 
@@ -195,6 +197,11 @@ export class NaniteSystem {
     /** 全局风（UE WindDirectionalSource 的对应物）：作用范围 = 显式声明 mesh.windSway 的资产 */
     setWind(params: { directionDeg?: number; strength?: number; speed?: number }): void {
         this.m_backend?.setWind?.(params);
+    }
+
+    /** 当前全局风状态（回读；后端未建时给引擎缺省 = 关风、速度 1.3） */
+    get wind(): { directionDeg: number; strength: number; speed: number } {
+        return this.m_backend?.getWind?.() ?? { directionDeg: 0, strength: 0, speed: 1.3 };
     }
 
     /** Last frame's scene depth; null disables HZB occlusion culling. */

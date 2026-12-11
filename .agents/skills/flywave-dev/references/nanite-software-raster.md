@@ -250,6 +250,131 @@
   另：`MI_EuropeanHornbeam_TwoSided_Occlusion` 是 1×1 黑图，nanite 工厂不接
   `occlusionTexture`（接了 `aoMap` 就是全黑）。
 
+### 单文件容器 v4（`.nanite`，2026-12-10 落地）
+
+v3 一个资产 = manifest + 结构 + N 个顶点页 + M 张贴图（hornbeam 13 个文件；
+dracaena 36 个 / 73.8MB）。上传静态宿主时文件数太多，v4 把整个资产装进一个
+文件，运行时按 HTTP Range 只取需要的块。格式常量在
+`flywave-nanite-tools/src/build/container.ts`，运行时读取器在
+`flywave-mapview/src/composing/nanite/NaniteContainer.ts`——两侧常量必须同改。
+
+**布局**（little-endian，payload 4KB 对齐）：
+
+- header 64B：`FWNANITE` magic / version=4 / flags（bit0 贴图内嵌）/ headerBytes /
+  tocOffset / tocBytes / tocCount / fileBytes(u64)
+- TOC 每项 40B：kind（1 manifest / 2 structure / 3 page / 4 texture）/ index /
+  codec(0=raw) / flags / offset(u64) / bytes(u64) / rawBytes(u64)
+- payload 顺序：manifest JSON（version=4，`sections` offset 仍相对 structure 块；
+  `pages[i].file` 仅作诊断名）→ structure bin → page 0..N-1 → texture 0..M-1
+
+**CLI / 支持面（2026-12-10 起只支持单文件）**：
+
+```sh
+flywave-nanite build <glb> <out>        # 唯一输出 <name>.nanite（贴图恒内嵌）
+flywave-nanite pack  <resource.json> <out.nanite>   # v3 迁移唯一入口，不重跑简化
+flywave-nanite verify|stats|crack <resource.nanite>
+```
+
+**v3 松散格式（`.nanite.json` + `.nanite.bin` + `.p{i}.bin` + 兄弟贴图）在运行时
+已停止支持**：`NaniteLoader.loadAsset` 遇到非 `.nanite` URL 直接抛错；`--container`
+作为旧参数兼容吞掉，`--external-textures` 直接报错。`pack` 是唯一还读 v3 文件的
+命令（迁移用）。工具箱 `assetKind.ts` 也只认 `.nanite`。工具侧
+`runtime/resource.ts` 接受 version 4（`isPaged` 仍为 true）。
+
+**运行时行为**：
+
+- 首个 `bytes=0-65535` 一次拿 header+TOC+manifest（TOC 超出 64KB 时补取尾部）；
+- structure 一次整取（割集/GPU 管线构造需要完整结构表）；顶点页按
+  `streamingOrder` 一页一次；内嵌贴图在材质创建时懒加载（Range → Blob URL →
+  `Image` → `Texture`，同一贴图下标只解码一次）；
+- **页原始字节解码后即丢**，不保留缓存；
+- 容器必须内嵌贴图（flag bit0 + 每个 texture 的 TOC 项），否则 `open` 抛错；
+- 206 校验 `Content-Range` 与请求区间；200（服务器忽略 Range）整取并只告警一次；
+  header.fileBytes 与 HTTP total / 实际下载长度对账；
+- `TransferManager.fetchRepeatedly` 已接受 206（旧逻辑只认 200/204，206 会被当失败
+  重试 5 次后抛 `Max number of retries reached`）；
+- 贴图伪 URL `nanite-container-tex:<i>` 只由容器的 `TextureLoader` 解析。
+
+**2026-12-10 实测（旧 v3 → 容器）**：
+
+- v3 与 v4 解码后的 positions/normals/uvs **逐位相等**；
+- 浏览器 206：首块 64KB + structure 275KB + 7 页各 ~256KB + 4 贴图块，
+  `__pageErrors` 0，GPU 套件 **15 passed / 0 failed / 9 skipped**；
+- 200 回退（代理删掉 Range）：一次整取 + 单条告警，渲染正常；
+- v3 / 内嵌 v4 / 外置 v4 三张截图肉眼一致（叶材质贴图正常）；
+- 本仓 webpack-dev-server 8084 对 `.nanite` 实测回 **206**（`Accept-Ranges` /
+  `Content-Range` 都在）；unpkg 这类 CDN 实测回 200。部署侧一律用
+  `curl -H "Range: bytes=0-99" -D -` 实测，不要按 server 名字推断；
+- **HTTP 压缩会让 Range 偏移变成压缩流偏移**：容器必须
+  `Content-Encoding: identity`；跨域还需 expose `Content-Range`。
+
+**2026-12-10 重建资产（`build` 全链路）**：
+
+- hornbeam / truck / tree / dracaena 全部从源 GLB 重建（up-axis y / z / y / y；
+  dracaena 源 84MB 在内网）；重建后：hornbeam 697 簇/17 页/7.02MB，
+  truck 644/19/7.19MB，tree 368/11/7.00MB，dracaena 2375/39/76.12MB。
+  **页数比旧资产多**：这些 GLB 都有 TEXCOORD_1，当前构建器把它合成为 SpeedTree
+  风通道（24B/顶点），旧资产是风通道支持之前建的、没有该通道。
+- verify 全部 ✓。crack：hornbeam 五视距全过；truck 与旧资产**同一组** 47 条源
+  未焊接副本误报；tree 25× 与旧资产**同一组** 11+ 条源微缝误报；dracaena 2×/6×
+  与旧资产**同一组**已知残差——三者新旧逐项一致，重建未引入回归。
+- 页内套件：hornbeam **15/0/9**；truck/tree **12/3/9**（`?url=` 直载），失败项与旧 v3
+  资产完全相同（rasterClear 空切片 / occlusionPost 缺 30 条 / hzbPrevView 无法区分），
+  是 hornbeam 机位下的台架前置条件，不是容器回归。`?test=1&truck=1` 的卡车展示机位下
+  truck 为 **13/2/9**：occlusionPost 通过，只剩 rasterClear 空切片与 hzbPrevView 无法区分。
+- **重建暴露并修复两个风通道 bug**：
+  1. `build/encode.ts` 缺 `QUANT_HEADER_WIND_FLOATS` / `VERTEX_WIND_BYTES` 的
+     import——有 TEXCOORD_1 的资产直接 `ReferenceError`（旧资产没风通道所以一直
+     没炸）；
+  2. 工具侧 `runtime/resource.ts` 解码风页时没传 winds 缓冲 → stride 少 24B，
+     页内第二个簇起位置错位，crack 报大量"悬空边"（修后 hornbeam 全过）。
+- dracaena 容器在浏览器 39/39 页 + 18 贴图、0 错误；`?count=N` 的默认机位对
+  3m 灌木画 0 实例属机位前置，`?solo=1` 正常 drawn 1。
+
+### DAG 根组缺失 → bad_alloc/SIGSEGV（2026-12-10 修）
+
+**症状**：小网格（1.8k~31k 三角）`build` 在 `[nanite-encode] RemoveDegenerateTriangles`
+之后、`ConstrainClusters` 输出之前崩；同一输入间歇性 `std::bad_alloc` 或 `SIGSEGV`
+（重跑有时成功）。`/usr/bin/time -l` 峰值 RSS 仅 ~128MB，不是真 OOM；机器 swap
+已满只是放大器。
+
+**根因**（ASan 实测 `nanite_encode.cpp:460` heap-buffer-overflow）：本仓
+`FClusterDAG::Build()` 漏抄 UE `ClusterDAG.cpp:1262-1312` 的根组创建。UE 在层循环
+结束后建 `bRoot` 根组，并把根簇 `GroupIndex` 指向它；本仓根簇 `GroupIndex` 留在
+`MAX_uint32`。`ConstrainClusters` 对 >256 顶点的簇做拆分时执行
+`ClusterGroups[ClusterB.GroupIndex]`——根簇若 >256 顶点就索引 -1/越界，破坏堆，
+分配器状态不同表现为 bad_alloc / SIGSEGV。
+
+**修法**（对齐 UE，不是 guard）：
+- `nanite_dag.cpp` 层循环后：对 `MeshInput[0]` 的根簇建 `FClusterGroup`，
+  `Children = 根簇`、`Bounds/LODBounds` 取并集、`ParentLODError = 1e10`、
+  `bRoot = true`；每个根簇 `GroupIndex = 根组索引`，并清空根簇 `ExternalEdges`
+  （UE 同款）。
+- `FClusterGroup` 加 `bRoot`；native 输出组时多写一个 u32 `bRoot`；TS
+  `DagCliGroup/DagGroup` 加 `bRoot`，`encode.ts` 的 `rootClusters` 改为**根组
+  children**（根簇 consumer 不再是 -1，不能再用 `group < 0` 判根）。
+- `native/shim/CoreTypes.h` 补 `<cstdlib>`（`UE_OnOutOfMemory` 里 `abort` 的隐式
+  声明问题；否则 `sh native/build.sh` 在新 clang 下编不过）。
+- 调试钩子：`NANITE_KEEP_INPUT=/path.bin` 让 `runNativeProcess` 把序列化输入留盘，
+  可直接喂 ASan 版 `nanite-dag` 复跑。
+
+**验收**：两个失败资产（Red_Maple_Young_HighPoly 31k tris、White_Oak_LowPoly
+1.8k tris）各连续重建 3~4 次全部成功；verify ✓、crack 全视距 ✓；新 hornbeam
+（根组输出）浏览器 GPU 套件 15/0/9；Red Maple 容器运行时 278 簇、0 错误。
+16 个资产批量结果：**16/16 verify ✓**；crack **11/16** ✓，5 个在粗 LOD 档有
+10~12 条残差（Azalea_LowPoly 6×、Boston_Fern_HighPoly 6×、European_Linden_HighPoly
+25×、Japanese_Maple_HighPoly 2×/6×、White_Oak_HighPoly 6×/25×）。Azalea_LowPoly
+用新根组二进制重建后同样失败 → 与根组无关，是 Phase-A 叶分割/简化侧的粗 LOD
+残差，待独立排查。
+
+**crack 校验器的两个假阳性修复**（同轮，ASan 找 NaN 锚时暴露）：
+- `PositionIds.id()` 对超出 weld 容差的简化内部顶点返回 -1；旧代码把 -1 当 id
+  参与 `edgeKey`，产出负 key、`describe(-67098886)` 显示 `(NaN,NaN,NaN)`。现在
+  含未锚定角点的三角形直接跳过锁校验，并在 CLI 输出 `N 个未锚定角点（简化内部
+  位移，跳过锁校验）`。
+- 单面边只有**两端**锚都被割内 ≥2 簇引用才是簇间边界裂缝；只有一端共享、另一端
+  单簇 = 单簇内部边，豁免（旧规则一端共享就判，Red Maple 的 6× 假阳性即此）。
+
 ## three r187 事实（本仓实查）
 
 - `renderer.getArrayBufferAsync(attr, target, offset, count)`：`target` 传 `null`，
@@ -472,8 +597,9 @@ UE 的 `RequestPageRange` 是剔除遍历顺手做的；本仓在 CPU 上重放�
 - karma：`cd <repo> && KARMA_SCOPE=mapview pnpm karma-headless`（2026-12-05：769 全过；`NaniteRasterRulesTest`
   17 条、`NaniteCullingRulesTest` 含镜像割 6 条 + HZB 足迹 10 条、`NaniteVisibleClusterTest`）。
 - 页内 GPU 对账：`node @flywave/flywave-examples/scripts/nanite-gpu-tests.mjs "<url>"`
-  （`?test=1` + `sw=1` / `vis32=1` 两遍回退 / `mode=pure` 纯软 / `url=/nanite/truck.nanite.json`
-  不透明路径 / `assets=hornbeam,dracaena` 多资产 / `shadows=1` 开阴影 / `wpo=static|sway` / `wpodist=<米>`
+  （默认资产已是 `/nanite/hornbeam.nanite` v4 容器；`?test=1` + `sw=1` / `vis32=1` 两遍回退 /
+  `mode=pure` 纯软 / `url=/nanite/truck.nanite` 不透明路径 / `assets=hornbeam,dracaena`
+  多资产（读 `/nanite/v3/<名>.nanite`）/ `shadows=1` 开阴影 / `wpo=static|sway` / `wpodist=<米>`
   / `pose=far`），21 条用例：visibleClusters×4、binning、culling、raster×2、rasterRules、rollingCache、
   rasterClear、mirrorCut、occlusionPost、shadowCut、shadowDepth、shadowEmit（阴影三条只在 `shadows=1`
   时跑；shadowDepth 需要不透明资产 = 卡车）、wpoFlags、wpoBounds、hzbExact、hzbPrevView、shadowHzb、
@@ -733,3 +859,29 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
   m_speedTreeUniforms 引用的 uWind* uniform 必须声明在它之前（实机 vec4 Invalid parameter 四连）。
 - **A4 待做**：烘带通道的测试 GLB（TEXCOORD_2/4/5/6/7）→ 全层动画对账用例（f64 CPU 孪生逐层
   比对 Global/Branch/Leaf 位移）。
+
+### resolve 逐像素材质查表（2026-12-10 Linden 白叶根因）
+
+- `NaniteSoftwareRaster.triangleMaterial` 旧实现用 `Loop({ end: runCount })`（end = storage 读节点）
+  动态扫簇的材质 run。该循环在本机 WebGPU 的片元着色器里**一次都不执行**（compute 内核里正常），
+  `found` 恒 0 → `mat` 恒 0，所有像素按材质 0（`Cap_03` 灰白贴图）解析：远景/粗 LOD 叶子发白，
+  纯软件近景也白，硬件模式正常（硬件按材质分段画）。
+- 修复：在 `Fn` 内做 **JS 侧固定展开**（`for k < 8` + `If(k < runCount)`，UE 每簇材质 run ≤4），
+  结果 `.toVar()` 一次求值；`If` 不能脱离 `Fn` 直接在 JS 里调（会命中 null builder：
+  `Cannot read properties of null (reading 'If')`）。
+- 判定口径：不要只看画面——GPU 回读 vis payload 解出的 `(cluster, tri)` 与 CPU run 表一致
+  （例：c=69 tri=75 → mat3），说明数据/UV/贴图都对，错在 shader 查表；`?viz=` 探针必须保留
+  `discardCheck`，否则全屏网格互相覆盖会误判成"贴图采样白"。
+- 回归：纯软件 5m 近景 + 50m 500 实例森林均绿色；帧 16.7–16.9ms（改前 16.8ms）；
+  `nanite-gpu-tests` 15 通过 / 0 失败 / 9 跳过。
+
+### 全局风宿主接线（2026-12-11）
+
+- `MapView` 新增公开访问器 `naniteSystem`（此前 `m_naniteSystem` 私有，连引擎测试页都靠
+  cast 私有字段调 `setWind`）；`NaniteSystem` 新增 `wind` 回读 getter（`{directionDeg,
+  strength, speed}`，后端未建时给缺省 = 关风/速度 1.3），`NaniteRenderBackend` 接口加可选
+  `getWind?()`，`NaniteRenderer` 实现之。宿主链路：`RenderingConfig.wind` →
+  `MapRenderEngine._applyRenderingConfigSync` → `naniteSystem.setWind`。
+- 作用域语义不变：`setWind` 只影响声明 `mesh.windSway` 的资产；风强 0 = 参与实例走非 WPO
+  路径、与静止逐位一致。摆幅参数（swayMagnitude 等）是**资产级**语义（风图按资产指纹
+  缓存），工具箱侧组件面板只暴露 bool 开关，参数留引擎默认。

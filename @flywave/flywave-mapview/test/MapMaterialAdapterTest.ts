@@ -39,6 +39,7 @@ describe("MapMaterialAdapter", function () {
             assert.isDefined(newTexture);
             assert.notStrictEqual(newTexture, oldTexture);
             assert.strictEqual(newTexture.image, newImage);
+            assert.equal(newTexture.colorSpace, THREE.SRGBColorSpace);
             assert.equal(newTexture.wrapS, oldTexture.wrapS);
             assert.equal(newTexture.wrapT, oldTexture.wrapT);
             assert.equal(newTexture.magFilter, oldTexture.magFilter);
@@ -78,6 +79,7 @@ describe("MapMaterialAdapter", function () {
             const newTexture = material.map!;
             assert.notStrictEqual(newTexture, oldTexture);
             assert.strictEqual(newTexture.image, newImage);
+            assert.equal(newTexture.colorSpace, THREE.SRGBColorSpace);
         });
 
         it("creates texture from dynamic property with URL", function () {
@@ -112,6 +114,7 @@ describe("MapMaterialAdapter", function () {
             assert.isDefined(newTexture);
             assert.notStrictEqual(newTexture, oldTexture);
             assert.strictEqual(newTexture.image, fakeImageElement);
+            assert.equal(newTexture.colorSpace, THREE.SRGBColorSpace);
             assert.equal(newTexture.wrapS, oldTexture.wrapS);
             assert.equal(newTexture.wrapT, oldTexture.wrapT);
             assert.equal(newTexture.magFilter, oldTexture.magFilter);

@@ -22,8 +22,6 @@ import { getAtmosphereContext } from "./AtmosphereContext";
 import { QuadGeometry } from "./QuadGeometry";
 import { type SkyNode, sky } from "./SkyNode";
 
-const vectorScratch = /*#__PURE__*/ new Vector3();
-
 export class SkyEnvironmentNode extends TempNode {
     static override get type(): string {
         return "SkyEnvironmentNode";
@@ -31,8 +29,24 @@ export class SkyEnvironmentNode extends TempNode {
 
     _skyNode: SkyNode;
 
-    distanceThreshold = 1000;
+    /**
+     * Radius granularity (metres) of the environment re-capture. The sky
+     * radiance depends on the geocentric radius only — the atmosphere is
+     * radially symmetric and the sun has its own angular threshold — so the
+     * old full-position 1km grid re-captured the cube + PMREM chain on every
+     * zoom step (~40 draws, tens of ms). 20km still re-captures on the
+     * surface ↔ limb transition.
+     */
+    distanceThreshold = 20000;
     angularThreshold = (0.1 * Math.PI) / 180;
+
+    /**
+     * Optional callback that requests one more frame. The environment capture
+     * (6 cube faces + the PMREM chain) is a burst of ~40 draws and costs tens
+     * of ms on large viewports, so it is deferred while the camera is moving;
+     * this hook makes sure the map renders the still frame that performs it.
+     */
+    onNeedsRender?: () => void;
 
     private readonly renderTarget: CubeRenderTarget;
     private readonly cubeCamera: CubeCamera;
@@ -41,9 +55,15 @@ export class SkyEnvironmentNode extends TempNode {
     private readonly pmremNode: PMREMNode;
 
     private currentVersion?: number;
-    private readonly prevCameraPosition = new Vector3();
+    private prevCameraRadiusCell = NaN;
     private readonly prevSunDirection = new Vector3();
     private readonly prevMoonDirection = new Vector3();
+    // Position on the previously rendered frame, to detect camera motion.
+    private readonly prevFrameCameraPosition = new Vector3();
+    private hasFrameCameraPosition = false;
+    // Last time the camera moved; the environment capture is held back until
+    // the camera has been still for a moment (see updateBefore).
+    private lastCameraMotionTime = -Infinity;
 
     private removeLUTUpdate?: () => void;
 
@@ -124,14 +144,28 @@ export class SkyEnvironmentNode extends TempNode {
 
         const { camera, sunDirectionECEF, moonDirectionECEF } = getAtmosphereContext(renderer);
 
+        // Camera-motion tracking runs every frame (also while no capture is
+        // pending) so the hold-back window below is measured from the real
+        // last motion.
+        const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+        const cameraMoved =
+            camera != null &&
+            this.hasFrameCameraPosition &&
+            camera.position.distanceToSquared(this.prevFrameCameraPosition) > 1e-4;
         if (camera != null) {
-            const { prevCameraPosition: prevPosition } = this;
-            const nextPosition = vectorScratch;
-            // TODO: Ideally, this should be compared against the parameterization
-            // values of the LUT. (i.e. radius, angle between view and sun, etc.)
-            nextPosition.copy(camera.position).divideScalar(this.distanceThreshold).round();
-            if (!prevPosition.equals(nextPosition)) {
-                prevPosition.copy(nextPosition);
+            this.prevFrameCameraPosition.copy(camera.position);
+            this.hasFrameCameraPosition = true;
+        }
+        if (cameraMoved) {
+            this.lastCameraMotionTime = now;
+        }
+
+        if (camera != null) {
+            // The environment map is radially symmetric: only the geocentric
+            // radius changes the sky radiance, not the horizontal position.
+            const radiusCell = Math.round(camera.position.length() / this.distanceThreshold);
+            if (radiusCell !== this.prevCameraRadiusCell) {
+                this.prevCameraRadiusCell = radiusCell;
                 this.needsUpdate = true;
             }
         }
@@ -157,6 +191,18 @@ export class SkyEnvironmentNode extends TempNode {
         if (this.version === this.currentVersion) {
             return;
         }
+
+        // Defer the capture while the camera is moving (or shortly after): the
+        // cube + PMREM chain runs as ~40 extra draws inside this frame and is
+        // what turns a zoom step into a visible hitch. Keep the previous
+        // environment map during the gesture, capture once the camera has been
+        // still for 300ms; the render request guarantees that frame exists even
+        // in an on-demand loop. At rest the map is always the current one.
+        if (cameraMoved || now - this.lastCameraMotionTime < 300) {
+            this.onNeedsRender?.();
+            return;
+        }
+
         this.currentVersion = this.version;
         this.cubeCamera.update(renderer, this.mesh);
     }

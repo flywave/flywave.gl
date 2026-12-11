@@ -113,6 +113,8 @@ unpkg CDN 兜底能工作的前提。**新增主题资源后记得过这条拷�
 | theme 内 extends/贴图 404 | 看合成管道：它们跟随 theme.url 的解析结果，不是页面相对 |
 | 字体/图标 404 但主题正常 | 资源没进部署目录（拷贝链缺），或 base 指向的目录里没有 resources/ |
 | 数据 404 但主题正常 | 数据源 URL 不走 resolver——检查传给 DataProvider 的路径相对页面是否正确 |
+| 云纹理 404，URL 出现 `/vendor/vendor/...` 双前缀 | 资源路径被解析两次：`CloudTextures.load(assetsPath)` 内部会用 `resolveResourceUrl` 解析，调用方只能传相对路径（如 `"resources/clouds/"`）。base 为 `/` 时两次解析等价，所以该问题只在非根 base 下暴露 |
+| 云开关是开但 `cloudRenderReady === false`、`cloudTextures === null` | 先看控制台 `[CloudRenderNode] cloud init failed`（已带失败 URL）；`CloudTextures` 的 `<img>` 加载失败是 DOM `Event`，没有 message，旧版被裸 `catch` 吞掉 |
 
 ## 改这块代码时
 

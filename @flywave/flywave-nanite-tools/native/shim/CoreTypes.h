@@ -8,6 +8,7 @@
 #include <cassert>
 #include <cfloat>
 #include <cstdio>
+#include <cstdlib>
 #ifndef TEXT
 #define TEXT(str) L##str
 #endif

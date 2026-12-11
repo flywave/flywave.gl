@@ -53,6 +53,11 @@ export interface MaterialInfo {
     alphaMode?: 'MASK' | 'BLEND';
     /** MASK 的 alphaCutoff（glTF 缺省 0.5） */
     alphaCutoff?: number;
+    /**
+     * 叶子材质标记（Blender 自定义属性 → glTF material.extras.foliage）：
+     * 运行时启用 UE Two Sided Foliage 的次表面透光项（仅对 MASK/双面植被有意义）。
+     */
+    foliage?: boolean;
 }
 
 /** 资源级贴图（从 GLB images 抽出的原始字节） */

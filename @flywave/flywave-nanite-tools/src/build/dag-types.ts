@@ -11,4 +11,6 @@ export interface DagGroup {
     children: number[];
     /** 本组生成的父簇（全局簇 id） */
     parents: number[];
+    /** UE FClusterGroup::bRoot：根组，Children 即割集起点。 */
+    bRoot: boolean;
 }

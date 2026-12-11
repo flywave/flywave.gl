@@ -68,6 +68,14 @@ const DEG_TO_RAD = Math.PI / 180;
 const TOUCH_TWIST_HEADING_SCALE = -1;
 
 /**
+ * Camera-to-ground clearance (meters) below which the camera counts as resting
+ * on the surface. A ray cast from there starts on the ground, so a ground pick
+ * lands on the camera itself and the distance-proportional zoom step becomes
+ * zero — such a view could never be lifted by the wheel.
+ */
+const GROUND_CONTACT_EPS = 1e-3;
+
+/**
  * Returns true when every element of the matrix is finite and none of its
  * rotation columns has collapsed to zero.
  *
@@ -345,7 +353,8 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
             mouseDown,
             mouseZ,
             cameraPos,
-            hitPoint
+            hitPoint,
+            distanceToGlobe
         );
 
         this.handlePanning(mouseDown, cameraPos, hitPoint, distanceToGlobe);
@@ -520,7 +529,8 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         mouseDown: boolean[],
         mouseZ: number,
         cameraPos: Vector3,
-        hitPoint: Vector3
+        hitPoint: Vector3,
+        distanceToGlobe: number
     ): number {
         const isClick = mouseDown[0] && !this.mouseState.prevDown[0];
         const isWheel = mouseZ !== this.mouseState.z;
@@ -533,7 +543,36 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
             const target = new Vector3();
             this.cameraTransform.unprojectToWorld(target, mouseX, mouseY, -1);
 
-            const hitDistance = this.rayCastZoomPoint(hitPoint, cameraPos, target, isWheel);
+            let hitDistance = this.rayCastZoomPoint(hitPoint, cameraPos, target, isWheel);
+
+            // A camera resting on the surface has its ray origin on the
+            // ellipsoid, so the picked point is the camera itself and the
+            // distance-proportional zoom step collapses to zero: the wheel
+            // could never lift the view again. While zooming out, substitute a
+            // pick point one minimum-scale distance down the cursor ray — the
+            // normal zoom-out then backs the camera away from it, the same
+            // direction as any other zoom-out, and the view recovers.
+            const zoomingOut = isWheel && mouseZ < this.mouseState.z;
+            const minPickDistance = Math.max(this.mapView.minCameraHeight, 1);
+            if (
+                zoomingOut &&
+                distanceToGlobe <= GROUND_CONTACT_EPS &&
+                Number.isFinite(hitDistance) &&
+                hitDistance < minPickDistance
+            ) {
+                const direction = target.clone().sub(cameraPos).normalize();
+                const down = new Vector3();
+                this.getDistanceToGlobe(cameraPos, down);
+                if (
+                    Number.isFinite(direction.x) &&
+                    Number.isFinite(direction.y) &&
+                    Number.isFinite(direction.z) &&
+                    direction.dot(down) > 0
+                ) {
+                    hitPoint.copy(cameraPos).addScaledVector(direction, minPickDistance);
+                    hitDistance = minPickDistance;
+                }
+            }
 
             if (hitDistance > 0) {
                 this.lastHitDistance = hitDistance;

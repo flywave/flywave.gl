@@ -2,7 +2,7 @@
 
 import { expect } from "chai";
 import { float } from "three/tsl";
-import { type Renderer, type RenderTarget } from "three/webgpu";
+import { type Renderer, type RenderTarget, Texture, TextureLoader } from "three/webgpu";
 
 import { AtmosphereContext } from "../../src/atmosphere/AtmosphereContext";
 import { CloudRenderNode } from "../../src/atmosphere/CloudRenderNode";
@@ -39,6 +39,7 @@ interface NodeInternals {
     cloudUniforms: { shadowTexelSize: { value: { x: number; y: number } } };
     _shadowResolveFrameCount: number;
     cloudInitialized: boolean;
+    ensureCloudInit(renderer: Renderer): Promise<void>;
     setup(builder: unknown): unknown;
     dispose(): void;
 }
@@ -226,5 +227,61 @@ describe("CloudRenderNode（共享的地面云影图集）", function () {
         node.setup({ renderer: late });
         expect(node.shadowArrayTexture).to.equal(context.cloudShadowAtlas);
         expect(node.shadowArrayNode).to.equal(context.cloudShadowArrayNode);
+    });
+});
+
+describe("CloudRenderNode（云资源 URL 只解析一次）", function () {
+    const GLOBAL = globalThis as unknown as {
+        window?: { FLYWAVE_BASE_URL?: string };
+        fetch?: typeof globalThis.fetch;
+    };
+    let savedWindow: { FLYWAVE_BASE_URL?: string } | undefined;
+    let savedWindowWasSet = false;
+    let savedLoadAsync: TextureLoader["loadAsync"];
+    let savedFetch: typeof globalThis.fetch;
+
+    beforeEach(function () {
+        savedWindow = GLOBAL.window;
+        savedWindowWasSet = GLOBAL.window != null;
+        // A sub-path base is what breaks when the base is applied twice:
+        // "/vendor/" + "resources/..." resolved again yields "/vendor/vendor/...".
+        GLOBAL.window = { FLYWAVE_BASE_URL: "/vendor/" };
+        savedLoadAsync = TextureLoader.prototype.loadAsync;
+        savedFetch = GLOBAL.fetch;
+    });
+
+    afterEach(function () {
+        TextureLoader.prototype.loadAsync = savedLoadAsync;
+        GLOBAL.fetch = savedFetch;
+        if (savedWindowWasSet) GLOBAL.window = savedWindow;
+        else delete GLOBAL.window;
+    });
+
+    it("ensureCloudInit 以同一个基址请求四个纹理，不出现 /vendor/vendor", async function () {
+        const requested: string[] = [];
+        TextureLoader.prototype.loadAsync = function (url: string) {
+            requested.push(url);
+            return Promise.resolve(new Texture());
+        };
+        GLOBAL.fetch = ((url: string) => {
+            requested.push(url);
+            return Promise.resolve({
+                arrayBuffer: async () => new Uint8Array(128 ** 3).buffer
+            });
+        }) as unknown as typeof globalThis.fetch;
+
+        // No renderer: the constructor must not start loading on its own.
+        const node = new CloudRenderNode(float(0)) as unknown as NodeInternals;
+        expect(node.cloudInitialized).to.equal(false);
+
+        await node.ensureCloudInit({} as Renderer);
+
+        expect(requested).to.deep.equal([
+            "/vendor/resources/clouds/local_weather.png",
+            "/vendor/resources/clouds/turbulence.png",
+            "/vendor/resources/clouds/shape.bin",
+            "/vendor/resources/clouds/shape_detail.bin"
+        ]);
+        expect(node.cloudRenderReady).to.equal(true);
     });
 });

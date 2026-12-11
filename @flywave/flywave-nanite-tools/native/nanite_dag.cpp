@@ -246,6 +246,35 @@ void FClusterDAG::Build()
         if ((uint32)NumClusters.load() <= (uint32)ClusterOffset)
             break;
     }
+
+    /* Max out root node（ClusterDAG.cpp:1262-1312；本管线无 assembly instance）。
+     * 根簇也必须属于一个根组：ConstrainClusters 在根簇 >256 顶点时会执行
+     * ClusterGroups[ClusterB.GroupIndex] 拆簇；GroupIndex 留 MAX_uint32 会越界
+     * （std::bad_alloc / SIGSEGV 随分配器状态间歇出现）。 */
+    if (MeshInput[0].Num() > 0)
+    {
+        const uint32 RootGroupIndex = (uint32)Groups.Num();
+        FClusterGroup RootClusterGroup;
+        RootClusterGroup.MeshIndex = 0;
+        RootClusterGroup.ParentLODError = 1e10f;
+
+        for (const FClusterRef& RootRef : MeshInput[0])
+        {
+            FCluster& RootCluster = Clusters[RootRef.ClusterIndex];
+            RootCluster.GroupIndex = RootGroupIndex;
+            // UE: Clear the root cluster's external edges
+            for (int32 EdgeIndex = 0; EdgeIndex < RootCluster.ExternalEdges.Num(); ++EdgeIndex)
+                RootCluster.ExternalEdges[EdgeIndex] = 0;
+            RootCluster.NumExternalEdges = 0;
+
+            RootClusterGroup.Children.Add(RootRef);
+            RootClusterGroup.Bounds += RootCluster.Bounds;
+            RootClusterGroup.LODBounds += RootCluster.LODBounds;
+            RootClusterGroup.MipLevel = FMath::Max(RootClusterGroup.MipLevel, (uint32)RootCluster.MipLevel);
+        }
+        RootClusterGroup.bRoot = true;
+        Groups.Add(RootClusterGroup);
+    }
 }
 
 /* ---------- FindAdjacentClusters（ClusterDAG.cpp:593-748 逐字；ParallelFor 串行化） ---------- */

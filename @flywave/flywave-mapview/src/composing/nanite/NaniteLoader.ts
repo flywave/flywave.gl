@@ -1,40 +1,23 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 /**
- * Loads Nanite resources (manifest, structural binary, quantized vertex pages)
- * through the shared {@link AssetManager}, so instances of the same URL reuse
- * one download/parse and one reference-counted entry.
+ * Loads Nanite v4 single-file containers (`<name>.nanite`) through the
+ * {@link NaniteContainer} HTTP Range reader.
+ *
+ * v3 松散文件格式（`.nanite.json` manifest + `.nanite.bin` + `.p{i}.bin` 页 +
+ * 兄弟贴图）已停止支持；旧资产请先用 `flywave-nanite pack` 转成单文件。
  *
  * A loaded {@link NaniteAsset} owns the decoded attribute arrays; renderer
  * objects ({@link NaniteMesh}) share it across instances.
  */
 
-import { AssetManager, type AssetParser } from "@flywave/flywave-transfer-manager";
-
+import { NaniteContainer } from "./NaniteContainer";
+import type { TextureLoaderLike } from "./NaniteMaterialFactory";
 import { NaniteMesh } from "./NaniteMesh";
 import { NaniteResource, type NaniteResourceMeta, type NaniteVertexRange } from "./NaniteResource";
 
-/** Format version produced by `flywave-nanite build`. */
-const NANITE_FORMAT_VERSION = 3;
-
-const metaParser: AssetParser<NaniteResourceMeta> = {
-    async parse(_url, bytes) {
-        return JSON.parse(new TextDecoder().decode(new Uint8Array(bytes))) as NaniteResourceMeta;
-    },
-    sizeOf(value) {
-        return JSON.stringify(value).length;
-    }
-};
-
-const bytesParser: AssetParser<Uint8Array> = {
-    async parse(_url, bytes) {
-        return new Uint8Array(bytes);
-    }
-};
-
-/** Joins a resource-relative file name with the manifest's directory. */
-function siblingUrl(manifestUrl: string, file: string): string {
-    return manifestUrl.replace(/[^/]*$/, "") + file;
+function isContainerUrl(url: string): boolean {
+    return /\.nanite(?:[?#]|$)/i.test(url);
 }
 
 /** A Nanite resource ready for rendering: structural views + decoded pages. */
@@ -42,8 +25,7 @@ export class NaniteAsset {
     readonly meta: NaniteResourceMeta;
     readonly resource: NaniteResource;
     private readonly m_manifestUrl: string;
-    private readonly m_assetManager: AssetManager;
-    private readonly m_pageFiles: string[];
+    private readonly m_container: NaniteContainer;
     private readonly m_pageListeners = new Set<(ranges: NaniteVertexRange[]) => void>();
     private m_loading: Promise<NaniteVertexRange[]> | null = null;
 
@@ -51,13 +33,12 @@ export class NaniteAsset {
         manifestUrl: string,
         meta: NaniteResourceMeta,
         resource: NaniteResource,
-        assetManager: AssetManager
+        container: NaniteContainer
     ) {
         this.m_manifestUrl = manifestUrl;
         this.meta = meta;
         this.resource = resource;
-        this.m_assetManager = assetManager;
-        this.m_pageFiles = meta.pages.map(page => page.file);
+        this.m_container = container;
     }
 
     /**
@@ -73,9 +54,23 @@ export class NaniteAsset {
         }
     }
 
-    /** Manifest URL (used to resolve sibling textures). */
+    /** Container URL (diagnostics / UI labels). */
     get manifestUrl(): string {
         return this.m_manifestUrl;
+    }
+
+    get container(): NaniteContainer {
+        return this.m_container;
+    }
+
+    /** 内嵌贴图的懒加载器（单文件容器只允许内嵌贴图）。 */
+    get textureLoader(): TextureLoaderLike {
+        return this.m_container.textureLoader;
+    }
+
+    /** 贴图伪 URL，由容器的 textureLoader 解析。 */
+    textureUrl(index: number): string {
+        return this.m_container.textureUrl(index);
     }
 
     get loadedPages(): number {
@@ -105,7 +100,7 @@ export class NaniteAsset {
         if (this.m_loading) {
             return this.m_loading;
         }
-        const totalPages = this.m_pageFiles.length;
+        const totalPages = this.resource.totalPages;
         // 流式优先序：镜像割产出的 wanted 页优先（demand-driven），退化取最低
         // 未加载页（粗到细兜底）。
         let pageIndex = -1;
@@ -129,14 +124,9 @@ export class NaniteAsset {
         if (pageIndex === -1 || pageIndex >= totalPages) {
             return Promise.resolve([]);
         }
-        const file = this.m_pageFiles[pageIndex];
-        const url = siblingUrl(this.m_manifestUrl, file);
-        this.m_loading = this.m_assetManager
-            .load(url, bytesParser, {
-                key: `nanite:page:${this.m_manifestUrl}#${file}`,
-                // Fine pages are prefetchable: below the root/structural priority.
-                priority: 1
-            })
+        // 按页 Range 取块；解码后原始字节即丢，不保留缓存。
+        this.m_loading = this.m_container
+            .readPage(pageIndex)
             .then(bytes => {
                 this.m_loading = null;
                 const ranges = this.resource.decodePage(pageIndex, bytes);
@@ -154,12 +144,10 @@ export class NaniteAsset {
 }
 
 /**
- * Loads Nanite assets by manifest URL. Stateless beyond the injected
- * {@link AssetManager}; safe to share across views, datasources and primitives.
+ * Loads Nanite assets by single-file container URL. Safe to share across views,
+ * datasources and primitives.
  */
 export class NaniteLoader {
-    constructor(private readonly m_assetManager: AssetManager = AssetManager.instance()) {}
-
     /**
      * Loads a Nanite resource and returns a scene object sharing the decoded
      * asset. Add it to `mapView.mapAnchors` (or any scene node) like a regular
@@ -170,47 +158,28 @@ export class NaniteLoader {
     }
 
     /**
-     * Loads the manifest + structural binary and decodes the root page, so the
-     * returned asset is immediately renderable (coarse layer complete).
+     * Loads the container header/TOC/manifest + structure and decodes the root
+     * page, so the returned asset is immediately renderable.
      */
     async loadAsset(url: string, options: { signal?: AbortSignal } = {}): Promise<NaniteAsset> {
-        const meta = await this.m_assetManager.load(url, metaParser, {
-            key: `nanite:meta:${url}`,
-            priority: 10,
-            signal: options.signal
-        });
-        if (meta.format !== "flywave-nanite") {
-            throw new Error(`Nanite resource format mismatch: ${meta.format}`);
-        }
-        if (meta.version < NANITE_FORMAT_VERSION) {
+        if (!isContainerUrl(url)) {
             throw new Error(
-                `Nanite resource version ${meta.version} is outdated; rebuild it with flywave-nanite`
+                `Nanite 松散文件格式（.nanite.json/.nanite.bin/pages/兄弟贴图）已停止支持：${url}；` +
+                    `请用 flywave-nanite pack 转成单文件 .nanite`
             );
         }
-
-        const structureUrl = url.replace(/\.json$/, ".bin");
-        const structure = await this.m_assetManager.load(structureUrl, bytesParser, {
-            key: `nanite:struct:${url}`,
-            priority: 10,
-            signal: options.signal
-        });
-
+        const container = await NaniteContainer.open(url, { signal: options.signal });
+        const meta = container.meta;
+        const structure = await container.readStructure(options.signal);
         const resource = new NaniteResource(meta, structure);
-        const asset = new NaniteAsset(url, meta, resource, this.m_assetManager);
-
+        const asset = new NaniteAsset(url, meta, resource, container);
         // Root page first: the coarse layer makes the asset drawable.
         await asset.loadNextPage();
         return asset;
     }
 
-    /** Releases one reference of every cached entry of an instance's asset. */
+    /** Releases the container's lazy texture image cache. */
     release(mesh: NaniteMesh): void {
-        const asset = mesh.asset;
-        const url = asset.manifestUrl;
-        this.m_assetManager.release(`nanite:meta:${url}`);
-        this.m_assetManager.release(`nanite:struct:${url}`);
-        for (const page of asset.meta.pages) {
-            this.m_assetManager.release(`nanite:page:${url}#${page.file}`);
-        }
+        mesh.asset.container.dispose();
     }
 }

@@ -4,8 +4,10 @@ import type { DagResult } from './dag';
 import {
     POSITION_QUANTA,
     QUANT_HEADER_FLOATS,
+    QUANT_HEADER_WIND_FLOATS,
     VERTEX_RECORD_BYTES,
     VERTEX_UV_BYTES,
+    VERTEX_WIND_BYTES,
     encodeClusterVertices,
     pagePayloadBytes,
     quantHeaderOf
@@ -416,10 +418,13 @@ export function encodeResource(
         cursor += chunk.length;
     }
 
-    const rootClusters: number[] = [];
-    for (let ci = 0; ci < N; ci++) {
-        if (clusters[ci].group < 0) rootClusters.push(ci);
+    // 根簇 = 根组的 children（UE FClusterGroup::bRoot；根簇 GroupIndex 指向根组，
+    // 不能再按 group < 0 判根，否则 ConstrainClusters 拆根簇时会失去归属）。
+    const rootGroup = groups.find(g => g.bRoot);
+    if (!rootGroup) {
+        throw new Error('DAG output has no root group (nanite-dag 输出与 encode 版本不匹配)');
     }
+    const rootClusters: number[] = [...rootGroup.children];
 
     const stats = dag.stats;
     stats.binaryBytes = bin.byteLength;

@@ -440,6 +440,10 @@ export class MapViewThemeManager {
             cubeTextureLoader.load(
                 resolvedUrls,
                 texture => {
+                    // Theme environment maps are LDR images (CubeTextureLoader),
+                    // so the source is sRGB-encoded; without the tag three
+                    // treats it as linear and the IBL/reflections render bright.
+                    texture.colorSpace = THREE.SRGBColorSpace;
                     // Success callback - set the cube texture as the environment map for the scene
                     this.m_mapView.scene.environment = texture;
                     this.m_mapView.update();
@@ -473,6 +477,8 @@ export class MapViewThemeManager {
                     // For equirectangular textures, we need to convert them properly
                     // Set the texture directly as environment map for now
                     loadedTexture.mapping = THREE.EquirectangularReflectionMapping;
+                    // LDR equirectangular image: sRGB-encoded source.
+                    loadedTexture.colorSpace = THREE.SRGBColorSpace;
                     this.m_mapView.scene.environment = loadedTexture;
                     this.m_mapView.update();
                 },

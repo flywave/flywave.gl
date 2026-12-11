@@ -36,6 +36,7 @@ import * as THREE from "three/webgpu";
 
 import { TiltViewClipPlanesEvaluator } from "../ClipPlanesEvaluator";
 import { type MapView } from "../MapView";
+import type { AtmosphereRuntimeState } from "../MapRenderState";
 import { computeSunShadowNormalBias } from "./SunShadowNormalBias";
 import { EarthCelestialDirections } from "./celestial/EarthCelestialDirections";
 import { JulianDate } from "./celestial/JulianDate";
@@ -184,6 +185,10 @@ export class AtmosphereSystem {
     // stored on the context; the pass itself is uniform-fed. Empty ↔ non-empty
     // is the structural switch, reconciled by applyAtmosphereEnabled.
     private m_localFogVolumeInstances: LocalFogVolumeInstance[] = [];
+    // Source configs of the instances above, kept for the runtime state
+    // read-back (`getState`) — the prepared instances lose the geographic
+    // centers, rotation and original color strings.
+    private m_localFogVolumesSource: LocalFogVolumeConfig[] = [];
     // The constructor-time context cannot compute its LUTs (the renderer does
     // not exist yet); `update()` computes them once on the first ready frame.
     private m_lutBootstrapDone: boolean = false;
@@ -993,6 +998,109 @@ export class AtmosphereSystem {
         }
     }
 
+    /**
+     * Snapshot of the effective atmosphere state.
+     *
+     * This is the read-back counterpart of `AtmosphereThemeConfig`: defaults
+     * are filled in, runtime linkage is applied (atmosphere off disables
+     * clouds / aerial perspective / height fog), and clamped values (shadow
+     * cascades and map size, fog opacity, phase…) are the ones actually in
+     * use. Prefer this over guessing from the theme.
+     */
+    getState(): AtmosphereRuntimeState {
+        const effective = this.m_atmosphereEnabled && this.isSpherical;
+        const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
+        const vrmAerial = vrm?.config.aerialPerspective;
+        const vrmClouds = vrm?.config.clouds;
+        const vrmHeightFog = vrm?.config.heightFog;
+        const vrmLocalFog = vrm?.config.localFogVolumes;
+        const colorToHex = (value: THREE.Color): string =>
+            `#${value.getHexString(THREE.SRGBColorSpace)}`;
+
+        return {
+            themeEnabled: this.m_atmosphereEnabled,
+            enabled: effective,
+            isSpherical: this.isSpherical,
+            sunTime: this.getCurrentDate().getTime(),
+            isSunTimeAnimating: this.isSunTimeAnimating,
+            sunTimeTransitionDuration: this.m_sunTimeTransitionDuration,
+            sunIntensity: this.m_sunIntensity,
+            stars: {
+                intensity: this.m_skyNode?.starsNode.intensity.value ?? 0
+            },
+            atmosphereParams: { ...this.m_atmosphereOverrides },
+            sunShadow: {
+                cascades: this.m_shadowCascades,
+                mapSize: this.m_shadowMapSize,
+                filter: this.m_shadowFilter,
+                maxDistance: this.m_shadowMaxDistance,
+                normalBiasScale: this.m_sunShadowNormalBiasScale,
+                pcss: this.m_sunShadowPCSS,
+                pcssSourceAngle: this.m_sunShadowPCSSSourceAngle,
+                pcssMaxFilterSize: this.m_sunShadowPCSSMaxFilterSize
+            },
+            clouds: {
+                enabled:
+                    vrmClouds !== undefined ? vrmClouds.enabled : effective && this.m_cloudsEnabled,
+                ...(this.m_cloudConfig != null
+                    ? { config: { ...this.m_cloudConfig } as unknown as CloudConfig }
+                    : {})
+            },
+            aerialPerspective: {
+                enabled: vrmAerial !== undefined ? vrmAerial.enabled : effective,
+                lighting: vrmAerial?.lighting ?? false,
+                transmittance: vrmAerial?.transmittance ?? true,
+                inscattering: vrmAerial?.inscattering ?? true,
+                moonScattering: vrmAerial?.moonScattering ?? false,
+                correctGeometricError: vrmAerial?.correctGeometricError ?? true
+            },
+            heightFog: {
+                enabled:
+                    vrmHeightFog !== undefined
+                        ? vrmHeightFog.enabled
+                        : effective && this.m_heightFogEnabled,
+                config: {
+                    enabled: this.m_heightFogEnabled,
+                    density: this.m_heightFogDensity,
+                    height: this.m_heightFogHeight,
+                    falloff: this.m_heightFogFalloff,
+                    startDistance: this.m_heightFogStartDistance,
+                    endDistance: this.m_heightFogEndDistance,
+                    maxOpacity: this.m_heightFogMaxOpacity,
+                    inscatteringColor: colorToHex(this.m_heightFogInscatteringColor),
+                    directionalInscatteringColor: colorToHex(this.m_heightFogDirectionalColor),
+                    phaseG: this.m_heightFogPhaseG,
+                    directionalInscatteringStartDistance: this.m_heightFogDirectionalStartDistance,
+                    shadows: this.m_heightFogShadows,
+                    skyDistance: this.m_heightFogSkyDistance,
+                    skyLightInfluence: this.m_heightFogSkyLightInfluence,
+                    secondFog: {
+                        density: this.m_heightFogSecondDensity,
+                        falloff: this.m_heightFogSecondFalloff,
+                        heightOffset: this.m_heightFogSecondHeightOffset
+                    }
+                }
+            },
+            localFogVolumes: {
+                enabled:
+                    vrmLocalFog !== undefined
+                        ? vrmLocalFog.enabled
+                        : effective && this.m_localFogVolumeInstances.length > 0,
+                volumes: JSON.parse(
+                    JSON.stringify(this.m_localFogVolumesSource)
+                ) as LocalFogVolumeConfig[]
+            },
+            flags: {
+                showGround: this.m_showGround,
+                raymarchScattering: this.m_raymarchScattering,
+                higherOrderScatteringTexture: this.m_higherOrderScatteringTexture,
+                accurateShadowScattering: this.m_accurateShadowScattering,
+                correctAltitude: this.m_correctAltitude,
+                constrainCamera: this.m_constrainCamera
+            }
+        };
+    }
+
     getCurrentDate(): Date {
         return this.currentDate ?? this.targetDate ?? new Date();
     }
@@ -1330,6 +1438,10 @@ export class AtmosphereSystem {
                 this.m_skyEnvironmentNode = skyEnvNode;
                 const vrm = this.mapView.mapRenderingManager.viewRenderManager;
                 skyEnvNode.aoFactorTextureNode = vrm ? vrm.ssaoFactorTextureNode : null;
+                // The environment capture is deferred while the camera moves;
+                // ask for the still frame that performs it (on-demand loop).
+                (skyEnvNode as { onNeedsRender?: () => void }).onNeedsRender = () =>
+                    vrm?.onNeedsRender?.();
                 scene.environmentNode = skyEnvNode as THREE.Scene["environmentNode"];
             } else {
                 scene.backgroundNode = null;
@@ -1517,6 +1629,9 @@ export class AtmosphereSystem {
      */
     private updateLocalFogVolumes(volumes?: LocalFogVolumeConfig[]): void {
         if (volumes === undefined) return;
+        this.m_localFogVolumesSource = JSON.parse(
+            JSON.stringify(volumes)
+        ) as LocalFogVolumeConfig[];
         const instances: LocalFogVolumeInstance[] = [];
         const projection = this.mapView?.projection;
         if (projection != null && projection.type === ProjectionType.Spherical) {

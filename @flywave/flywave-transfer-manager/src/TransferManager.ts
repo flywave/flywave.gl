@@ -86,8 +86,10 @@ export class TransferManager implements ITransferManager {
         try {
             if (retryCount < maxRetries) {
                 const response = await fetchFunction(url, init);
-                // Return response when successful or empty
-                if (response.status === 200 || response.status === 204) {
+                // 200/204 = 完整响应；206 = Range 请求的分块响应。
+                // 206 必须在这里放行：Nanite 单文件容器按 Range 取页/贴图，
+                // 旧逻辑只认 200/204，会把 206 当失败重试 5 次后抛错。
+                if (response.status === 200 || response.status === 204 || response.status === 206) {
                     return response;
                 } else if (response.status >= 400 && response.status < 500) {
                     // Prevent further retries in case of a client error code

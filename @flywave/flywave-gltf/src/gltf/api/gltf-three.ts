@@ -1,9 +1,5 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
-import {
-    createGaussianSplatPlaceholder,
-    startGaussianSplatPlaceholders
-} from "./gaussian-splat-mesh";
 import { FlywaveStandardMaterial } from "@flywave/flywave-materials";
 import {
     type Camera,
@@ -39,6 +35,7 @@ import {
     NearestFilter,
     NearestMipmapLinearFilter,
     NearestMipmapNearestFilter,
+    NoColorSpace,
     NumberKeyframeTrack,
     OrthographicCamera,
     PerspectiveCamera,
@@ -64,6 +61,10 @@ import type {
     GLTFNodePostprocessed,
     GLTFPostprocessed
 } from "../types/gltf-postprocessed-schema";
+import {
+    createGaussianSplatPlaceholder,
+    startGaussianSplatPlaceholders
+} from "./gaussian-splat-mesh";
 
 interface ConversionOptions {
     preserveHierarchy?: boolean;
@@ -238,9 +239,7 @@ function createDefaultMaterial(
     // material can fade the cutoff with the sampled mip level; give it the
     // base color texture + UV channel it needs (see FlywaveStandardMaterial).
     const baseColorInfo = gltfMaterial.pbrMetallicRoughness?.baseColorTexture;
-    const baseColorTexture = baseColorInfo
-        ? textureMap.get(baseColorInfo.texture.id)
-        : undefined;
+    const baseColorTexture = baseColorInfo ? textureMap.get(baseColorInfo.texture.id) : undefined;
     // FlywaveStandardMaterial extends MeshStandardNodeMaterial and applies the
     // engine's per-pixel SSAO factor to the final lit output (sky/background
     // pixels never pass through a material, so they are exempt by construction).
@@ -285,6 +284,22 @@ function withTexCoordChannel(texture: Texture, texCoord: number | undefined): Te
     return clone;
 }
 
+/**
+ * One glTF image may be referenced by several slots (and several materials).
+ * Color slots (baseColor, emissive) and data slots (normal,
+ * metallicRoughness, occlusion) need different decode spaces, and three
+ * chooses the GPU texture format from `texture.colorSpace` at upload — so
+ * tagging the shared instance would leak one slot's space into another
+ * (e.g. a normal map decoded as sRGB). Clone whenever the requested space
+ * differs; the clone shares the decoded image, only the GPU upload differs.
+ */
+function withColorSpace(texture: Texture, colorSpace: Texture["colorSpace"]): Texture {
+    if (texture.colorSpace === colorSpace) return texture;
+    const clone = texture.clone();
+    clone.colorSpace = colorSpace;
+    return clone;
+}
+
 function applyPbrProperties(
     gltfMaterial: GLTFMaterialPostprocessed,
     material: MeshStandardNodeMaterial,
@@ -300,9 +315,9 @@ function applyPbrProperties(
     }
 
     if (pbr.baseColorTexture) {
-        const texture = textureMap.get(pbr.baseColorTexture.texture.id);
-        if (texture) {
-            texture.colorSpace = SRGBColorSpace;
+        const source = textureMap.get(pbr.baseColorTexture.texture.id);
+        if (source) {
+            const texture = withColorSpace(source, SRGBColorSpace);
             material.map = withTexCoordChannel(texture, pbr.baseColorTexture.texCoord);
             // glTF MASK cutout relies solely on the baseColor texture's own
             // alpha channel × alphaTest. Do NOT also assign alphaMap: in the
@@ -317,8 +332,9 @@ function applyPbrProperties(
     material.roughness = pbr.roughnessFactor ?? material.roughness;
 
     if (pbr.metallicRoughnessTexture) {
-        const tex = textureMap.get(pbr.metallicRoughnessTexture.texture.id);
-        if (tex) {
+        const source = textureMap.get(pbr.metallicRoughnessTexture.texture.id);
+        if (source) {
+            const tex = withColorSpace(source, NoColorSpace);
             material.metalnessMap = withTexCoordChannel(tex, pbr.metallicRoughnessTexture.texCoord);
             material.roughnessMap = material.metalnessMap;
         }
@@ -332,8 +348,9 @@ function applyNormalProperties(
 ): void {
     if (!gltfMaterial.normalTexture) return;
 
-    const tex = textureMap.get(gltfMaterial.normalTexture.texture.id);
-    if (tex) {
+    const source = textureMap.get(gltfMaterial.normalTexture.texture.id);
+    if (source) {
+        const tex = withColorSpace(source, NoColorSpace);
         material.normalMap = withTexCoordChannel(tex, gltfMaterial.normalTexture.texCoord);
         material.normalScale = new Vector2(
             gltfMaterial.normalTexture.scale ?? 1.0,
@@ -348,9 +365,9 @@ function applyEmissiveProperties(
     textureMap: Map<string, Texture>
 ): void {
     if (gltfMaterial.emissiveTexture) {
-        const tex = textureMap.get(gltfMaterial.emissiveTexture.texture.id);
-        if (tex) {
-            tex.colorSpace = SRGBColorSpace;
+        const source = textureMap.get(gltfMaterial.emissiveTexture.texture.id);
+        if (source) {
+            const tex = withColorSpace(source, SRGBColorSpace);
             material.emissiveMap = withTexCoordChannel(tex, gltfMaterial.emissiveTexture.texCoord);
         }
     }
@@ -371,15 +388,16 @@ function applyOcclusionProperties(
 ): void {
     if (!gltfMaterial.occlusionTexture) return;
 
-    const tex = textureMap.get(gltfMaterial.occlusionTexture.texture.id);
-    if (!tex) return;
+    const source = textureMap.get(gltfMaterial.occlusionTexture.texture.id);
+    if (!source) return;
 
     // A 1x1 occlusion image is an exporter placeholder (commonly a solid black
     // texel). Used as `aoMap` it multiplies the whole indirect term by zero and
     // the model renders as a black silhouette; treat it as "no occlusion".
-    const image = tex.image as { width?: number; height?: number } | null | undefined;
+    const image = source.image as { width?: number; height?: number } | null | undefined;
     if ((image?.width ?? 0) <= 1 && (image?.height ?? 0) <= 1) return;
 
+    const tex = withColorSpace(source, NoColorSpace);
     material.aoMap = withTexCoordChannel(tex, gltfMaterial.occlusionTexture.texCoord);
     material.aoMapIntensity = gltfMaterial.occlusionTexture.strength ?? 1.0;
 }

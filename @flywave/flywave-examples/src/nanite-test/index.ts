@@ -24,6 +24,7 @@ import {
     Matrix4,
     Mesh,
     MeshStandardNodeMaterial,
+    PlaneGeometry,
     Quaternion,
     Vector3,
     type DirectionalLight,
@@ -48,7 +49,7 @@ const FOREST_RADIUS = 180;
  * 放在新林场（半径 180）的西缘外，从林内看是独立的 1:1 对照树。 */
 const SOURCE_PAIR_X = -210;
 
-/** Resource URL override: `?url=/nanite/truck.nanite.json` for a smoke test. */
+/** Resource URL override: `?url=/nanite/truck.nanite` for a smoke test. */
 /** 误差目标（像素）：`?err=2` 起始，运行中 [ / ] 键 ±0.5 实时调——直接换算成割集三角形预算 */
 /**
  * 默认 2.5px（2026-12-04 在基准场景实测选定：用户钉定机位 + forest-layout 快照，
@@ -67,7 +68,7 @@ const ERROR_TARGET_FROM_URL = (() => {
 })();
 
 const RESOURCE_URL =
-    new URLSearchParams(window.location.search).get("url") ?? "/nanite/hornbeam.nanite.json";
+    new URLSearchParams(window.location.search).get("url") ?? "/nanite/hornbeam.nanite";
 
 function createStatusOverlay(): HTMLDivElement {
     const status = document.createElement("div");
@@ -142,6 +143,9 @@ async function main(): Promise<void> {
     const params = new URLSearchParams(window.location.search);
     // ?solo=1：单树标定台（机位写死；声明须在 createExampleMap 之前）
     const solo = params.get("solo") === "1";
+    // ?shadowtest=1：单树 + 一块水平地面 + 强制开阴影——检查树投到地面的影子
+    // （Nanite 链的投射/接收；放在默认机位对着的双盒位置旁，避免再调机位）
+    const shadowtest = params.get("shadowtest") === "1";
     // ?planar=1：平面（mercator）投影台架——同一套 Nanite 场景换平面投影，
     // 检查割集/RTE/锚点/阴影/后处理在无曲率世界上是否出问题。
     const planar = params.get("planar") === "1";
@@ -237,7 +241,7 @@ async function main(): Promise<void> {
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的
             // 开关会被这次重置抹掉）
-            enableShadows: params.get("shadows") === "1",
+            enableShadows: shadowtest || params.get("shadows") === "1",
             // theme.nanite 接线验证（?themenanite=1）：值故意与页面默认（err2.5/混合/bias1）不同，
             // 状态栏读引擎态，能直接看出主题是否生效
             nanite: themenanite
@@ -256,14 +260,31 @@ async function main(): Promise<void> {
         // zoomLevel 钳在 20——保存/还原视角时用 zoomLevel 会退到 117m。按 design-core
         // 的保存口径（target + zoomLevel + tilt + heading 一次 lookAt 还原）必须放开上限。
         maxZoomLevel: 24,
-        lookAt: solo
+        lookAt: shadowtest
             ? {
-                  // 单树标定机位（用户人工摆定，引擎态写死）
-                  target: { lat: 37.400305177426915, lng: 123.80044978896997, alt: 0 },
-                  zoomLevel: 20,
-                  tilt: 60.13346745224822,
-                  heading: 155.1179671034464
+                  // 阴影测试专用机位：锚点原点的一棵树 + 地面，斜俯视同时看到树和影子。
+                  // `?shadowdist=N`：小树（如 3m 的 linden）用近距，缺省 60m 框 16m 的 hornbeam。
+                  target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
+                  distance: Number.parseFloat(params.get("shadowdist") ?? "") || 60,
+                  tilt: 55,
+                  heading: 135
               }
+            : solo
+            ? params.get("at") === "origin"
+                ? {
+                      // `?at=origin`：锚点原点近景（小树调试；配合 nopin 跳过钉死矩阵）
+                      target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
+                      distance: 10,
+                      tilt: 60,
+                      heading: 155
+                  }
+                : {
+                      // 单树标定机位（用户人工摆定，引擎态写死）
+                      target: { lat: 37.400305177426915, lng: 123.80044978896997, alt: 0 },
+                      zoomLevel: 20,
+                      tilt: 60.13346745224822,
+                      heading: 155.1179671034464
+                  }
             : planar
               ? {
                     // 平面（mercator）默认机位：直接框住锚点森林。球面那套默认机位
@@ -302,6 +323,11 @@ async function main(): Promise<void> {
                   }
     });
     logExampleInfo("nanite-test", mapView);
+
+    // `?fog=0`：关掉主题雾（诊断远处植被被雾色洗白；与 Nanite 资产无关）。
+    if (params.get("fog") === "0") {
+        mapView.fog.enabled = false;
+    }
 
     // 非 solo 默认机位由上面 createExampleMap 的 lookAt 一次性设定（design-core 口径：
     // target + zoomLevel + tilt + heading 一次提交；不要再叠加世界矩阵覆盖——矩阵只改相机、
@@ -351,7 +377,7 @@ async function main(): Promise<void> {
 
     const loader = new NaniteLoader();
     // `?assets=a,b`：多资产 bench（跨 pipeline/HZB 共享路径的真实消费者）。
-    // 主资产照旧 RESOURCE_URL，附加资产从 /nanite/v3/<名>.nanite.json 加载，
+    // 主资产照旧 RESOURCE_URL，附加资产从 /nanite/v3/<名>.nanite 加载（v4 单文件容器），
     // 实例按下标轮询分配（物种在林丛间交错）。
     const extraNames = (params.get("assets") ?? "")
         .split(",")
@@ -359,9 +385,11 @@ async function main(): Promise<void> {
         .filter(Boolean);
     const tree = await loader.load(RESOURCE_URL);
     const trees = [tree];
-    const treeLabels = [RESOURCE_URL.split("/").pop()?.replace(/\.nanite\.json$/, "") ?? "primary"];
+    const treeLabels = [
+        RESOURCE_URL.split("/").pop()?.replace(/\.nanite(?:\.json)?$/, "") ?? "primary"
+    ];
     for (const name of extraNames) {
-        const extra = await loader.load(`/nanite/v3/${name}.nanite.json`);
+        const extra = await loader.load(`/nanite/v3/${name}.nanite`);
         trees.push(extra);
         treeLabels.push(name);
     }
@@ -524,8 +552,9 @@ async function main(): Promise<void> {
     const minimalCount = countRaw ? Number.parseInt(countRaw, 10) : NaN;
     // ?solo=1：单树标定台——与 ?count=1 同一棵树（0 号在 (0,-60)），机位写死
     // （用户 2026-12-03 人工摆定的冠层近景视角，软/硬路径 A/B 固定基准位）
-    const minimal = solo || (Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8);
-    const spawnCount = minimal ? (solo ? 1 : minimalCount) : FOREST_COUNT;
+    const minimal =
+        solo || shadowtest || (Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8);
+    const spawnCount = shadowtest ? 1 : minimal ? (solo ? 1 : minimalCount) : FOREST_COUNT;
     // WPO 参数（见下方 "WPO" 段）
     const wpoModeRaw = params.get("wpo");
     const wpoMode = wpoModeRaw === "static" || wpoModeRaw === "sway" ? wpoModeRaw : null;
@@ -680,9 +709,17 @@ async function main(): Promise<void> {
         // 多资产：按下标轮询分配物种（0 号恒为主资产）；单资产时退化为原行为
         const src = trees[i % trees.length];
         const instance = i === 0 ? tree : src.instantiate();
-        if (minimal) {
-            // 确定性横排：间距 9m，朝向 0，等比 1——只留下"树的数量"这一个变量
-            instance.position.set((i - (spawnCount - 1) / 2) * 9, -60, 0);
+        if (shadowtest) {
+            // 锚点原点：默认机位（50m / Tilt 60° / Hdg −145°）正对锚点，树与地面在视野中心
+            instance.position.set(0, 0, 0);
+        } else if (minimal) {
+            // 确定性横排：间距 9m，朝向 0，等比 1——只留下"树的数量"这一个变量。
+            // `?at=origin`：把最小实例放到锚点原点（配合 solo 近景机位复现小树）。
+            if (params.get("at") === "origin") {
+                instance.position.set(0, 0, 0);
+            } else {
+                instance.position.set((i - (spawnCount - 1) / 2) * 9, -60, 0);
+            }
         } else if (pinnedInstances[i]) {
             // 基准场景快照：位置 / 绕 Z 转角 / 三轴缩放原样还原（含 0 号对照位）
             const [x, y, z, rotationZ, scaleX, scaleY, scaleZ] = pinnedInstances[i];
@@ -714,6 +751,36 @@ async function main(): Promise<void> {
             instance.windSway = { swayMagnitude: 0.3 };
         }
         group.add(instance);
+    }
+
+    // ?shadowtest=1：一块水平地面（锚点切空间 z=0，普通网格接收 CSM 阴影），
+    // 树在 (31.5,-60)（与 ?box=1 红盒同址），用于检查树→地面的投影是否正确。
+    let shadowGround: Mesh | null = null;
+    if (shadowtest) {
+        shadowGround = new Mesh(
+            // 60m 见方：只包住树和影子，避免过大的接收面把 CSM 级联撑粗（树影会糊成实心块）
+            new PlaneGeometry(60, 60),
+            new MeshStandardNodeMaterial({ color: 0x8f9aa8, roughness: 0.95, metalness: 0 })
+        );
+        shadowGround.name = "nanite-shadow-ground";
+        shadowGround.receiveShadow = true;
+        shadowGround.position.set(0, 0, 0);
+        group.add(shadowGround);
+        tree.receiveShadow = true;
+    }
+    // ?shadowtest=1&shadowref=1：树旁一个普通网格对照盒——它的影子走 three 原生阴影链，
+    // 与 Nanite 树的影子同灯同地，用来区分"Nanite 链影子错"还是"灯光/机位本来如此"。
+    let shadowRef: Mesh | null = null;
+    if (shadowtest && params.get("shadowref") === "1") {
+        shadowRef = new Mesh(
+            new BoxGeometry(2, 2, 2),
+            new MeshStandardNodeMaterial({ color: 0xff5555, roughness: 0.7, metalness: 0 })
+        );
+        shadowRef.name = "nanite-shadow-ref";
+        shadowRef.castShadow = true;
+        shadowRef.receiveShadow = true;
+        shadowRef.position.set(12, 0, 1);
+        group.add(shadowRef);
     }
 
     // ─── WPO（UE 材质的 World Position Offset）──────────────────────────────
@@ -817,13 +884,13 @@ async function main(): Promise<void> {
         }
     }
 
-    // `?truck=1`：把 Nanite 卡车资产（/nanite/truck.nanite.json）放进同一场景，
+    // `?truck=1`：把 Nanite 卡车资产（/nanite/truck.nanite）放进同一场景，
     // 摆在林外空地并把相机对准它们，用来直接看卡车模型的渲染效果。
     // 位置按锚点切空间换算（与遮挡盒同一套换算），实例 z 抬到资产包围盒底面贴地。
     // `?truck=1&pose=` 指定的默认机位会被卡车展示视角覆盖（只影响本模式）。
     if (params.get("truck") === "1") {
         try {
-            const truckAsset = await loader.load("/nanite/truck.nanite.json");
+            const truckAsset = await loader.load("/nanite/truck.nanite");
             // 同遮挡盒：走 mapView.projection，球面/平面通用。
             const anchorEcef = mapView.projection.projectPoint(
                 new GeoCoordinates(ANCHOR.lat, ANCHOR.lng, ANCHOR.alt),
@@ -837,7 +904,11 @@ async function main(): Promise<void> {
             const targetEcef = targetLocal.clone().applyQuaternion(group.quaternion).add(anchorEcef);
             const targetGeo = mapView.projection.unprojectPoint(targetEcef);
             mapView.lookAt({
-                target: { lat: targetGeo.latitude, lng: targetGeo.longitude, alt: 0 },
+                target: {
+                    latitude: targetGeo.latitude,
+                    longitude: targetGeo.longitude,
+                    altitude: 0
+                },
                 distance: 190,
                 tilt: 45,
                 heading: 0
@@ -1891,6 +1962,7 @@ async function main(): Promise<void> {
         loader,
         tree,
         group,
+        shadowTest: shadowtest ? { ground: shadowGround, tree, ref: shadowRef } : null,
         occluder: occluderHandle,
         wpo: { mode: wpoMode, amplitude: wpoAmp, disableDistance: wpoDist, offsetOf: wpoOffsetOf },
         // 与 flywave-map-viewer `useCameraState` / flywave-design-core

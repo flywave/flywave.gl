@@ -37,6 +37,8 @@ export class TextureCacheLoader {
             });
 
             texture.flipY = false;
+            // Stratum textures are photographic color images (sRGB-encoded).
+            texture.colorSpace = THREE.SRGBColorSpace;
             texture.needsUpdate = true;
 
             this._cache.set(key, texture);

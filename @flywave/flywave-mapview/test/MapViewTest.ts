@@ -1923,6 +1923,38 @@ describe("MapView", function () {
                     expect(cameraAltitude(mapView)).to.be.closeTo(500, ALT_EPS);
                 });
 
+                it("ceiling below the enforced floor is ignored", function () {
+                    // Regression: a data set with no vertical extent derives a
+                    // zero ceiling. Applying it after the floor pinned the camera
+                    // at 0m, where every ground pick lands on the camera itself
+                    // and the view can never be lifted again.
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        minCameraHeight: 50,
+                        minCameraHeightFloor: true,
+                        maxCameraHeight: 0
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 200));
+
+                    (mapView as any).applyCameraAltitudeConstraints(0);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(200, ALT_EPS);
+                });
+
+                it("non-positive ceiling is ignored", function () {
+                    mapView = new MapView({
+                        ...mapViewOptions,
+                        projection,
+                        maxCameraHeight: 0
+                    });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 40));
+
+                    (mapView as any).applyCameraAltitudeConstraints(undefined);
+
+                    expect(cameraAltitude(mapView)).to.be.closeTo(40, ALT_EPS);
+                });
+
                 it("ceiling leaves a camera below the ceiling untouched", function () {
                     mapView = new MapView({
                         ...mapViewOptions,
@@ -1964,6 +1996,45 @@ describe("MapView", function () {
                     expect(eye.latitude).to.be.closeTo(10, 1e-6);
                     expect(eye.longitude).to.be.closeTo(20, 1e-6);
                     expect(eye.altitude!).to.be.closeTo(500, ALT_EPS);
+                });
+
+                it("degenerate (single point) bounds do not pin the eye", function () {
+                    // Regression: a single-point data set yields zero-span bounds.
+                    // Clamping the eye into them pinned the camera onto the point
+                    // every frame, so no gesture could ever move the view away.
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    placeCameraAt(mapView, new GeoCoordinates(10, 20, 500));
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(0, 0),
+                        new GeoCoordinates(0, 0)
+                    );
+                    const positionBefore = mapView.camera.position.clone();
+
+                    (mapView as any).constrainCameraPositionToBounds();
+
+                    expect(mapView.camera.position).deep.equals(positionBefore);
+                });
+
+                it("degenerate (single point) bounds do not pin the view target", function () {
+                    // Regression: the view center was clamped into the zero-area
+                    // box, so every pan gesture was undone on the next frame and
+                    // the map could not be moved away from the single point.
+                    mapView = new MapView({ ...mapViewOptions, projection });
+                    mapView.lookAt({
+                        target: new GeoCoordinates(20, 20, 0),
+                        distance: 500,
+                        tilt: 0
+                    });
+                    mapView.geoMaxBounds = new GeoBox(
+                        new GeoCoordinates(0, 0),
+                        new GeoCoordinates(0, 0)
+                    );
+
+                    (mapView as any).updateLookAtSettings();
+
+                    const target = mapView.projection.unprojectPoint(mapView.worldTarget);
+                    expect(target.longitude).to.be.closeTo(20, 1e-3);
+                    expect(target.latitude).to.be.closeTo(20, 1e-3);
                 });
 
                 it("bounds with altitude clamp the eye altitude both ways", function () {

@@ -1216,25 +1216,38 @@ export class NaniteSoftwareRaster {
     private triangleMaterial(record: { cluster: Node }, triIndex: Node): Node {
         const uints = this.m_pipeline.uintsNode;
         const c = record.cluster;
-        const runOffset = uints.element(uint(this.m_pipeline.runOffsetOffset).add(c)).toVar();
-        const runCount = uints.element(uint(this.m_pipeline.runCountOffset).add(c)).toVar();
-        const mat = uint(0).toVar();
-        const acc = uint(0).toVar();
-        const found = uint(0).toVar();
-        Loop({ name: 'matRange', start: uint(0), end: runCount, type: 'uint' }, ({ matRange }) => {
-            const at = runOffset.add(matRange).mul(uint(3)).add(uint(this.m_pipeline.runsOffset));
-            const count = uints.element(at.add(uint(2))).div(uint(3));
-            // run 的三角形数相对簇起点，必须拿簇内三角形号比
-            const hit = found.equal(uint(0)).and(triIndex.lessThan(acc.add(count)));
-            If(hit, () => {
-                mat.assign(uints.element(at));
-                found.assign(uint(1));
-            });
-            If(found.equal(uint(0)), () => {
-                acc.assign(acc.add(count));
-            });
-        });
-        return mat;
+        // 必须包在 Fn 里：If 只能在 TSL 构建栈内创建（JS 侧直接展开会让
+        // three.tsl.js 的 If 拿到 null builder）。Fn 同时把展开体延迟到着色器构建。
+        return Fn(() => {
+            const runOffset = uints.element(uint(this.m_pipeline.runOffsetOffset).add(c)).toVar();
+            const runCount = uints.element(uint(this.m_pipeline.runCountOffset).add(c)).toVar();
+            const mat = uint(0).toVar();
+            const acc = uint(0).toVar();
+            const found = uint(0).toVar();
+            // 【JS 侧展开，禁止动态 end 的 TSL Loop】：`Loop({ end: runCount })` 里
+            // runCount 是 storage 读节点，这条动态循环在本机 WebGPU 下**一次都不执行**
+            // （found 恒 0 → 所有像素回落到材质 0 的灰白 Cap 贴图，Linden 远景"白叶"
+            // 的根因，2026-12-10）。每簇材质 run 数受构建链约束（≤4），固定展开即可；
+            // 展开次数用 UE 上限 NANITE_MAX_CLUSTER_MATERIALS 的保守值 8。
+            const MAX_RUNS = 8;
+            for (let k = 0; k < MAX_RUNS; k++) {
+                const at = runOffset.add(uint(k)).mul(uint(3)).add(uint(this.m_pipeline.runsOffset));
+                const count = uints.element(at.add(uint(2))).div(uint(3));
+                // run 的三角形数相对簇起点，必须拿簇内三角形号比
+                If(uint(k).lessThan(runCount), () => {
+                    If(found.equal(uint(0)), () => {
+                        If(triIndex.lessThan(acc.add(count)), () => {
+                            mat.assign(uints.element(at));
+                            found.assign(uint(1));
+                        });
+                    });
+                    If(found.equal(uint(0)), () => {
+                        acc.assign(acc.add(count));
+                    });
+                });
+            }
+            return mat;
+        })();
     }
 
     /**
@@ -1825,7 +1838,9 @@ export class NaniteSoftwareRaster {
             // 只画本材质的像素：可见性缓冲是全部光栅组共用的，每个像素只有一个胜出三角形；
             // 材质 m 的全屏网格必须丢掉属于别的材质的像素，否则会用 m 的贴图去采别人的 UV
             // （UE NaniteShadeBinning：像素按三角形所属的 raster bin 分进各材质的着色 bin）
-            const matVar = this.triangleMaterial(record, triVar);
+            // toVar：同一像素的 alphaTest / color / 法线链都会用材质号，固定展开的
+            // run 查表不能在每个引用点重复展开
+            const matVar = this.triangleMaterial(record, triVar).toVar();
             const discardCheck = () =>
                 Discard(
                     payloadVar
@@ -2087,23 +2102,33 @@ export class NaniteSoftwareRaster {
             // 【resolve 颜色探针】（?viz=，诊断专用）：只替换 colorNode，拉取链/
             // alphaTest/深度路径全部不动——逐通道定位是纹理采样、UV、mip 还是
             // 光照法线的锅。
+            // 所有探针都必须保留 discardCheck：可见性缓冲是全材质共用的，丢掉它
+            // 会让每个全屏网格都写别的材质的像素（后画的覆盖先画的），探针结果
+            // 完全失真（2026-12-10 Linden 白叶排查踩坑）。
             const viz = getResolveViz();
+            const vizNode = (node: Node): Node =>
+                Fn(() => {
+                    discardCheck();
+                    return node;
+                })();
             if (viz === "flat") {
                 const c = [
                     [1.0, 0.15, 0.1],
                     [0.15, 1.0, 0.1],
                     [0.15, 0.15, 1.0]
                 ][m % 3];
-                material.colorNode = vec3(float(c[0]), float(c[1]), float(c[2]));
+                material.colorNode = vizNode(vec3(float(c[0]), float(c[1]), float(c[2])));
             } else if (viz === "uv") {
-                material.colorNode = vec4(uvFinalVar.mul(8.0).fract(), 0.0, 1.0);
+                material.colorNode = vizNode(vec4(uvFinalVar.mul(8.0).fract(), 0.0, 1.0));
             } else if (viz === "mip") {
                 // mip 0 → 1/7（暗灰），mip 6 → 1（白）
-                material.colorNode = vec3(mipVar.add(1.0).div(7.0));
+                material.colorNode = vizNode(vec3(mipVar.add(1.0).div(7.0)));
             } else if (viz === "tex" && definition.map) {
-                material.colorNode = texture(definition.map as never, uvFinalVar).level(0.0);
+                material.colorNode = vizNode(
+                    texture(definition.map as never, uvFinalVar).level(0.0)
+                );
             } else if (viz === "norm") {
-                material.colorNode = normalViewVar.mul(0.5).add(0.5);
+                material.colorNode = vizNode(normalViewVar.mul(0.5).add(0.5));
             }
 
             const mesh = new Mesh(geometry, material);

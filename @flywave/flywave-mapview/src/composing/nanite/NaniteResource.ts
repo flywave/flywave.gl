@@ -34,7 +34,7 @@ interface NaniteSectionView {
     bytes: number;
 }
 
-/** Manifest (`*.nanite.json`) subset required at runtime. */
+/** Container manifest subset required at runtime. */
 export interface NaniteResourceMeta {
     format: string;
     version: number;
@@ -61,6 +61,8 @@ export interface NaniteResourceMeta {
         metallicRoughnessTexture?: number;
         alphaMode?: "MASK" | "BLEND";
         alphaCutoff?: number;
+        /** 叶子材质（glTF extras.foliage）：启用 UE Two Sided Foliage 透光项 */
+        foliage?: boolean;
     }>;
     textures: Array<{ file: string; mime: string }>;
     sections: Record<string, NaniteSectionView>;

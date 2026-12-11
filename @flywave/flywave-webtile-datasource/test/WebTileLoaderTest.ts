@@ -77,6 +77,36 @@ describe("WebTileLoader", function () {
             });
         });
 
+        it("should tag raster imagery textures as sRGB", function () {
+            // Color management contract: raster web tiles (JPEG/PNG) are
+            // sRGB-encoded. Sampled as linear data they render ~2.4x too
+            // bright, so the loader tags every image-backed texture.
+            const rasterTexture = new THREE.Texture();
+            getTextureStub.resolves([rasterTexture, copyRightInfo]);
+            const tileLoader = new WebTileLoader(dataSource, tile, dataProvider);
+
+            return expect(tileLoader.loadAndDecode()).to.eventually.be.fulfilled.then(() => {
+                expect(rasterTexture.colorSpace).to.equal(THREE.SRGBColorSpace);
+            });
+        });
+
+        it("should not re-tag render-target textures", function () {
+            // Vector tiles are rendered into a render target already in the
+            // renderer's working color space; forcing sRGB would double-decode.
+            const renderTargetTexture = new THREE.Texture();
+            (
+                renderTargetTexture as THREE.Texture & {
+                    isRenderTargetTexture?: boolean;
+                }
+            ).isRenderTargetTexture = true;
+            getTextureStub.resolves([renderTargetTexture, copyRightInfo]);
+            const tileLoader = new WebTileLoader(dataSource, tile, dataProvider);
+
+            return expect(tileLoader.loadAndDecode()).to.eventually.be.fulfilled.then(() => {
+                expect(renderTargetTexture.colorSpace).to.equal(THREE.NoColorSpace);
+            });
+        });
+
         it("should not enforce blending if data source is fully opaque", function () {
             const tileLoader = new WebTileLoader(dataSource, tile, dataProvider);
 

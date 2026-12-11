@@ -45,6 +45,12 @@
   api-extractor 跟不到符号就报 `Internal Error: Unable to follow symbol for "GPUAdapter"`
   并把 `npm run build-typings` 打挂（2026-12-09 实例：`requiredNaniteFeatures`）。
   导出签名只用结构类型（如 `NaniteGpuFeaturesLike = { features: { has(string): boolean } }`）。
+  **同一类还会出现在 `@ts-nocheck` 的引擎文件里**：2026-12-10 `NaniteRenderer.ts` 的公开字段
+  `lastShadowView: ShadowViewRecord | null` 用了不存在的 `ShadowViewRecord`（正确名是
+  `NaniteShadowViewRecord`），tsc 被 `@ts-nocheck` 放过、d.ts 原样泄漏，api-extractor 报
+  `Unable to follow symbol for "ShadowViewRecord"`。修完后把该公开接口用到的局部
+  `RenderTargetSize` 一并 `export`，避免下一轮打包再炸。排查看 `@flywave/*/lib/**/*.d.ts`
+  的导出类型位，不只看非 nocheck 文件。
 - exports 映射：`.`（import/require/types）、`./decoder`、`./package.json`。
 
 ## 外部应用接入指引（回答"怎么用"时的标准答案）

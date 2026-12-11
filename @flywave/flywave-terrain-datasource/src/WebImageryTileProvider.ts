@@ -196,6 +196,20 @@ export class WebImageryTileProvider extends ResourceProvider<
      * @param texture - The texture to configure
      */
     private configureTexture(texture: THREE.Texture) {
+        // Web tiles are sRGB-encoded color images (JPEG/PNG). Without the
+        // flag three samples them as linear data (rgba8unorm): mid-tones
+        // come out ~2.4x too bright and the imagery looks washed out next to
+        // glTF content (whose loader tags sRGB). Every texture this provider
+        // creates passes through here — the provider's own texture and the
+        // ones re-created from cached ImageBitmaps / composed mosaics, which
+        // start from NoColorSpace.
+        // Render-target textures already hold the renderer's working-space
+        // colors and must not be re-tagged.
+        if (
+            !(texture as THREE.Texture & { isRenderTargetTexture?: boolean }).isRenderTargetTexture
+        ) {
+            texture.colorSpace = THREE.SRGBColorSpace;
+        }
         texture.minFilter = THREE.LinearMipmapLinearFilter;
         texture.magFilter = THREE.LinearFilter;
         texture.generateMipmaps = true;

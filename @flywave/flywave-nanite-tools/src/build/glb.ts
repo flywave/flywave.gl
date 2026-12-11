@@ -76,6 +76,8 @@ interface GlbMaterial {
         metallicRoughnessTexture?: { index: number };
     };
     normalTexture?: { index: number };
+    /** Blender custom properties (`export_extras=True`); the conversion marks foliage materials. */
+    extras?: { foliage?: boolean };
 }
 
 interface GlbNode {
@@ -224,6 +226,10 @@ export function parseGlb(buffer: ArrayBuffer, options: GlbParseOptions = {}): Gl
         }
         if (m.alphaMode === 'MASK' && typeof m.alphaCutoff === 'number') {
             info.alphaCutoff = m.alphaCutoff;
+        }
+        // SpeedTree 叶子材质（Blender 自定义属性）：启用 UE Two Sided Foliage 的透光项
+        if (m.extras?.foliage === true) {
+            info.foliage = true;
         }
         return info;
     });

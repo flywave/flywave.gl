@@ -90,6 +90,7 @@ import { type PickResult, PickHandler } from "./PickHandler";
 import { PoiManager } from "./poi/PoiManager";
 import { PoiTableManager } from "./poi/PoiTableManager";
 import { PolarTileDataSource } from "./PolarTileDataSource";
+import { type MapRenderState, readMapRenderState } from "./MapRenderState";
 import { ScreenProjector } from "./ScreenProjector";
 import { type FrameStats, PerformanceStatistics } from "./Statistics";
 import { SurfaceCapturePass } from "./surface-capture/SurfaceCapturePass";
@@ -1972,6 +1973,19 @@ export class MapView extends EventDispatcher {
     }
 
     /**
+     * Returns a snapshot of the effective, currently-configurable render
+     * state: the values the engine is actually using, with defaults filled
+     * in, theme/runtime linkage applied and clamps reflected.
+     *
+     * This is the counterpart of {@link getThemeSync}, which only contains
+     * the explicit theme overrides. Read it instead of reconstructing state
+     * from the theme plus internal render-manager fields.
+     */
+    getRenderState(): MapRenderState {
+        return readMapRenderState(this);
+    }
+
+    /**
      * Apply a partial theme delta to the current resolved theme.
      *
      * @remarks
@@ -2399,6 +2413,24 @@ export class MapView extends EventDispatcher {
      */
     get mapAnchors(): MapAnchors {
         return this.m_mapAnchors;
+    }
+
+    /**
+     * Nanite 渲染系统（惰性创建，首个 .nanite 资产入场前可能是 undefined）。
+     * 宿主经它设置全局风（`naniteSystem?.setWind(...)`，UE WindDirectionalSource
+     * 的对应物；作用范围 = 声明 `mesh.windSway` 的资产）等运行时状态。
+     */
+    get naniteSystem(): NaniteSystem | undefined {
+        return this.m_naniteSystem;
+    }
+
+    /**
+     * Whether the theme asked for Nanite HZB occlusion culling
+     * (`theme.nanite.occlusion`, default true). The depth source is only fed
+     * to the Nanite system while this is enabled.
+     */
+    get naniteOcclusionEnabled(): boolean {
+        return this.m_naniteOcclusionEnabled;
     }
 
     /**
@@ -4430,17 +4462,26 @@ export class MapView extends EventDispatcher {
         const maxLng = bounds.northEast.longitude;
         const minLat = bounds.southWest.latitude;
         const maxLat = bounds.northEast.latitude;
+        // A zero-span axis is a wall without an inside: clamping a tilted eye
+        // into it pins the camera to that single longitude/latitude, and since
+        // the clamp runs every frame no gesture can ever move the view away
+        // (a single-point data set yields exactly such bounds). Leave the axis
+        // unconstrained instead of trapping the camera on the point.
+        const lngSpan = maxLng - minLng;
+        const latSpan = maxLat - minLat;
         // Sub-noise overshoot must NOT be corrected: the geo round-trip is not idempotent,
         // so a camera resting exactly on a wall reads back a few ulps past it every frame.
         // Rewriting the pose each frame for that would (a) never converge and (b) look like
         // a foreign camera write to MapControls, which would keep zeroing its smooth-zoom
         // damping — the wheel would stop working entirely while resting on a wall.
         const clampedLng =
+            lngSpan <= 0 ||
             Math.abs(geoCoords.longitude - minLng) < CAM_WALL_EPS ||
             Math.abs(geoCoords.longitude - maxLng) < CAM_WALL_EPS
                 ? geoCoords.longitude
                 : Math.min(Math.max(geoCoords.longitude, minLng), maxLng);
         const clampedLat =
+            latSpan <= 0 ||
             Math.abs(geoCoords.latitude - minLat) < CAM_WALL_EPS ||
             Math.abs(geoCoords.latitude - maxLat) < CAM_WALL_EPS
                 ? geoCoords.latitude
@@ -4492,20 +4533,36 @@ export class MapView extends EventDispatcher {
 
         const floorEnforced = this.m_options.minCameraHeightFloor === true;
         let constrainedAltitude = altitude;
+        // The altitude the floor/recovery just enforced (if any). A ceiling
+        // below it is unsatisfiable: applying it would undo the floor and pin
+        // the camera at ground level, where the controls cannot pick a ground
+        // point anymore and the view can never be lifted again.
+        let safetyFloor: number | undefined;
         if (floorEnforced) {
-            const floor = (groundElevation ?? 0) + this.minCameraHeight;
-            if (constrainedAltitude < floor - CAM_WALL_ALT_EPS) {
-                constrainedAltitude = floor;
+            safetyFloor = (groundElevation ?? 0) + this.minCameraHeight;
+            if (constrainedAltitude < safetyFloor - CAM_WALL_ALT_EPS) {
+                constrainedAltitude = safetyFloor;
             }
         } else if (groundElevation !== undefined) {
             const clearance = altitude - groundElevation;
             if (clearance < 0) {
-                constrainedAltitude = groundElevation + this.minCameraHeight;
+                safetyFloor = groundElevation + this.minCameraHeight;
+                constrainedAltitude = safetyFloor;
             }
         }
         const ceiling = this.m_options.maxCameraHeight;
-        if (ceiling !== undefined && constrainedAltitude > ceiling + CAM_WALL_ALT_EPS) {
-            constrainedAltitude = ceiling;
+        // A non-positive ceiling cannot host a perspective view (the eye must
+        // stay above the surface), and a ceiling below the enforced floor is
+        // contradictory. Such a ceiling is ignored instead of pushing the
+        // camera down to/under the ground.
+        const usableCeiling =
+            ceiling !== undefined &&
+            ceiling > 0 &&
+            (safetyFloor === undefined || ceiling >= safetyFloor)
+                ? ceiling
+                : undefined;
+        if (usableCeiling !== undefined && constrainedAltitude > usableCeiling + CAM_WALL_ALT_EPS) {
+            constrainedAltitude = usableCeiling;
         }
         if (constrainedAltitude === altitude) {
             return;
@@ -4654,11 +4711,22 @@ export class MapView extends EventDispatcher {
             this.update();
         }
         if (this.geoMaxBounds) {
-            ({ target, distance } = MapViewUtils.constrainTargetAndDistanceToViewBounds(
-                target,
-                distance,
-                this
-            ));
+            // A zero-area box has no interior to pan inside: clamping the view center
+            // into it pins the target to the single point and every pan gesture is
+            // undone on the next frame. Single-point data sets produce exactly such
+            // bounds, so the target wall is only enforced when the box has at least one
+            // real axis (a line-like box still clamps meaningfully in one direction).
+            const bounds = this.geoMaxBounds;
+            const hasPanAxis =
+                bounds.northEast.longitude - bounds.southWest.longitude > 0 ||
+                bounds.northEast.latitude - bounds.southWest.latitude > 0;
+            if (hasPanAxis) {
+                ({ target, distance } = MapViewUtils.constrainTargetAndDistanceToViewBounds(
+                    target,
+                    distance,
+                    this
+                ));
+            }
             // Wall the camera eye in as well: the constrain above clamps the view center
             // (target), but a tilted camera's eye can sit outside the bounds while looking
             // back into them. Runs inside the camera pipeline, so the clamped pose is what
@@ -5101,6 +5169,11 @@ export class MapView extends EventDispatcher {
             drawTime = PerformanceTimer.now();
         }
 
+        // Text and overlay content is display-referred: its colors are
+        // authored sRGB values and must reach the canvas unchanged, so these
+        // passes run without the output transform. The main scene's
+        // working-space -> sRGB encoding is baked into the VRM
+        // RenderPipeline (outputColorTransform).
         if (this.renderLabels && !this.m_pointOfView) {
             const savedColorSpace = this.m_renderer.outputColorSpace;
             this.m_renderer.outputColorSpace = THREE.ColorManagement.workingColorSpace;
@@ -5111,6 +5184,7 @@ export class MapView extends EventDispatcher {
         }
 
         if (this.m_overlaySceneRoot.children.length > 0) {
+            // Same pass-through convention as the text pass above.
             const savedColorSpace = this.m_renderer.outputColorSpace;
             this.m_renderer.outputColorSpace = THREE.ColorManagement.workingColorSpace;
             this.withSingleSampledCanvasPass(() =>

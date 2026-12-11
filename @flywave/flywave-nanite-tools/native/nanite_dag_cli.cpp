@@ -248,6 +248,7 @@ int main(int argc, char** argv)
         Out.F32(G.LODBounds.W);
         Out.F32(G.ParentLODError);
         Out.U32(G.MipLevel);
+        Out.U32(G.bRoot ? 1u : 0u);
     }
 
     Out.F32(DAG.TotalBounds.Min.X); Out.F32(DAG.TotalBounds.Min.Y); Out.F32(DAG.TotalBounds.Min.Z);

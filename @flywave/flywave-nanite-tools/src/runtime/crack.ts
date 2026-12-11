@@ -28,6 +28,8 @@ export interface CrackReport {
         cutClusters: number;
         triangles: number;
         multiEdges: number;
+        /** 无源锚（简化内部位移 > 容差）的角点出现次数；不参与跨簇锁校验。 */
+        unanchored: number;
         errors: string[];
     }>;
     ok: boolean;
@@ -239,6 +241,7 @@ export function crackTest(
         let totalClusters = 0;
         let totalTris = 0;
         let totalMulti = 0;
+        let totalUnanchored = 0;
         for (let k = 0; k < 8; k++) {
             const angle = (k / 8) * Math.PI * 2;
             const elev = k % 2 === 0 ? 0.35 : 1.2;
@@ -264,6 +267,12 @@ export function crackTest(
                 for (let i = 0; i + 8 < tris.length; i += 9) {
                     const trio = [0, 3, 6].map(o => [tris[i + o], tris[i + o + 1], tris[i + o + 2]] as [number, number, number]);
                     const ids = trio.map(p => registry.id(p[0], p[1], p[2]));
+                    // 无源锚 = 简化内部位移超过 weld 容差；它没有跨簇位置身份，
+                    // 不能参与锁校验（旧实现把 -1 当 id 编码，会产出 NaN 锚/假悬空）。
+                    if (ids.some(id => id < 0)) {
+                        totalUnanchored++;
+                        continue;
+                    }
                     for (const id of ids) {
                         const set = anchorClusters.get(id);
                         if (set) set.add(c);
@@ -312,16 +321,17 @@ export function crackTest(
                 }
                 if (count !== 1) continue; // count==2：闭边 ✓
                 if (sourceOpen.has(key)) continue; // 源开边：模型真边界/卡片外沿 ✓
-                // UE 真不变量（组边界锁的构建后验证）：端锚被割内 ≥2 个簇引用 ⇒
-                // 该边是簇间边界，锁位置两侧共享——单面 = 另一侧承载面被折掉或
-                // 端点被移动 = 锁被违反 = 真裂缝（混合割会看到组界撕缝）。
-                // 两端都只被 1 簇引用 ⇒ 单簇内部开边 = UE 合法的卡片粗化（蝴蝶结
-                // 对角线），豁免。
+                // UE 真不变量（组边界锁的构建后验证）：**两端**锚都被割内 ≥2 个簇
+                // 引用 ⇒ 这条边是簇间边界，锁位置两侧共享——单面 = 另一侧承载面
+                // 被折掉或端点被移动 = 锁被违反 = 真裂缝（混合割会看到组界撕缝）。
+                // 只有一端共享、另一端只属于单簇 ⇒ 这是单簇内部边（共享端点只是
+                // 恰好被别的簇在别处引用）；两端都只被 1 簇引用 ⇒ 单簇内部开边 =
+                // UE 合法的卡片粗化（蝴蝶结对角线）。两种都不判败。
                 const b = key % 67108864;
                 const a = (key - b) / 67108864;
                 const ca = anchorClusters.get(a);
                 const cb = anchorClusters.get(b);
-                if ((ca && ca.size >= 2) || (cb && cb.size >= 2)) {
+                if (ca && cb && ca.size >= 2 && cb.size >= 2) {
                     errors.push(
                         `悬空边 key=${key}（簇间边界单侧丢面：锚a=${registry.describe(a)} ×${ca?.size ?? 0}簇 锚b=${registry.describe(b)} ×${cb?.size ?? 0}簇）`
                     );
@@ -336,6 +346,7 @@ export function crackTest(
             cutClusters: totalClusters,
             triangles: totalTris,
             multiEdges: totalMulti,
+            unanchored: totalUnanchored,
             errors
         });
     }

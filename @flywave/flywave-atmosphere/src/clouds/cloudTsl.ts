@@ -1263,9 +1263,6 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                     // the low preset; single-step advance keeps trajectories in
                     // sync and is already widened to maxStepSize at far mips).
 
-                    // ---- DEBUG 315-318: pre-sampleMedia diagnostics (all samples) ----
-                    // Each in its own If to avoid deep select chains (which broke
-                    // compilation when containing textureLevel calls).
                     If(isEmpty, () => {
                         stepSize.mulAssign(u.perspectiveStepScale);
                         rayDistance.addAssign(

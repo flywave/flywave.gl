@@ -136,6 +136,10 @@ class PoiBatch {
         }
         texture.flipY = false;
         texture.premultiplyAlpha = premultipliedAlpha;
+        // POI icons are sRGB-encoded color images (PNG/canvas). Without the
+        // tag three samples them as linear data and the icons render washed
+        // out against the rest of the scene.
+        texture.colorSpace = THREE.SRGBColorSpace;
         texture.needsUpdate = true;
 
         this.m_material = new IconMaterial({

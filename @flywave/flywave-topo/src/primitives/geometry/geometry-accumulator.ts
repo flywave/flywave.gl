@@ -16,6 +16,7 @@ import {
     Points,
     PointsMaterial,
     RGBAFormat,
+    SRGBColorSpace,
     UnsignedByteType,
     Vector3
 } from "three/webgpu";
@@ -719,6 +720,9 @@ export class GeometryAccumulator {
             );
 
             // Set the texture properties
+            // Gradient keys are ColorDefs (sRGB 8-bit), so the generated
+            // palette is sRGB-encoded; without the tag it renders too bright.
+            texture.colorSpace = SRGBColorSpace;
             texture.needsUpdate = true;
             texture.premultiplyAlpha = imageSource.format === ImageBufferFormat.Rgba;
 

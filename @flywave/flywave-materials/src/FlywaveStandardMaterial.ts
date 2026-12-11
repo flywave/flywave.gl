@@ -4,8 +4,9 @@
 // (TSL node types are intentionally loose — same convention as the other
 // effect/node files.)
 
-import { float, fwidth, log2, max, smoothstep, uv } from "three/tsl";
+import { color, float, fwidth, log2, max, smoothstep, uv } from "three/tsl";
 import { MeshStandardNodeMaterial, type Texture } from "three/webgpu";
+import { TwoSidedFoliageLightingModel } from "./TwoSidedFoliageLightingModel";
 
 /**
  * Engine-owned standard material for glTF and host content.
@@ -55,9 +56,26 @@ export class FlywaveStandardMaterial extends MeshStandardNodeMaterial {
     /** Scales the AO strength on the indirect term (1 = full, 0 = off). */
     aoIntensity = null;
 
+    /**
+     * UE Two Sided Foliage (SpeedTree leaf) shading: adds the `TwoSidedBxDF`
+     * transmission term to DefaultLit. Driven by glTF `material.extras.foliage`
+     * (the SpeedTree conversion marks leaf materials); off by default so other
+     * surfaces keep the plain standard graph.
+     */
+    foliage = false;
+
+    /**
+     * Optional `THREE.Color`-like tint for `SubsurfaceColor`; null = use the
+     * material's diffuse color (UE's SpeedTree foliage default).
+     */
+    foliageSubsurfaceColor = null;
+
     constructor(parameters = {}) {
-        const { alphaCoverage, ...materialParameters } = parameters;
+        const { alphaCoverage, foliage, foliageSubsurfaceColor, ...materialParameters } =
+            parameters;
         super(materialParameters);
+        this.foliage = foliage === true;
+        this.foliageSubsurfaceColor = foliageSubsurfaceColor ?? null;
         if (FlywaveStandardMaterial.globalAoNode != null && this.aoLightFactorNode == null) {
             this.aoLightFactorNode = FlywaveStandardMaterial.globalAoNode;
         }
@@ -74,6 +92,34 @@ export class FlywaveStandardMaterial extends MeshStandardNodeMaterial {
         const factor = this.aoLightFactorNode;
         const out = factor != null ? outputNode.mul(factor) : outputNode;
         return super.setupOutput(builder, out);
+    }
+
+    // three r187 declares the base hook as `setupLightingModel(): LightingModel`
+    // (no builder parameter). An override with an extra required parameter is
+    // not assignable to the base class type, which poisoned every declaration
+    // consumer (`FlywaveStandardMaterial` could not be passed where a
+    // `MeshStandardNodeMaterial` was expected).
+    setupLightingModel() {
+        if (this.foliage) {
+            return new TwoSidedFoliageLightingModel(
+                this.foliageSubsurfaceColor ? color(this.foliageSubsurfaceColor) : null
+            );
+        }
+        return super.setupLightingModel();
+    }
+
+    copy(source) {
+        super.copy(source);
+        this.foliage = source.foliage === true;
+        this.foliageSubsurfaceColor = source.foliageSubsurfaceColor ?? null;
+        return this;
+    }
+
+    customProgramCacheKey() {
+        // The lighting model is selected during node setup, outside the material's
+        // node fields hashed by the base key; key the flag so a foliage clone never
+        // reuses a non-foliage program (and vice versa).
+        return `${super.customProgramCacheKey()}:foliage=${this.foliage ? 1 : 0}`;
     }
 }
 

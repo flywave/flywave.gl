@@ -67,7 +67,19 @@ export interface BuildDagOptions {
 }
 
 /* ---------- CLI 输入序列化（协议见 native/nanite_dag_cli.cpp 头注释） ---------- */
-function serializeSections(sections: MeshSectionData[], bLerpUVs: boolean, maxEdgeLengthFactor: number): Buffer {
+/** 风通道全有全无（段间必须一致；与 serializeSections 的协议旗标、encode 的 hasWind 同源） */
+function sectionsHaveWind(sections: MeshSectionData[]): boolean {
+    return sections.every(
+        sec => sec.wind != null && sec.wind.length === (sec.positions.length / 3) * 8
+    );
+}
+
+function serializeSections(
+    sections: MeshSectionData[],
+    bLerpUVs: boolean,
+    maxEdgeLengthFactor: number,
+    hasWindAll: boolean
+): Buffer {
     const parts: Buffer[] = [];
     const pushU32 = (v: number): void => {
         const b = Buffer.alloc(4);
@@ -80,9 +92,6 @@ function serializeSections(sections: MeshSectionData[], bLerpUVs: boolean, maxEd
         parts.push(b);
     };
     pushU32(sections.length);
-    const hasWindAll = sections.every(
-        sec => sec.wind != null && sec.wind.length === (sec.positions.length / 3) * 8
-    );
     pushU32(hasWindAll ? 1 : 0);
     for (const sec of sections) {
         const numVerts = sec.positions.length / 3;
@@ -134,6 +143,8 @@ interface DagCliGroup {
     lodBounds: [number, number, number, number];
     parentLodError: number;
     mipLevel: number;
+    /** UE FClusterGroup::bRoot：DAG 起点组（Children = 根簇）。 */
+    bRoot: boolean;
 }
 
 function parseDagCliOutput(out: Buffer): {
@@ -218,7 +229,8 @@ function parseDagCliOutput(out: Buffer): {
         const lodBounds: [number, number, number, number] = [f32(), f32(), f32(), f32()];
         const parentLodError = f32();
         const mipLevel = u32();
-        groups.push({ children, parents, lodBounds, parentLodError, mipLevel });
+        const bRoot = u32() !== 0;
+        groups.push({ children, parents, lodBounds, parentLodError, mipLevel, bRoot });
     }
 
     const totalBounds = [f32(), f32(), f32(), f32(), f32(), f32()];
@@ -231,14 +243,17 @@ function parseDagCliOutput(out: Buffer): {
 }
 
 /* ---------- 组装 TS Cluster（对齐 encode.ts 消费面） ---------- */
-function materializeClusters(cliClusters: DagCliCluster[]): Cluster[] {
+function materializeClusters(cliClusters: DagCliCluster[], hasWind: boolean): Cluster[] {
     return cliClusters.map(c => {
         const vertexCount = c.verts.length / 16;
         const pool: VertexPool = {
             positions: new Float32Array(vertexCount * 3),
             normals: new Float32Array(vertexCount * 3),
             uvs: new Float32Array(vertexCount * 2),
-            wind: new Float32Array(vertexCount * 8),
+            // 无风资产不分配：C++ DAG 输出恒带 8 个风槽（零），照抄会让 encode 的
+            // `clusters.every(pool.wind !== null)` 把所有资产误标 hasWind（24B/顶点零数据 +
+            // 运行时风图编译）。有无以输入段为准（同 serializeSections 的协议旗标）。
+            wind: hasWind ? new Float32Array(vertexCount * 8) : null,
             vertexCount,
             // 位置身份全坐标化（UE 同款）：池内局部序号，不跨池使用
             positionIds: (() => {
@@ -257,7 +272,9 @@ function materializeClusters(cliClusters: DagCliCluster[]): Cluster[] {
             pool.uvs[v * 2] = c.verts[v * 16 + 6];
             pool.uvs[v * 2 + 1] = c.verts[v * 16 + 7];
             // 风通道：块内偏移 [8..16) 原样穿透（C++ 已逐位对账）
-            for (let k = 0; k < 8; k++) pool.wind![v * 8 + k] = c.verts[v * 16 + 8 + k];
+            if (pool.wind) {
+                for (let k = 0; k < 8; k++) pool.wind[v * 8 + k] = c.verts[v * 16 + 8 + k];
+            }
         }
 
         const triMaterials = new Uint16Array(c.materials.length);
@@ -293,18 +310,20 @@ export async function buildDag(
     const bin = resolveNativeBinary('nanite-dag');
     const bLerpUVs = options.lerpUVs ?? true;
     const maxEdgeLengthFactor = options.maxEdgeLengthFactor ?? 0.0;
-    const inputBuf = serializeSections(input.sections, bLerpUVs, maxEdgeLengthFactor);
+    const hasWind = sectionsHaveWind(input.sections);
+    const inputBuf = serializeSections(input.sections, bLerpUVs, maxEdgeLengthFactor, hasWind);
 
     const outBuf = runNativeProcess(bin, inputBuf);
     const parsed = parseDagCliOutput(outBuf);
-    const clusters = materializeClusters(parsed.clusters);
+    const clusters = materializeClusters(parsed.clusters, hasWind);
 
     const groups: DagGroup[] = parsed.groups.map(g => ({
         lodBounds: new Float64Array(g.lodBounds),
         parentLodError: g.parentLodError,
         mipLevel: g.mipLevel,
         children: g.children,
-        parents: g.parents
+        parents: g.parents,
+        bRoot: g.bRoot
     }));
 
     // 统计（组数按层 = 该层父簇的 generatingGroup 去重）

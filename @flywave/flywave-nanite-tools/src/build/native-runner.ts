@@ -40,6 +40,11 @@ export function runNativeProcess(bin: string, input: Buffer): Buffer {
     const inPath = join(dir, 'in.bin');
     const outPath = join(dir, 'out.bin');
     writeFileSync(inPath, input);
+    // 调试钩子：把序列化后的 native 输入复制到指定路径，便于直接用
+    // sanitizer / 调试器复跑（原临时目录仍会在失败时清理）。
+    if (process.env.NANITE_KEEP_INPUT) {
+        writeFileSync(process.env.NANITE_KEEP_INPUT, input);
+    }
 
     // stderr 直通宿主（诊断可见且避免 pipe 缓冲满导致的写阻塞死锁）
     const proc = spawnSync(bin, [inPath, outPath], { stdio: ['ignore', 'ignore', 'inherit'] });

@@ -52,7 +52,10 @@ describe("CloudTextures（加载缓存）", function () {
             error = caught;
         }
         expect(error).to.be.instanceOf(Error);
-        expect((error as Error).message).to.equal("network down");
+        expect((error as Error).message).to.include("network down");
+        // Loader failures (a DOM Event for an <img>) used to surface with no
+        // message and no hint of which asset failed.
+        expect((error as Error).message).to.include(url + "shape.bin");
 
         const textures = await CloudTextures.load(url);
         expect(fetchState.calls).to.deep.equal([0, 1, 1]);

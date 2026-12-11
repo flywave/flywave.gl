@@ -1,5 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
+import { NANITE_CONTAINER_VERSION } from '../build/container';
 import { NANITE_FORMAT, NANITE_FORMAT_VERSION, NANITE_FORMAT_VERSION_V2 } from '../build/encode';
 import type { NaniteResourceMeta } from '../build/encode';
 import { decodeClusterVertices } from '../build/quantize';
@@ -29,15 +30,25 @@ export class NaniteResource {
     private m_positions: Float32Array;
     private m_normals: Float32Array;
     private m_uvs: Float32Array | null;
+    /**
+     * SpeedTree 风通道镜像（8 f32/顶点）。即便验收不需要风值，也必须传非 null
+     * 给解码器：页内每顶点多 24B 风记录，缺这个参数会让后续簇的解码偏移错位
+     * （crack 报"悬空边"的典型症状）。
+     */
+    private m_wind: Float32Array | null;
     private m_loadedPages: number;
 
     constructor(meta: NaniteResourceMeta, bin: Uint8Array) {
         if (meta.format !== NANITE_FORMAT) {
             throw new Error(`资源格式不符：${meta.format}（期望 ${NANITE_FORMAT}）`);
         }
-        if (meta.version !== NANITE_FORMAT_VERSION && meta.version !== NANITE_FORMAT_VERSION_V2) {
+        if (
+            meta.version !== NANITE_FORMAT_VERSION &&
+            meta.version !== NANITE_FORMAT_VERSION_V2 &&
+            meta.version !== NANITE_CONTAINER_VERSION
+        ) {
             throw new Error(
-                `资源版本不符：v${meta.version}（期望 v${NANITE_FORMAT_VERSION} 或 v${NANITE_FORMAT_VERSION_V2}，请用 flywave-nanite build 重新构建）`
+                `资源版本不符：v${meta.version}（期望 v${NANITE_FORMAT_VERSION}/v${NANITE_CONTAINER_VERSION} 或 v${NANITE_FORMAT_VERSION_V2}，请用 flywave-nanite build 重新构建）`
             );
         }
         this.meta = meta;
@@ -71,12 +82,14 @@ export class NaniteResource {
             this.m_positions = new Float32Array(meta.vertexCount * 3);
             this.m_normals = new Float32Array(meta.vertexCount * 3);
             this.m_uvs = meta.hasUVs ? new Float32Array(meta.vertexCount * 2) : null;
+            this.m_wind = meta.hasWind ? new Float32Array(meta.vertexCount * 8) : null;
             this.m_loadedPages = 0;
         } else {
             // v2：顶点负载就在结构 bin 里，复制为可变数组（页解码同款所有权）
             this.m_positions = this.f32('clusterVertices').slice();
             this.m_normals = this.f32('clusterNormals').slice();
             this.m_uvs = meta.hasUVs ? this.f32('clusterUvs').slice() : null;
+            this.m_wind = null;
             this.m_loadedPages = 1;
         }
     }
@@ -159,7 +172,8 @@ export class NaniteResource {
                 r[0],
                 r[0],
                 this.meta.globalStep,
-                this.meta.globalOrigin
+                this.meta.globalOrigin,
+                this.m_wind
             );
             const last = ranges[ranges.length - 1];
             if (last && last.start + last.count === r[0]) {

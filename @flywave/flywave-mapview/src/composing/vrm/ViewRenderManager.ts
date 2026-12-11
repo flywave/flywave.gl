@@ -484,18 +484,11 @@ export class ViewRenderManager implements IViewRenderManager {
             axArr[slot].copy(_decalAxisX);
             _decalAxisY.copy(frame.axisY).transformDirection(cameraWorldMatrixInverse);
             ayArr[slot].copy(_decalAxisY);
-            azArr[slot]
-                .copy(frame.axisZ)
-                .transformDirection(cameraWorldMatrixInverse);
+            azArr[slot].copy(frame.axisZ).transformDirection(cameraWorldMatrixInverse);
             extArr[slot].set(def.size[0], def.size[1], def.size[2]);
             const tint = _fogLightColor.setHex(def.tint ?? 0xffffff);
             tintArr[slot].set(tint.r, tint.g, tint.b, def.opacity ?? 1);
-            paramArr[slot].set(
-                def.emissive ?? 0,
-                0,
-                def.fadeStart ?? 1000,
-                def.fadeEnd ?? 4000
-            );
+            paramArr[slot].set(def.emissive ?? 0, 0, def.fadeStart ?? 1000, def.fadeEnd ?? 4000);
             this.decalSlotDefs[slot] = def;
             slot++;
         }
@@ -801,11 +794,17 @@ export class ViewRenderManager implements IViewRenderManager {
                 : null;
         const aeTextureReady =
             aeTexture != null &&
-            (this.renderer as unknown as {
-                backend?: { get(texture: unknown): { textureDescriptorGPU?: object } };
-            }).backend?.get(aeTexture)?.textureDescriptorGPU != null;
+            (
+                this.renderer as unknown as {
+                    backend?: { get(texture: unknown): { textureDescriptorGPU?: object } };
+                }
+            ).backend?.get(aeTexture)?.textureDescriptorGPU != null;
 
-        if (aeTextureReady && this.m_aeReadbackInFlight === false && now - this.m_aeLastReadbackAt > 250) {
+        if (
+            aeTextureReady &&
+            this.m_aeReadbackInFlight === false &&
+            now - this.m_aeLastReadbackAt > 250
+        ) {
             this.m_aeLastReadbackAt = now;
             this.m_aeReadbackInFlight = true;
             void this.renderer
@@ -864,9 +863,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // level (the theme's exposure is that calibration); with eye
         // adaptation the pivot follows the adaptation target (base × key).
         const middleGreyExposure =
-            ae?.enabled === true
-                ? this.autoExposureBase * (ae.key ?? 1)
-                : this.exposure.value;
+            ae?.enabled === true ? this.autoExposureBase * (ae.key ?? 1) : this.exposure.value;
         node.setExposure(globalExposure, middleGreyExposure);
         node.setHistogram(ae?.histogramLogMin ?? -8, ae?.histogramLogMax ?? 4);
     }
@@ -1288,9 +1285,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // add/remove/move inside a band just rewrites the arrays via
         // updateDecals.
         if (decalsEnabled) {
-            const u = this.ensureDecalUniforms(
-                decalCapacityFor(Math.max(this.decals.size, 1))
-            );
+            const u = this.ensureDecalUniforms(decalCapacityFor(Math.max(this.decals.size, 1)));
             const decalLayerNode = renderTargetRTT(decalLayer(depthNode, camera, u), {
                 name: "DecalLayer"
             });
@@ -1606,6 +1601,12 @@ export class ViewRenderManager implements IViewRenderManager {
             this.renderer,
             finalNode as ConstructorParameters<typeof RenderPipeline>[1]
         );
+        // Bake the working-space -> output-space transform into the final
+        // pass. `RenderPipeline` reads `renderer.outputColorSpace` (sRGB by
+        // default; a host may choose a linear/HDR target) and temporarily
+        // switches the renderer to working space while drawing the quad, so
+        // this is the ONLY linear-to-output conversion — do not also set
+        // `renderer.outputColorSpace` by hand.
         this.pipeline.outputColorTransform = true;
         this.needsUpdate = false;
 
