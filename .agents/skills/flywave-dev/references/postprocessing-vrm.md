@@ -629,8 +629,22 @@ uniform `updateType` 为 NONE，three 只上传一次。
 已修 5 处：aerial / heightFog / localFogVolumes / fogLight / SSAO 淡出。
 TSR 的 `screenPercentage < 100` 当年同样中招，只是默认 100% 没暴露。
 
+**`scenePassLoad` 的映射写法踩过的坑（2026-12-13，全球视角"变形大气"）**：第一版写成
+`screenCoordinate × passSize ÷ screenSize`。它在 1:1 时数学上等价于
+`.load(screenCoordinate)`，但 aerial 的全屏 pass 里 `screenSize` 那一项算出越界纹素，
+`textureLoad` 读到垃圾深度 → aerial 把大片天空当表面 → 几何误差校正 + inscattering
+在画面左下画出"变形的大气"（蓝紫色胶囊），地形也被错误着色。症状与 AA 模式无关
+（FSR / TAA / 单采样 SMAA 都有），只要场景 pass 低于显示分辨率就暴露；"关 aerial /
+关 correctGeometricError / 关 inscattering"都会让它消失，容易误判成 aerial 的 bug。
+排查法（值得复用）：**强制 readyUniform=0 看原始场景色**（区分场景 pass 还是上采样器）
+→ **摘掉 `scene.backgroundNode`**（区分天空通道）→ **持续隐藏一组瓦片对象**（注意瓦片
+会被逐出，必须用 interval 反复设 `visible=false`）→ **在嫌疑像素做 CPU 射线求交**
+（ Möller–Trumbore 遍历三角形，确认"GPU 深度有、几何没有"）。正解写法：
+`texel = floor(viewportUV × vec2(node.size()))` 再 **显式 `ivec2()`** 后 `textureLoad`——
+`node.size()` 是 GPU 侧 `textureSize()`（vec2<u32>），全部用 f32 算、最后转整型。
+
 **遗留**：`aerialPerspective` 开启时其表面分支把 MapAnchor 锚定内容压黑（天空分支正常）
-——`fsr-map-yard` 示例当前默认关闭 aerial。未修。
+——`fsr-map-yard` 示例当前默认关闭 aerial。未修（可能已被上面的 scenePassLoad 修正带走，待验）。
 
 ### 动态分辨率（UE `r.DynamicRes.*`，`fsr/DynamicResolution.ts`）
 

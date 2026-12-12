@@ -166,6 +166,9 @@ async function main(): Promise<void> {
     // exactly then and is race-free even if the load already completed.
     await mapView.getTheme();
     setupGui(mapView);
+
+    // Automation hook (not part of the public example surface).
+    Object.assign(window, { __fogDemo: { mapView } });
 }
 
 void main().catch(error => console.error("fx-local-fog-volumes failed:", error));

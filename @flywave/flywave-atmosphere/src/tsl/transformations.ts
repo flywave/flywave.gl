@@ -14,13 +14,13 @@ import {
     perspectiveDepthToViewZ,
     PI,
     PI2,
-    screenCoordinate,
-    screenSize,
+    ivec2,
     sin,
     sub,
     vec2,
     vec3,
     vec4,
+    viewportUV,
     viewZToLogarithmicDepth,
     viewZToPerspectiveDepth
 } from "three/tsl";
@@ -49,18 +49,26 @@ import { FnVar } from "./FnVar";
  * `floor(pixel * passSize / consumerSize)`. At equal sizes that is exactly
  * the pixel's own texel, so 1:1 behaviour is unchanged.
  *
+ * The texel is derived from `viewportUV * passSize`, NOT from
+ * `screenCoordinate * passSize / screenSize`: measured 2026-12-13, the
+ * `screenSize` form produced garbage texels inside the aerial node's
+ * fullscreen pass (an out-of-range `textureLoad` coordinate reads garbage
+ * depth; the surface branch then shaded a phantom surface — a deformed
+ * "second atmosphere" at globe view) while being mathematically identical to
+ * `node.load(screenCoordinate)` at 1:1, which did not.
+ *
  * @param node - The scene-pass texture node (e.g. the pass depth)
  * @param webgl - true on the WebGL backend, where `.load()` reads all zeros
  * @returns The texel covering the current fragment
  */
 export const scenePassLoad = (node, webgl = false) => {
-    const passSize = node.size();
-    const texel = screenCoordinate
-        .mul(passSize)
-        .div(screenSize)
-        .floor()
-        .clamp(vec2(0), passSize.sub(1));
-    return webgl ? node.sample(texel.add(0.5).div(passSize)) : node.load(texel);
+    // `node.size()` is a GPU-side textureSize() query: a vec2<u32>. Do the
+    // arithmetic in f32 and cast the texel explicitly for textureLoad.
+    const passSize = vec2(node.size());
+    const texel = viewportUV.mul(passSize).floor().clamp(vec2(0), passSize.sub(1));
+    return webgl
+        ? node.sample(texel.add(0.5).div(passSize))
+        : node.load(ivec2(texel));
 };
 
 export const depthToViewZ = FnVar((depth, camera, near?, far?) => builder => {
