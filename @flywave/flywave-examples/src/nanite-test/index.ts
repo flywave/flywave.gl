@@ -153,31 +153,29 @@ async function main(): Promise<void> {
     // 页面自身的旋钮写入全部让位；系统就绪 1.5s 后再 patchTheme 把 err 改 7 —— 状态栏
     // 最终应显示 "err 7px · mode software · 阴影 LOD bias 3"，且 sharedCut.occlusionActive=false）
     const themenanite = params.get("themenanite") === "1";
-    // 抗锯齿模式（?aa=smaa|taa|none|tsr）。tsr 为 opt-in 实验特性（?tsrq=0..3
-    // 质量档默认 2、?tsrsp=10..100 场景渲染百分比默认 67）——本机实测任何档位都
-    // 比 SMAA 慢（见 references/postprocessing-vrm.md 的 TSR 价值判决），仅用于
-    // 观感对比，不参与默认配置。
+    // 抗锯齿模式（?aa=fsr|smaa|taa|none）。fsr 是引擎默认（场景 pass 低于显示
+    // 分辨率渲染再时域重建）；?fsrr=1..3 固定上采样比（动态分辨率关闭时生效，
+    // 默认 1.5）、?fsrdyn=0 关闭 UE 动态分辨率启发式（默认开）。smaa/taa/none
+    // 为对照项。
     const aaParam = params.get("aa");
-    const aaQuality = Number.parseInt(params.get("tsrq") ?? "", 10);
-    const aaScreen = Number.parseFloat(params.get("tsrsp") ?? "");
+    const aaRatio = Number.parseFloat(params.get("fsrr") ?? "");
+    const aaDynamic = params.get("fsrdyn") !== "0";
     const aaPostEffects =
         aaParam === "none"
             ? { antialiasing: "none" as const }
             : aaParam === "taa"
               ? { antialiasing: "taa" as const }
-              : aaParam === "tsr"
-                ? {
-                      antialiasing: "tsr" as const,
-                      tsr: {
-                          quality: Number.isFinite(aaQuality)
-                              ? Math.min(3, Math.max(0, aaQuality))
-                              : 2,
-                          screenPercentage: Number.isFinite(aaScreen)
-                              ? Math.min(100, Math.max(10, aaScreen))
-                              : 67
+              : aaParam === "smaa"
+                ? { antialiasing: "smaa" as const }
+                : {
+                      antialiasing: "fsr" as const,
+                      fsr: {
+                          ratio: Number.isFinite(aaRatio)
+                              ? Math.min(3, Math.max(1, aaRatio))
+                              : 1.5,
+                          dynamicResolution: { enabled: aaDynamic }
                       }
-                  }
-                : { antialiasing: "smaa" as const };
+                  };
     /**
      * 用户人工摆定的冠内近景固定机位（2026-12-04，12m 冠层内部视角）：
      * 直接写死【相机世界矩阵】（列主序）——控件滚轮缩放在低帧下与引擎 lookAt
@@ -236,7 +234,7 @@ async function main(): Promise<void> {
             // 历史拉出鬼影），SMAA 无历史、无拖影，静态观感好。
             // antialiasing 由 ?aa= 切换，默认 smaa（无历史 = 无拖影）。taa 于
             // 2026-12-04 按用户裁定退出默认（拖影严重），仅 ?aa=taa 显式开启；
-            // ?aa=none 全关；?aa=tsr 开 TSR（opt-in，见上面的 aaPostEffects）。
+            // ?aa=none 全关；?aa=fsr|smaa|taa 选抗锯齿（fsr 为默认，见上面的 aaPostEffects）。
             postEffects: aaPostEffects,
             // 阴影开关必须落主题：主题异步加载完成时 updateTheme 会用主题的
             // enableShadows 重置 MapView.shadowsEnabled（仅 MapViewOptions 上的

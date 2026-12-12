@@ -24,13 +24,14 @@ import {
     ArcGISTileProvider,
     GeoCoordinates,
     installPipelineWatch,
+    MapViewEventNames,
     type MapAnchor,
     type MapView,
     type PipelineWatch,
     type Theme
 } from "@flywave/flywave.gl";
 
-import { BoxGeometry, Color, Mesh, MeshBasicNodeMaterial } from "three/webgpu";
+import { BoxGeometry, Color, Mesh, MeshBasicNodeMaterial, Vector2 } from "three/webgpu";
 
 import {
     applyPanelStyle,
@@ -101,70 +102,30 @@ const LOCAL_EXPOSURE_DEFAULTS = {
     shadowThresholdStrength: 1
 };
 
-/** sg.AntiAliasingQuality profiles 0..3 (BaseScalability.ini, TSR group). */
-const TSR_QUALITY_PROFILES = [
-    {
-        historyScreenPercentage: 100,
-        historyUpdateQuality: 0,
-        flickering: false,
-        rejectionAntiAliasingQuality: 0,
-        reprojectionField: false,
-        resurrection: false
-    },
-    {
-        historyScreenPercentage: 100,
-        historyUpdateQuality: 1,
-        flickering: false,
-        rejectionAntiAliasingQuality: 1,
-        reprojectionField: false,
-        resurrection: true
-    },
-    {
-        historyScreenPercentage: 100,
-        historyUpdateQuality: 2,
-        flickering: true,
-        rejectionAntiAliasingQuality: 1,
-        reprojectionField: true,
-        resurrection: true
-    },
-    {
-        historyScreenPercentage: 200,
-        historyUpdateQuality: 3,
-        flickering: true,
-        rejectionAntiAliasingQuality: 2,
-        reprojectionField: true,
-        resurrection: true
+/**
+ * FSR defaults: FSR3 Quality preset ratio, upstream default sharpness, and
+ * UE's dynamic resolution heuristic switched on with a 60 Hz frame budget
+ * (UE ships 33.3 ms). The ratio is what the scene pass runs at while the
+ * heuristic is off.
+ */
+const FSR_DEFAULTS = {
+    ratio: 1.5,
+    sharpness: 0.8,
+    dynamicResolution: {
+        enabled: true,
+        frameTimeBudgetMs: 1000 / 60,
+        targetedHeadRoom: 0.1,
+        minResolutionFraction: 0.5,
+        maxResolutionFraction: 1
     }
-];
-
-/** TSR defaults: UE AntiAliasingQuality=2 (High) values, scene at 100%. */
-const TSR_DEFAULTS = {
-    quality: 2,
-    screenPercentage: 100,
-    historySampleCount: 16,
-    historyScreenPercentage: 100,
-    historyUpdateQuality: 2,
-    shadingRejectionMode: 1,
-    shadingRejectionSampleCount: 2,
-    shadingRejectionExposureOffset: 0,
-    velocityWeightClampingSampleCount: 4,
-    velocityWeightClampingPixelSpeed: 1,
-    reprojectionField: true,
-    reprojectionFieldAntiAliasPixelSpeed: 0.125,
-    rejectionAntiAliasingQuality: 1,
-    resurrection: true,
-    resurrectionPersistentFrameCount: 2,
-    resurrectionPersistentFrameInterval: 31,
-    flickering: true,
-    flickeringPeriod: 2,
-    flickeringFrameRateCap: 60,
-    flickeringAdjustToFrameRate: true,
-    flickeringMaxParallaxVelocity: 10
 };
+
+/** The theme-side FSR config (the heuristic's remaining fields keep UE's defaults). */
+type FsrTheme = NonNullable<NonNullable<Theme["postEffects"]>["fsr"]>;
 
 /** GUI state mirrored into the theme through {@link applyLabState}. */
 interface ILabState {
-    antialiasing: "none" | "taa" | "smaa" | "tsr";
+    antialiasing: "none" | "taa" | "smaa" | "fsr";
     ssr: { enabled: boolean; resolutionScale: number; intensity: number; debug: number };
     ssao: {
         enabled: boolean;
@@ -203,7 +164,7 @@ interface ILabState {
         highlightThresholdStrength: number;
         shadowThresholdStrength: number;
     };
-    tsr: typeof TSR_DEFAULTS;
+    fsr: typeof FSR_DEFAULTS;
 }
 
 /** Build the inline theme: daylight atmosphere + neutral post effects. */
@@ -217,7 +178,7 @@ function buildTheme(): Theme {
             sunTime: new Date().setHours(15, 0, 0, 0)
         },
         postEffects: {
-            antialiasing: "smaa",
+            antialiasing: "fsr",
             ssr: { ...SSR_DEFAULTS },
             ssao: { ...SSAO_DEFAULTS },
             sharpen: { ...SHARPEN_DEFAULTS },
@@ -236,7 +197,7 @@ function buildTheme(): Theme {
                 speedDown: 1
             },
             localExposure: { ...LOCAL_EXPOSURE_DEFAULTS },
-            tsr: { ...TSR_DEFAULTS }
+            fsr: { ...FSR_DEFAULTS, dynamicResolution: { ...FSR_DEFAULTS.dynamicResolution } }
         }
     };
 }
@@ -322,16 +283,60 @@ function applyLabState(mapView: MapView, state: ILabState): void {
             sepia: { ...state.sepia },
             autoExposure: { ...state.autoExposure },
             localExposure: { ...state.localExposure },
-            tsr: { ...state.tsr }
+            fsr: { ...state.fsr, dynamicResolution: { ...state.fsr.dynamicResolution } } satisfies FsrTheme
         }
     });
     mapView.update();
 }
 
+/**
+ * Live state of the dynamic resolution heuristic, shown in the panel: the
+ * scale the scene pass renders at and the frame interval it is reacting to.
+ */
+const DYNAMIC_RES_READOUT = { text: "—" };
+/** Frame interval (ms) of the latest rendered frame, for the same readout. */
+let lastFrameIntervalMs = 0;
+let dynamicResReadoutTimer: number | undefined;
+/** The panel controller showing {@link DYNAMIC_RES_READOUT}; dat.gui repaints a field only when told to. */
+let dynamicResReadoutController: { updateDisplay(): unknown } | undefined;
+
+/** Samples the engine's dynamic resolution state a few times a second. */
+function startDynamicResReadout(mapView: MapView): void {
+    if (dynamicResReadoutTimer !== undefined) {
+        window.clearInterval(dynamicResReadoutTimer);
+    }
+    let lastFrameStart: number | undefined;
+    mapView.addEventListener(MapViewEventNames.AfterRender, (event: { time?: number }) => {
+        // The event's time is the frame's start time: the interval between
+        // two of them is exactly what the heuristic is fed.
+        if (lastFrameStart !== undefined && event.time !== undefined) {
+            lastFrameIntervalMs = event.time - lastFrameStart;
+        }
+        lastFrameStart = event.time;
+    });
+    const update = (): void => {
+        const fraction = mapView.mapRenderingManager.viewRenderManager?.dynamicResolutionFraction;
+        if (fraction === undefined || Number.isNaN(fraction)) {
+            DYNAMIC_RES_READOUT.text = "off";
+            return;
+        }
+        const size = mapView.renderer.getDrawingBufferSize(new Vector2());
+        const w = Math.floor(size.x * fraction);
+        const h = Math.floor(size.y * fraction);
+        const vrm = mapView.mapRenderingManager.viewRenderManager;
+        const gpuMs = (vrm as unknown as { m_gpuFrameCost?: { lastMs: number } }).m_gpuFrameCost?.lastMs ?? 0;
+        const gpu = gpuMs > 0 ? `  ·  GPU ${gpuMs.toFixed(1)} ms` : "";
+        DYNAMIC_RES_READOUT.text = `${(fraction * 100).toFixed(1)}%  (${w}×${h})${gpu}`;
+        dynamicResReadoutController?.updateDisplay();
+    };
+    dynamicResReadoutTimer = window.setInterval(update, 250);
+}
+
 /** Wire the control panel: one folder per stage, plus a global reset. */
 function setupLabGui(mapView: MapView): void {
+    // Start on the engine default so the panel opens showing what is running.
     const state: ILabState = {
-        antialiasing: "smaa",
+        antialiasing: "fsr",
         ssr: { ...SSR_DEFAULTS },
         ssao: { ...SSAO_DEFAULTS },
         sharpen: { ...SHARPEN_DEFAULTS },
@@ -350,7 +355,7 @@ function setupLabGui(mapView: MapView): void {
             speedDown: 1
         },
         localExposure: { ...LOCAL_EXPOSURE_DEFAULTS },
-        tsr: { ...TSR_DEFAULTS }
+        fsr: { ...FSR_DEFAULTS, dynamicResolution: { ...FSR_DEFAULTS.dynamicResolution } }
     };
 
     const apply = (): void => applyLabState(mapView, state);
@@ -379,43 +384,39 @@ function setupLabGui(mapView: MapView): void {
 
     const aaFolder = gui.addFolder("Antialiasing");
     aaFolder
-        .add(state, "antialiasing", ["none", "taa", "smaa", "tsr"])
+        .add(state, "antialiasing", ["none", "taa", "smaa", "fsr"])
         .name("mode")
         .onChange(apply);
     aaFolder.open();
 
-    const tsrFolder = gui.addFolder("TSR (UE temporal upscaler)");
-    tsrFolder
-        .add(state.tsr, "quality", [0, 1, 2, 3])
-        .name("quality (sg.AA)")
-        .onChange(() => {
-            // Landing on a quality level applies its scalability group; the
-            // other TSR controls below stay available as per-cvar overrides.
-            Object.assign(state.tsr, TSR_QUALITY_PROFILES[state.tsr.quality]);
-            // dat.gui 没有 controllersRecursive()（那是 lil-gui 的 API），刷新显示
-            // 走它实际暴露的控制器表（每个 controller 都有 updateDisplay）。
-            (
-                tsrFolder as unknown as {
-                    __controllers?: Array<{ updateDisplay(): void }>;
-                }
-            ).__controllers?.forEach(controller => controller.updateDisplay());
-            apply();
-        });
-    tsrFolder.add(state.tsr, "screenPercentage", 25, 100, 1).name("screen %").onChange(apply);
-    tsrFolder.add(state.tsr, "historySampleCount", 8, 32, 1).name("history samples").onChange(apply);
-    tsrFolder
-        .add(state.tsr, "historyScreenPercentage", [100, 200])
-        .name("history %")
+    const fsrFolder = gui.addFolder("FSR (temporal upscaler, default)");
+    // The fixed ratio only applies while dynamic resolution is off.
+    fsrFolder.add(state.fsr, "ratio", [1.0, 1.3, 1.5, 1.7, 2.0, 3.0]).name("ratio (fixed)").onChange(apply);
+    fsrFolder.add(state.fsr, "sharpness", 0, 1, 0.05).name("sharpness").onChange(apply);
+    fsrFolder.open();
+
+    // UE's r.DynamicRes.*: the heuristic varies the render scale to hold the
+    // frame time budget. The readout shows what it currently settles on.
+    const dyn = state.fsr.dynamicResolution;
+    const dynFolder = gui.addFolder("Dynamic resolution (UE r.DynamicRes)");
+    dynFolder.add(dyn, "enabled").name("enabled").onChange(apply);
+    dynFolder
+        .add(dyn, "frameTimeBudgetMs", 5, 50, 0.1)
+        .name("frame budget (ms)")
         .onChange(apply);
-    tsrFolder
-        .add(state.tsr, "historyUpdateQuality", [0, 1, 2, 3])
-        .name("update quality")
+    dynFolder.add(dyn, "targetedHeadRoom", 0, 0.5, 0.01).name("headroom").onChange(apply);
+    dynFolder
+        .add(dyn, "minResolutionFraction", 0.25, 1, 0.01)
+        .name("min scale")
         .onChange(apply);
-    tsrFolder.add(state.tsr, "reprojectionField").name("reprojection field").onChange(apply);
-    tsrFolder.add(state.tsr, "flickering").name("flickering heuristic").onChange(apply);
-    tsrFolder.add(state.tsr, "resurrection").name("resurrection").onChange(apply);
-    tsrFolder.add(state.tsr, "rejectionAntiAliasingQuality", [0, 1, 2]).name("rejection AA").onChange(apply);
-    tsrFolder.close();
+    dynFolder
+        .add(dyn, "maxResolutionFraction", 0.25, 1, 0.01)
+        .name("max scale")
+        .onChange(apply);
+    const dynReadout = dynFolder.add(DYNAMIC_RES_READOUT, "text").name("render scale");
+    dynReadout.domElement.style.pointerEvents = "none";
+    dynamicResReadoutController = dynReadout;
+    dynFolder.open();
 
     const sharpenFolder = gui.addFolder("Sharpen (post-AA)");
     sharpenFolder.add(state.sharpen, "enabled").name("enabled").onChange(apply);
@@ -584,6 +585,8 @@ async function main(): Promise<void> {
 
     addMirrorPlaza(mapView);
 
+    // Real DEM content: the post chain is meant to be judged on streamed
+    // terrain, not on the bare globe.
     const terrain = demoTerrain();
     mapView.setElevationSource(terrain);
     terrain.addWebTileDataSource(new ArcGISTileProvider({ minDataLevel: 0, maxDataLevel: 18 }));
@@ -600,6 +603,8 @@ async function main(): Promise<void> {
         pipelineWatch = installPipelineWatch(mapView, { autoBaselineFrames: 240 });
         pipelineWatch.enableAlarm(true);
     }
+
+    startDynamicResReadout(mapView);
 }
 
 void main();
