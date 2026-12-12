@@ -593,10 +593,18 @@ barrier-free 逐像素 8×8 工作组）、`three/`（`Upscaler`、`UpscalePass`
 `Upscaler`、`DebugView`、`QualityMode` 等——宿主可用裸 `WebGPURenderer` 直接驱动。
 
 接线（`ViewRenderManager`）：场景 pass `setResolutionScale(1 / ratio)`（默认 ratio
-1.5 = FSR Quality）；FSR 节点在 `convertToTexture` 里，`beginFrame/endFrame` 夹住
-`pipeline.render()`（施加/撤销 Halton jitter）；`updateBefore` 里 dispatch（场景 pass
-提交之后、采样者提交之前 = 同帧正确槽位，TSR 同款契约；**不要挪到 `pipeline.render()`
-之后**，那会整体滞后一帧）。
+1.5 = FSR Quality）；`beginFrame/endFrame` 夹住 `pipeline.render()`（施加/撤销 Halton
+jitter）；`updateBefore` 里 dispatch（场景 pass 提交之后、采样者提交之前 = 同帧正确
+槽位，TSR 同款契约；**不要挪到 `pipeline.render()` 之后**，那会整体滞后一帧）。
+
+**输出不能再包 `convertToTexture`（2026-12-12 实锤的性能 bug）**：core 的输出本身就是
+GPU 纹理，节点返回 `mix(sceneColor, passTexture(outputTexture), ready)`，直接作为
+`outputNode` 即可。包一层 RTT 会让它**每帧被重渲 ~55 次**——three 的 `NodeFrame` 在每次
+`renderer.render()` 都会推进（本引擎后处理链每帧 ~55 次 render 调用），而 `RTTNode` 是
+FRAME 更新的，于是每个 render 调用都重渲一个全屏 pass。实测：`FSR [Output]` 55 次/帧、
+渲染 pass 140 vs SMAA 71。删掉后 2K `FSR@1.5 = 6.0ms 渲染 + 7.3ms compute`，
+同一场景 SMAA 38ms；修复前 FSR 是 49ms（比 SMAA 还慢）。**FSR 输出已是纹理的路径
+不需要 RTT；只有 TSR 那种片段着色器算出来的输出才需要。**
 
 **节点两个必守点**（都是实机踩出来的）：
 1. core 的 `configure()` **无条件销毁并重建全部纹理**——之后必须
@@ -640,10 +648,22 @@ UE 源码：`Engine/Private/DynamicResolution.cpp` +
 GPU 真超载时提交队列积压，帧间隔仍是 16.7 → 也测不出超载。**两个方向都不可靠。**
 正解 = three 的 timestamp query：`backend.trackTimestamp = true`（需
 `timestamp-query` 特性，缺失时启发式自动不启用）+
-`renderer.resolveTimestampsAsync("render"|"compute")`（返回该类 pass 总毫秒）。
-VRM 的探针 `m_gpuFrameCost`：最多一个回读在飞、异步、按帧数均摊，
-在 `updateDynamicResolution`（每帧渲染前）喂给启发式——与 UE 相同的"量上一帧、定下一帧"。
+`renderer.resolveTimestampsAsync("render"|"compute")`。
+**两个必须知道的口径 bug（2026-12-12 实锤）**：
+1. `resolveQueriesAsync()` 只返回**最后一帧**的总时长（three 内部
+   `framesDuration[last]`），但一次 resolve 会把窗口内**所有帧**的 query 全部排干。
+   按 `返回总值 / 帧数` 会低估 N 倍（实测 25ms 被摊成 3ms，启发式永远不降档）。
+   正解：`sum(timestampQueryPool[type].timestamps) / framesSinceReadback`。
+2. FSR core 用**自己的 device encoder** 提交 compute，`resolveTimestampsAsync("compute")`
+   完全看不到它。正解：打开 core 自带的 `upscaler.gpuTiming`，把
+   `gpuMs`（`FsrTemporalUpscaleNode.gpuMs`）按帧数加进窗口。
+VRM 的探针 `m_gpuFrameCost`：最多一个回读在飞、异步、按帧数均摊，在渲染前喂给
+启发式——与 UE 相同的"量上一帧、定下一帧"；`frameGpuMs` 是同一口径的平滑读数
+（向下快、向上慢、忽略 >1.5× 的尖峰：按需渲染的静态页会把重建/上传帧冻在读数里）。
 分辨率变化只是 `passNode.setResolutionScale(fraction)`，不重建图、不重编译。
+UE 已核对：`ResetInternal()` 把 fraction 设为 **1.0** 起步，范围
+`[0.5, 1.0]`（`kDefaultMin/MaxResolutionFraction`），`r.ScreenPercentage` 在动态
+开启时不参与——所以 `ratio` 只在关闭动态时有效，这是 UE 语义，不是缺陷。
 
 实测（lab 页，1280×720，2026-12-12）：GPU 13.3ms → 保持 100%；预算调到 5ms →
 降到下限 50%（场景 pass 640×360，GPU 10.1ms）；调回 16.7ms → 回升 100%。

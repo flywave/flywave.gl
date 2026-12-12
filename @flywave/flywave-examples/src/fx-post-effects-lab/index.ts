@@ -294,8 +294,6 @@ function applyLabState(mapView: MapView, state: ILabState): void {
  * scale the scene pass renders at and the frame interval it is reacting to.
  */
 const DYNAMIC_RES_READOUT = { text: "—" };
-/** Frame interval (ms) of the latest rendered frame, for the same readout. */
-let lastFrameIntervalMs = 0;
 let dynamicResReadoutTimer: number | undefined;
 /** The panel controller showing {@link DYNAMIC_RES_READOUT}; dat.gui repaints a field only when told to. */
 let dynamicResReadoutController: { updateDisplay(): unknown } | undefined;
@@ -305,15 +303,6 @@ function startDynamicResReadout(mapView: MapView): void {
     if (dynamicResReadoutTimer !== undefined) {
         window.clearInterval(dynamicResReadoutTimer);
     }
-    let lastFrameStart: number | undefined;
-    mapView.addEventListener(MapViewEventNames.AfterRender, (event: { time?: number }) => {
-        // The event's time is the frame's start time: the interval between
-        // two of them is exactly what the heuristic is fed.
-        if (lastFrameStart !== undefined && event.time !== undefined) {
-            lastFrameIntervalMs = event.time - lastFrameStart;
-        }
-        lastFrameStart = event.time;
-    });
     const update = (): void => {
         const fraction = mapView.mapRenderingManager.viewRenderManager?.dynamicResolutionFraction;
         if (fraction === undefined || Number.isNaN(fraction)) {
@@ -324,7 +313,9 @@ function startDynamicResReadout(mapView: MapView): void {
         const w = Math.floor(size.x * fraction);
         const h = Math.floor(size.y * fraction);
         const vrm = mapView.mapRenderingManager.viewRenderManager;
-        const gpuMs = (vrm as unknown as { m_gpuFrameCost?: { lastMs: number } }).m_gpuFrameCost?.lastMs ?? 0;
+        // Render passes + FSR compute, measured on the GPU. A frame interval
+        // would be the refresh period under vsync, not the frame's cost.
+        const gpuMs = vrm?.frameGpuMs ?? 0;
         const gpu = gpuMs > 0 ? `  ·  GPU ${gpuMs.toFixed(1)} ms` : "";
         DYNAMIC_RES_READOUT.text = `${(fraction * 100).toFixed(1)}%  (${w}×${h})${gpu}`;
         dynamicResReadoutController?.updateDisplay();

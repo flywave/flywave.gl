@@ -40,8 +40,9 @@ const state = {
 };
 
 let mapView: MapView;
-/** Start time of the latest rendered frame, for the frame interval. */
-let lastFrameStartTime: number | undefined;
+
+/** dat.gui repaints a controller only when told to; `apply()` can also be driven programmatically. */
+const guiControllers: Array<{ updateDisplay(): unknown }> = [];
 
 /**
  * Pushes the GUI state into the engine. `fsr` is a theme field, so one patch
@@ -64,11 +65,9 @@ function apply(): void {
             }
         }
     });
+    guiControllers.forEach(controller => controller.updateDisplay());
     updateReadout();
 }
-
-/** Frame interval of the latest rendered frame — what the heuristic is fed. */
-let lastFrameIntervalMs = 0;
 
 /** Readout: the scene pass resolution the FSR core upscales, and how it was chosen. */
 function updateReadout(): void {
@@ -103,7 +102,11 @@ function updateReadout(): void {
     const how = dynamic
         ? `dynamic ${(scale * 100).toFixed(1)}%`
         : `ratio ${manager.fsr.ratio.toFixed(2)}x`;
-    const frame = lastFrameIntervalMs > 0 ? `  ·  ${lastFrameIntervalMs.toFixed(1)} ms` : "";
+    // GPU cost of one frame (render passes + FSR compute), from the engine's
+    // timestamp probe. Not the frame interval: under vsync that is the refresh
+    // period whenever the GPU keeps up, and an idle gap otherwise.
+    const gpuMs = vrm?.frameGpuMs ?? 0;
+    const frame = gpuMs > 0 ? `  ·  GPU ${gpuMs.toFixed(1)} ms` : "";
     el.textContent =
         `FSR (${how}) — scene pass ${core.renderWidth}x${core.renderHeight} -> ` +
         `${core.displayWidth}x${core.displayHeight} (${share.toFixed(1)}% of the pixels)` +
@@ -191,12 +194,14 @@ async function main(): Promise<void> {
     //* GUI.
     const gui = createExampleGui();
     applyPanelStyle(gui.domElement);
-    gui.add(state, "antialiasing", ["smaa", "fsr"]).name("antialiasing").onChange(apply);
-    gui.add(state, "ratio", [1.0, 1.3, 1.5, 1.7, 2.0]).name("fsr ratio").onChange(apply);
-    gui.add(state, "sharpness", 0, 1, 0.05).name("fsr sharpness").onChange(apply);
-    // UE's dynamic resolution: the heuristic varies the render scale to hold
-    // the frame time budget; the ratio above is the fixed fallback.
-    gui.add(state, "dynamicResolution").name("dynamic resolution").onChange(apply);
+    guiControllers.push(
+        gui.add(state, "antialiasing", ["smaa", "fsr"]).name("antialiasing").onChange(apply),
+        gui.add(state, "ratio", [1.0, 1.3, 1.5, 1.7, 2.0]).name("fsr ratio").onChange(apply),
+        gui.add(state, "sharpness", 0, 1, 0.05).name("fsr sharpness").onChange(apply),
+        // UE's dynamic resolution: the heuristic varies the render scale to hold
+        // the frame time budget; the ratio above is the fixed fallback.
+        gui.add(state, "dynamicResolution").name("dynamic resolution").onChange(apply)
+    );
     gui.open();
 
     const readout = document.createElement("div");
@@ -208,14 +213,9 @@ async function main(): Promise<void> {
     document.body.appendChild(readout);
 
     // The readout follows the rendered frames: the graph builds on the first
-    // one, and the dynamic resolution keeps moving the scale afterwards.
-    mapView.addEventListener(MapViewEventNames.AfterRender, (event: { time?: number }) => {
-        if (lastFrameStartTime !== undefined && event.time !== undefined) {
-            lastFrameIntervalMs = event.time - lastFrameStartTime;
-        }
-        lastFrameStartTime = event.time;
-        updateReadout();
-    });
+    // one, and the dynamic resolution keeps moving the scale afterwards. The
+    // GPU cost updates a couple of readbacks behind the frame it describes.
+    mapView.addEventListener(MapViewEventNames.AfterRender, () => updateReadout());
 
     (window as unknown as { __fsrMapYard: object }).__fsrMapYard = {
         mapView,

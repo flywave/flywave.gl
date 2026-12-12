@@ -231,6 +231,12 @@ export class FsrTemporalUpscaleNode extends TempNode {
         if (this.upscaler == null) {
             this.upscaler = new Upscaler({ renderer });
             this.upscaler.settings.sharpness = this.config.sharpness;
+            // The core's own GpuTimer is the only source that sees the FSR
+            // compute passes: they are submitted on the core's device encoder,
+            // outside three's backend, so `resolveTimestampsAsync("compute")`
+            // never counts them. The engine's frame-cost probe adds this sum
+            // (`gpuMs`) to the render passes it measures.
+            this.upscaler.gpuTiming = true;
         }
 
         // Register the pass texture nodes as graph dependencies so three
@@ -283,6 +289,15 @@ export class FsrTemporalUpscaleNode extends TempNode {
         this.rendererRef = renderer;
         this.readyUniform.value = this.upscaler.isReady ? 1 : 0;
         this.dispatchOnce();
+    }
+
+    /** Latest per-frame FSR compute cost in ms (0 until the timer has a sample). */
+    get gpuMs(): number {
+        const timings = this.upscaler?.gpuTimings;
+        if (timings == null || timings.size === 0) return 0;
+        let sum = 0;
+        timings.forEach(value => (sum += value));
+        return sum;
     }
 
     override dispose(): void {

@@ -518,7 +518,6 @@ export class ViewRenderManager implements IViewRenderManager {
         if (pass == null || !this.fsrDynamicResolutionEnabled()) {
             return;
         }
-        this.pollGpuFrameCost();
         const fraction = this.m_dynamicResolution.resolutionFraction;
         if (fraction !== this.m_dynamicResolutionScale) {
             this.m_dynamicResolutionScale = fraction;
@@ -537,12 +536,25 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     /**
-     * Feeds the heuristic the GPU cost of the frames covered by the last
-     * resolved timestamp readback, one sample per frame, and requests the
-     * next readback when none is in flight. The readback is asynchronous and
-     * spans the frames rendered since the previous one; its sum is split
-     * evenly between them. That keeps the heuristic's one-sample-per-frame
-     * contract without stalling the frame for a GPU→CPU round trip.
+     * Hands the heuristic the GPU cost measured for the previous frame window
+     * and requests the next readback when none is in flight. The readback is
+     * asynchronous and never blocks a frame.
+     *
+     * Two accounting rules matter here, both verified against three r187:
+     *
+     *  - `renderer.resolveTimestampsAsync()` returns only the LAST frame's
+     *    total (`WebGPUTimestampQueryPool` keeps a per-frame map and returns
+     *    `framesDuration[last]`), while a single resolve drains EVERY pass of
+     *    every frame rendered since the previous one. The per-frame cost is
+     *    therefore `sum(pool.timestamps) / frames` — dividing the returned
+     *    total by the frame count (as this probe first did) under-reports by
+     *    the window length, and the heuristic then reads a 25 ms frame as
+     *    3 ms and never lowers the resolution.
+     *  - The FSR core submits its compute passes on its own command encoder
+     *    (`device.createCommandEncoder`), outside three's backend, so the
+     *    compute pool never sees them. Its vendored `GpuTimer` does; that sum
+     *    is added per frame here, or the heuristic misses the entire upscaler
+     *    cost at reduced resolutions.
      */
     private pollGpuFrameCost(): void {
         const probe = this.m_gpuFrameCost;
@@ -550,26 +562,74 @@ export class ViewRenderManager implements IViewRenderManager {
         if (probe.pending) {
             return;
         }
-        if (probe.framesSinceReadback > 0 && probe.lastMs > 0) {
-            const perFrameMs = probe.lastMs / probe.framesSinceReadback;
-            for (let i = 0; i < probe.framesSinceReadback; i++) {
-                this.m_dynamicResolution.pushFrameTime(perFrameMs);
+
+        // Consume the previous window: it covered `windowFrames` rendered frames.
+        if (probe.windowFrames > 0 && probe.windowMs > 0) {
+            const perFrameMs = probe.windowMs / probe.windowFrames;
+            probe.perFrameMs = perFrameMs;
+            // Readout smoothing: converge down quickly, creep up, and ignore
+            // one-off spikes (a rebuild's shader compilation / a texture
+            // upload — this engine renders on demand, so a static page freezes
+            // the last value and must not freeze a spike).
+            if (probe.displayMs === 0 || perFrameMs < probe.displayMs) {
+                probe.displayMs =
+                    probe.displayMs > 0 ? probe.displayMs * 0.5 + perFrameMs * 0.5 : perFrameMs;
+            } else if (perFrameMs < probe.displayMs * 1.5) {
+                probe.displayMs = probe.displayMs * 0.8 + perFrameMs * 0.2;
             }
+            if (this.fsrDynamicResolutionEnabled()) {
+                for (let i = 0; i < probe.windowFrames; i++) {
+                    this.m_dynamicResolution.pushFrameTime(perFrameMs);
+                }
+            }
+        }
+        probe.windowMs = 0;
+        probe.windowFrames = 0;
+
+        const counted = probe.framesSinceReadback;
+        if (counted <= 0) {
+            return;
         }
         probe.framesSinceReadback = 0;
         probe.pending = true;
+
         const render = renderer.resolveTimestampsAsync("render");
         const compute = renderer.resolveTimestampsAsync("compute");
         void Promise.all([render, compute])
-            .then(([renderMs, computeMs]) => {
-                probe.lastMs = (Number(renderMs) || 0) + (Number(computeMs) || 0);
+            .then(([renderLast, computeLast]) => {
+                const fsrMs = (this.m_fsrNode?.gpuMs ?? 0) * counted;
+                probe.windowMs =
+                    this.timestampWindowMs(renderLast, "render") +
+                    this.timestampWindowMs(computeLast, "compute") +
+                    fsrMs;
+                probe.windowFrames = counted;
             })
             .catch(() => {
-                probe.lastMs = 0;
+                probe.windowMs = 0;
+                probe.windowFrames = 0;
             })
             .finally(() => {
                 probe.pending = false;
             });
+    }
+
+    /**
+     * Cost of every pass drained by the last resolve, in ms. three's return
+     * value is the last frame only; the pool's map holds the whole window.
+     */
+    private timestampWindowMs(last: unknown, type: "render" | "compute"): number {
+        const pool = (
+            this.renderer.backend as unknown as {
+                timestampQueryPool?: Record<string, { timestamps?: Map<string, number> }>;
+            }
+        ).timestampQueryPool?.[type];
+        let sum = 0;
+        let count = 0;
+        pool?.timestamps?.forEach(value => {
+            sum += value;
+            count++;
+        });
+        return count > 0 ? sum : Number(last) || 0;
     }
 
     /**
@@ -584,7 +644,9 @@ export class ViewRenderManager implements IViewRenderManager {
         this.m_dynamicResolutionScale = 1;
         // The next readback must not be split across the frames before it.
         this.m_gpuFrameCost.framesSinceReadback = 0;
-        this.m_gpuFrameCost.lastMs = 0;
+        this.m_gpuFrameCost.windowMs = 0;
+        this.m_gpuFrameCost.windowFrames = 0;
+        this.m_gpuFrameCost.displayMs = 0;
         if (this.passNode != null && this.fsrDynamicResolutionEnabled()) {
             this.passNode.setResolutionScale(1);
         }
@@ -596,9 +658,18 @@ export class ViewRenderManager implements IViewRenderManager {
      * heuristic is off.
      */
     countRenderedFrame(): void {
-        if (this.fsrDynamicResolutionEnabled()) {
+        if (this.config.antialiasing === "fsr" && this.gpuTimingAvailable()) {
             this.m_gpuFrameCost.framesSinceReadback++;
         }
+    }
+
+    /**
+     * The measured GPU cost of one frame, in ms — render passes (three's
+     * timestamp pool) plus the FSR core's compute passes. 0 until the first
+     * readback lands. Diagnostics today, the dynamic-resolution input.
+     */
+    get frameGpuMs(): number {
+        return this.m_gpuFrameCost.displayMs;
     }
 
     /**
@@ -791,9 +862,15 @@ export class ViewRenderManager implements IViewRenderManager {
     private readonly m_gpuFrameCost = {
         /** A readback was issued and has not resolved yet. */
         pending: false,
-        /** Last GPU cost of a whole frame, render + compute, in ms. */
-        lastMs: 0,
-        /** Frames submitted since the last readback resolved (idle-gap guard). */
+        /** GPU cost of the whole window the last readback covered, in ms. */
+        windowMs: 0,
+        /** Frames that window covered (the resolve drains all of them at once). */
+        windowFrames: 0,
+        /** Window cost normalised per frame — what the heuristic is fed. */
+        perFrameMs: 0,
+        /** Smoothed per-frame cost for the readout (window boundaries jitter). */
+        displayMs: 0,
+        /** Frames submitted since the last readback was issued. */
         framesSinceReadback: 0
     };
     /** SSAO node of the CURRENT graph build (see config.ssao; recreated per rebuild). */
@@ -1375,13 +1452,19 @@ export class ViewRenderManager implements IViewRenderManager {
             // renderer is initialised by the time a graph is built, which is
             // when its timestamp tracking can be switched on for the probe.
             this.syncDynamicResolutionSettings();
-            if (this.fsrDynamicResolutionEnabled()) {
-                this.renderer.backend.trackTimestamp = true;
-            }
-            outputNode = convertToTexture(this.m_fsrNode, {
-                name: "FSR [Output]",
-                updateBeforeType: NodeUpdateType.RENDER
-            });
+            // Timestamp tracking stays on for the whole FSR lifetime, not just
+            // under dynamic resolution: the probe feeds `frameGpuMs`, and the
+            // heuristic must find a warmed window the moment it is enabled.
+            this.renderer.backend.trackTimestamp = true;
+            // The core's output IS a GPU texture, so the graph samples it
+            // directly through the node's ready-mix. Do NOT wrap it in
+            // `convertToTexture`: its RTT updates once per `renderer.render()`
+            // (three advances NodeFrame per render call, and this post chain
+            // makes ~55 render calls per frame), which measured as 55 extra
+            // full-screen passes per frame in the FSR path. The TSR node
+            // needed an RTT because its output was procedural; this one does
+            // not.
+            outputNode = this.m_fsrNode;
         } else if (this.m_fsrNode != null) {
             this.m_fsrNode.dispose();
             this.m_fsrNode = undefined;
@@ -2010,6 +2093,12 @@ export class ViewRenderManager implements IViewRenderManager {
         // then restore the camera after. The velocity uniforms above were
         // refreshed BEFORE this jitter lands, so the motion MRT stays
         // jitter-free.
+        // GPU frame-cost probe (render + FSR compute): runs for the whole FSR
+        // lifetime so the readout has a number with dynamic resolution off,
+        // and so the heuristic starts from a warmed window when it is on.
+        if (this.config.antialiasing === "fsr" && this.gpuTimingAvailable()) {
+            this.pollGpuFrameCost();
+        }
         this.updateDynamicResolution();
         this.m_fsrNode?.beginFrame(this.renderer);
         this.pipeline.render();

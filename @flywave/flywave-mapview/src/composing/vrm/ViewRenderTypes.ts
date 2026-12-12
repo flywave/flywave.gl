@@ -492,6 +492,12 @@ export interface IViewRenderManager {
     resetDynamicResolution(): void;
     /** Resolution fraction the dynamic resolution heuristic renders at (1 = display); NaN while it is off. */
     readonly dynamicResolutionFraction: number;
+    /**
+     * Measured GPU cost of one frame in ms under the FSR path: three's render
+     * passes plus the FSR core's compute passes. 0 until the first readback
+     * lands, and on backends without `timestamp-query`.
+     */
+    readonly frameGpuMs: number;
     /** Objects registered for the selective outline pass (see MapRenderingManager). */
     outlineObjects: Set<THREE.Object3D>;
     translucentLayerEffect?: TranslucentLayerEffect;
