@@ -375,7 +375,7 @@ async function main(): Promise<void> {
 
     const loader = new NaniteLoader();
     // `?assets=a,b`：多资产 bench（跨 pipeline/HZB 共享路径的真实消费者）。
-    // 主资产照旧 RESOURCE_URL，附加资产从 /nanite/v3/<名>.nanite 加载（v4 单文件容器），
+    // 主资产照旧 RESOURCE_URL，附加资产从 /nanite/v3/<名>.nanite 加载（单文件 v1 容器），
     // 实例按下标轮询分配（物种在林丛间交错）。
     const extraNames = (params.get("assets") ?? "")
         .split(",")
