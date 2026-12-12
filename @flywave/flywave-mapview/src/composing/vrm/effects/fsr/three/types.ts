@@ -15,6 +15,7 @@ export {
     type DepthMode,
     type UpscalePath,
     type UpscalerConfig,
+    type UpscalerDeviceLike,
 } from '../core/types';
 
 /**

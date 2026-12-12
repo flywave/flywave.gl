@@ -14,6 +14,7 @@ import type {
     DispatchInputs as CoreDispatchInputs,
     FrameCamera,
     GuideDispatchInputs as CoreGuideDispatchInputs,
+    UpscalerDeviceLike,
 } from '../core/types';
 import { getDevice, getGPUTexture } from './internal/threeWebGPU';
 import { createThreeTextureAllocator } from './internal/textureAllocator';
@@ -140,7 +141,7 @@ export class Upscaler {
     }
 
     /** Baseline device capability only; does not compile or allocate anything. */
-    static isSupported(device: GPUDevice): boolean {
+    static isSupported(device: UpscalerDeviceLike): boolean {
         return UpscalerCore.isSupported(device);
     }
 
@@ -412,7 +413,7 @@ export class Upscaler {
      */
     dispatchGuides(inputs: GuideDispatchInputs, camera: JitterableCamera): void {
         const core = this._readyCore();
-        const resolved: CoreGuideDispatchInputs = {
+        const resolved: CoreGuideDispatchInputs<GPUTexture> = {
             depth: getGPUTexture(this._renderer, inputs.depth),
             velocity: getGPUTexture(this._renderer, inputs.velocity),
             reset: inputs.reset,
@@ -450,7 +451,7 @@ export class Upscaler {
         return this._core;
     }
 
-    private _resolveInputs(inputs: DispatchInputs): CoreDispatchInputs {
+    private _resolveInputs(inputs: DispatchInputs): CoreDispatchInputs<GPUTexture> {
         const r = this._renderer;
         return {
             color: getGPUTexture(r, inputs.color),

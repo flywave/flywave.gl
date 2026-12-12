@@ -10,6 +10,32 @@
  */
 
 /**
+ * The slice of a WebGPU device's `limits` that the upscaler's capability
+ * probes read.
+ *
+ * This repo does not depend on `@webgpu/types`; a public signature naming
+ * `GPUDevice` would make api-extractor fail with
+ * `Unable to follow symbol for "GPUDevice"` while rolling up the typings.
+ * Any real `GPUDevice` satisfies this shape.
+ */
+export interface UpscalerDeviceLike {
+    limits: {
+        maxBindGroups: number;
+        maxBindingsPerBindGroup: number;
+        maxSampledTexturesPerShaderStage: number;
+        maxStorageTexturesPerShaderStage: number;
+        maxStorageBuffersPerShaderStage: number;
+        maxUniformBuffersPerShaderStage: number;
+        maxSamplersPerShaderStage: number;
+        maxUniformBufferBindingSize: number;
+        maxComputeWorkgroupSizeX: number;
+        maxComputeWorkgroupSizeY: number;
+        maxComputeInvocationsPerWorkgroup: number;
+        maxComputeWorkgroupStorageSize: number;
+    };
+}
+
+/**
  * Quality presets matching the official FSR3 scaling ratios.
  *
  * `NativeAA` renders at display resolution and uses the temporal pipeline
@@ -209,7 +235,7 @@ export interface RuntimeSettings {
  * the engine's texture type: raw `GPUTexture`s on the core, three textures in
  * the three adapter (which resolves the GPU handles internally).
  */
-export interface DispatchInputs<TTexture = GPUTexture> {
+export interface DispatchInputs<TTexture> {
     /** Scene color at render resolution (linear HDR, rgba16float). */
     color: TTexture;
     /** Scene depth at render resolution. Required for the temporal path. */
@@ -290,7 +316,7 @@ export interface DispatchInputs<TTexture = GPUTexture> {
  * Per-frame inputs for {@link UpscalerCore.dispatchGuides} — the early, geometry
  * stage of a split frame. Needs no color: the guides are signal-agnostic.
  */
-export interface GuideDispatchInputs<TTexture = GPUTexture> {
+export interface GuideDispatchInputs<TTexture> {
     /** Scene depth at render resolution. */
     depth: TTexture;
     /**
@@ -328,7 +354,7 @@ export interface GuideDispatchInputs<TTexture = GPUTexture> {
  *   late stage they are the *previous frame's* state (the correct prior).
  * - Channels not documented here are reserved and may be repurposed.
  */
-export interface TemporalGuides<TTexture = GPUTexture> {
+export interface TemporalGuides<TTexture> {
     /**
      * Closest-depth-dilated motion at render res (rgba16float). `.xy` is a
      * **UV delta** with the y-flip already applied: `prevUV = uv - motion`.

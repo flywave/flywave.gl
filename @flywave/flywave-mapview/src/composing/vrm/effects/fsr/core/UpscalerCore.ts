@@ -50,6 +50,7 @@ import {
     type RuntimeSettings,
     type TemporalGuides,
     type UpscalePath,
+    type UpscalerDeviceLike,
 } from './types';
 import { createDeviceTextureAllocator, type CoreTexture, type CoreTextureFormat, type TextureAllocator } from './textures';
 
@@ -157,7 +158,7 @@ export function everyTexelGate(width: number, height: number): boolean {
  * @returns False keeps the taps at every size
  * @internal
  */
-export function everyTexelSupported(device: GPUDevice): boolean {
+export function everyTexelSupported(device: UpscalerDeviceLike): boolean {
     const limits = device.limits;
     return limits.maxComputeInvocationsPerWorkgroup >= 256 &&
         limits.maxComputeWorkgroupSizeX >= 256 && limits.maxBindGroups >= 2;
@@ -466,7 +467,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     /** Baseline device capability only; does not compile or allocate anything. */
-    static isSupported(device: GPUDevice): boolean {
+    static isSupported(device: UpscalerDeviceLike): boolean {
         const limits = device.limits;
         return limits.maxBindGroups >= 1 &&
             limits.maxBindingsPerBindGroup >= 13 &&
@@ -938,7 +939,7 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - Scene color (+ depth/velocity for the temporal path) and frame info
      * @param camera - This frame's camera facts (near/far, projection type, depth convention)
      */
-    dispatch(inputs: DispatchInputs, camera: FrameCamera): void {
+    dispatch(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageFrame(inputs, camera);
         const encoder = this._device.createCommandEncoder({ label: 'upscale' });
         this._timer?.beginFrame(this._frameIndex);
@@ -958,13 +959,13 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatch}
      * @param camera - As {@link dispatch}
      */
-    encode(encoder: GPUCommandEncoder, inputs: DispatchInputs, camera: FrameCamera): void {
+    encode(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageFrame(inputs, camera);
         this._encodeFrame(encoder, inputs);
         this._endFrame();
     }
 
-    private _stageFrame(inputs: DispatchInputs, camera: FrameCamera): void {
+    private _stageFrame(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._startDispatch();
         if (this._path === 'guides') {
             throw new Error(
@@ -987,7 +988,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._writeConstants(this._constantsLate, inputs, camera);
     }
 
-    private _encodeFrame(encoder: GPUCommandEncoder, inputs: DispatchInputs): void {
+    private _encodeFrame(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>): void {
         const colorGPU = inputs.color;
         this._checkMsaa(colorGPU, 'color');
         switch (this._path) {
@@ -1031,7 +1032,7 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - Depth + velocity (+ optional reset/deltaTime)
      * @param camera - This frame's camera facts
      */
-    dispatchGuides(inputs: GuideDispatchInputs, camera: FrameCamera): void {
+    dispatchGuides(inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageGuides(inputs, camera);
         const encoder = this._device.createCommandEncoder({ label: 'upscale-guides' });
         this._timer?.beginFrame(this._frameIndex);
@@ -1051,13 +1052,13 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatchGuides}
      * @param camera - As {@link dispatchGuides}
      */
-    encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs, camera: FrameCamera): void {
+    encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageGuides(inputs, camera);
         this._encodeGuides(encoder, inputs);
         this._endGuides();
     }
 
-    private _stageGuides(inputs: GuideDispatchInputs, camera: FrameCamera): void {
+    private _stageGuides(inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._startDispatch();
         if (this._path !== 'temporal' && this._path !== 'guides') {
             throw new Error(
@@ -1096,7 +1097,7 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - Scene color (+ optional reactive/exposure inputs)
      * @param camera - The camera facts passed to {@link dispatchGuides}
      */
-    dispatchUpscale(inputs: DispatchInputs, camera: FrameCamera): void {
+    dispatchUpscale(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageUpscale(inputs, camera);
         const encoder = this._device.createCommandEncoder({ label: 'upscale-late' });
         this._timer?.beginFrame(this._frameIndex);
@@ -1115,14 +1116,14 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatchUpscale}
      * @param camera - As {@link dispatchUpscale}
      */
-    encodeUpscale(encoder: GPUCommandEncoder, inputs: DispatchInputs, camera: FrameCamera): void {
+    encodeUpscale(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageUpscale(inputs, camera);
         this._checkMsaa(inputs.color, 'color');
         this._encodeLate(encoder, inputs.color, inputs);
         this._endUpscale();
     }
 
-    private _stageUpscale(inputs: DispatchInputs, camera: FrameCamera): void {
+    private _stageUpscale(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         if (!this.isReady) throw new Error("@pmndrs/upscaler: await init() (or prepare()) before dispatchUpscale().");
         if (this._path !== 'temporal') {
             throw new Error(
@@ -1239,7 +1240,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _encodeTemporal(
         encoder: GPUCommandEncoder,
         colorGPU: GPUTexture,
-        inputs: DispatchInputs,
+        inputs: DispatchInputs<GPUTexture>,
     ): void {
         if (!inputs.depth || !inputs.velocity) {
             throw new Error('@pmndrs/upscaler: the temporal path requires depth and velocity inputs.');
@@ -1259,7 +1260,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     // Early stage — reconstruct (dilate + previous-depth scatter) then depth
     // clip. Produces the signal-agnostic geometry guides: dilated depth/motion,
     // disocclusion.
-    private _encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs): void {
+    private _encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs<GPUTexture>): void {
         const depthGPU = inputs.depth;
         const velocityGPU = inputs.velocity;
         this._checkMsaa(depthGPU, 'depth');
@@ -1375,7 +1376,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _encodeLate(
         encoder: GPUCommandEncoder,
         colorGPU: GPUTexture,
-        inputs: DispatchInputs,
+        inputs: DispatchInputs<GPUTexture>,
     ): void {
         const depthCur = this._dilatedDepth![this._depthIndex];
         const historyIn = this._history![this._historyIndex];
@@ -1660,7 +1661,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     // between the two input types.
     private _writeConstants(
         c: ConstantsBuffer,
-        inputs: Omit<DispatchInputs, 'color'>,
+        inputs: Omit<DispatchInputs<GPUTexture>, 'color'>,
         camera: FrameCamera,
     ): void {
         c.setRenderSize(this._renderWidth, this._renderHeight);

@@ -103,5 +103,6 @@ export type {
     TemporalGuides,
     DepthMode,
     UpscalePath,
-    UpscalerConfig
+    UpscalerConfig,
+    UpscalerDeviceLike
 } from "./composing/vrm/effects/fsr/three/types";

@@ -51,6 +51,13 @@
   `Unable to follow symbol for "ShadowViewRecord"`。修完后把该公开接口用到的局部
   `RenderTargetSize` 一并 `export`，避免下一轮打包再炸。排查看 `@flywave/*/lib/**/*.d.ts`
   的导出类型位，不只看非 nocheck 文件。
+  **2026-12-12 实例（FSR 上采样）**：`Upscaler.isSupported(device: GPUDevice)` 是公开导出，
+  改成结构类型 `UpscalerDeviceLike`（只含 `limits` 里探测用到的字段）；同轮 api-extractor
+  接着报 `Unable to follow symbol for "GPUTexture"`，来源是 `core/types.ts` 里
+  `DispatchInputs<TTexture = GPUTexture>` / `GuideDispatchInputs` / `TemporalGuides`
+  的**泛型默认参数**（经 `three/types.ts` 的 `extends CoreDispatchInputs<Texture>` 进入公开面）。
+  默认参数删掉、调用处显式写 `DispatchInputs<GPUTexture>` 后打包通过。
+  结论：查这类问题不只看方法签名，也要扫公开接口的泛型默认值。
 - exports 映射：`.`（import/require/types）、`./decoder`、`./package.json`。
 
 ## 外部应用接入指引（回答"怎么用"时的标准答案）
