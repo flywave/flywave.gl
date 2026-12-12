@@ -597,14 +597,15 @@ barrier-free 逐像素 8×8 工作组）、`three/`（`Upscaler`、`UpscalePass`
 jitter）；`updateBefore` 里 dispatch（场景 pass 提交之后、采样者提交之前 = 同帧正确
 槽位，TSR 同款契约；**不要挪到 `pipeline.render()` 之后**，那会整体滞后一帧）。
 
-**输出不能再包 `convertToTexture`（2026-12-12 实锤的性能 bug）**：core 的输出本身就是
-GPU 纹理，节点返回 `mix(sceneColor, passTexture(outputTexture), ready)`，直接作为
-`outputNode` 即可。包一层 RTT 会让它**每帧被重渲 ~55 次**——three 的 `NodeFrame` 在每次
-`renderer.render()` 都会推进（本引擎后处理链每帧 ~55 次 render 调用），而 `RTTNode` 是
-FRAME 更新的，于是每个 render 调用都重渲一个全屏 pass。实测：`FSR [Output]` 55 次/帧、
-渲染 pass 140 vs SMAA 71。删掉后 2K `FSR@1.5 = 6.0ms 渲染 + 7.3ms compute`，
-同一场景 SMAA 38ms；修复前 FSR 是 49ms（比 SMAA 还慢）。**FSR 输出已是纹理的路径
-不需要 RTT；只有 TSR 那种片段着色器算出来的输出才需要。**
+**输出必须是可以 `.sample()` 的纹理（2026-12-13 定案，两次踩坑）**：下游消费者
+（SSR 的反射射线 `colorNode.sample(uv)`、大气/雾的合成分支）会按任意 UV 采样**传入的
+节点对象**——`mix` 节点没有 `.sample`，构建期抛错、整帧退化为 clear color
+（症状：SSR 开 = 黑/深蓝屏；另外两页表现不同但同根因）。所以输出要包
+`convertToTexture(node)`，但**必须** `autoUpdate = false` + 由 FSR 节点 dispatch 后置
+`textureNeedsUpdate`（`onDispatched` 回调）。默认 FRAME 更新的 RTT 会在每次
+`renderer.render()` 重渲（本引擎后处理链每帧 ~55 次）——实测 `FSR [Output]` 55 次/帧、
+渲染 pass 140 vs SMAA 71；修好后 2K `FSR@1.5 = 6.0ms 渲染 + 7.3ms compute`，
+同场景 SMAA 38ms（旧实现 49ms）。一次/帧 RTT 的代价 <0.5ms，换来全部消费者兼容。
 
 **节点两个必守点**（都是实机踩出来的）：
 1. core 的 `configure()` **无条件销毁并重建全部纹理**——之后必须

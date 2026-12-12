@@ -80,6 +80,12 @@ export class FsrTemporalUpscaleNode extends TempNode {
     private lastDispatchedFrame = -1;
     private lastTime = 0;
     private warnedMissingInputs = false;
+    /**
+     * Called right after a frame's dispatch lands. ViewRenderManager uses it
+     * to refresh the one-per-frame output RTT it hands to consumers that need
+     * a TextureNode (SSR samples the frame with arbitrary UVs via `.sample`).
+     */
+    public onDispatched?: () => void;
 
     constructor(colorNode: any, depthNode: any, velocityNode: any, camera: any) {
         super("vec4");
@@ -125,9 +131,9 @@ export class FsrTemporalUpscaleNode extends TempNode {
     }
 
     /** Encodes the FSR passes once per VRM frame (RTT re-renders deduped). */
-    private dispatchOnce(): void {
-        if (this.upscaler == null || !this.upscaler.isReady) return;
-        if (this.lastDispatchedFrame === this.frameIndex) return;
+    private dispatchOnce(): boolean {
+        if (this.upscaler == null || !this.upscaler.isReady) return false;
+        if (this.lastDispatchedFrame === this.frameIndex) return false;
 
         const color = this.textureOf(this.colorNode);
         const depth = this.textureOf(this.depthNode);
@@ -139,9 +145,9 @@ export class FsrTemporalUpscaleNode extends TempNode {
                     "[FSR] temporal upscale needs scene color + depth + velocity textures; none resolved."
                 );
             }
-            return;
+            return false;
         }
-        if (!this.syncResolution()) return;
+        if (!this.syncResolution()) return false;
 
         const now = typeof performance !== "undefined" ? performance.now() : 0;
         const dt = this.lastTime > 0 ? Math.min((now - this.lastTime) / 1000, 0.1) : 1 / 60;
@@ -154,6 +160,7 @@ export class FsrTemporalUpscaleNode extends TempNode {
             throw e;
         }
         this.lastDispatchedFrame = this.frameIndex;
+        return true;
     }
 
     /**
@@ -288,7 +295,7 @@ export class FsrTemporalUpscaleNode extends TempNode {
         if (renderer == null || this.upscaler == null) return;
         this.rendererRef = renderer;
         this.readyUniform.value = this.upscaler.isReady ? 1 : 0;
-        this.dispatchOnce();
+        if (this.dispatchOnce()) this.onDispatched?.();
     }
 
     /** Latest per-frame FSR compute cost in ms (0 until the timer has a sample). */

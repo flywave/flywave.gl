@@ -1456,15 +1456,23 @@ export class ViewRenderManager implements IViewRenderManager {
             // under dynamic resolution: the probe feeds `frameGpuMs`, and the
             // heuristic must find a warmed window the moment it is enabled.
             this.renderer.backend.trackTimestamp = true;
-            // The core's output IS a GPU texture, so the graph samples it
-            // directly through the node's ready-mix. Do NOT wrap it in
-            // `convertToTexture`: its RTT updates once per `renderer.render()`
-            // (three advances NodeFrame per render call, and this post chain
-            // makes ~55 render calls per frame), which measured as 55 extra
-            // full-screen passes per frame in the FSR path. The TSR node
-            // needed an RTT because its output was procedural; this one does
-            // not.
-            outputNode = this.m_fsrNode;
+            // Consumers that sample the frame with arbitrary UVs need a
+            // TextureNode: SSR calls `colorNode.sample(uv)` for its reflection
+            // rays, and the bare node (a `mix` of the two textures) has no
+            // `.sample` — the graph build then throws and the frame shows the
+            // clear color (the "SSR on = dark frame" bug). Wrap ONE RTT for
+            // the whole chain, updated once per frame: `autoUpdate` off, and
+            // the dirty flag set right after the node's dispatch. A plain
+            // FRAME-updated RTT re-renders on every `renderer.render()` (this
+            // post chain makes ~55 per frame) — that was the 55-fullscreen-
+            // passes-per-frame bug.
+            const fsrOutput = convertToTexture(this.m_fsrNode);
+            fsrOutput.autoUpdate = false;
+            fsrOutput.textureNeedsUpdate = true;
+            this.m_fsrNode.onDispatched = () => {
+                fsrOutput.textureNeedsUpdate = true;
+            };
+            outputNode = fsrOutput;
         } else if (this.m_fsrNode != null) {
             this.m_fsrNode.dispose();
             this.m_fsrNode = undefined;
