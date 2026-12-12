@@ -550,7 +550,11 @@ export interface ITranslucentLayerConfig {
  * where UE ships 33.3 ms.
  */
 export interface IDynamicResolutionEffect {
-    /** Runs the heuristic. Off keeps the FSR `ratio` fixed. */
+    /**
+     * Runs the heuristic. Off keeps the FSR `ratio` fixed.
+     *
+     * @default true
+     */
     enabled?: boolean;
     /** `r.DynamicRes.FrameTimeBudget`: the frame's time budget in milliseconds. 0 disables the heuristic. */
     frameTimeBudgetMs?: number;
@@ -577,17 +581,29 @@ export interface IDynamicResolutionEffect {
 /**
  * FSR3-shaped temporal upscaling: the scene pass renders below the display
  * resolution and is reconstructed to it from a jittered temporal history.
- * Every field is optional.
+ * Every field is optional; the engine defaults are FSR on (see
+ * {@link PostEffects.antialiasing}), `ratio` 1.5, `sharpness` 0.8 and the
+ * dynamic resolution heuristic on.
  */
 export interface IFSREffect {
     /**
      * Fixed per-axis upscale ratio (display / render) the scene pass runs at
      * while dynamic resolution is off; 1 = render at display resolution
      * (native AA). 1.5 is FSR's "Quality", 2 its "Performance".
+     *
+     * @default 1.5
      */
     ratio?: number;
-    /** RCAS sharpening of the reconstructed image, 0..1. */
+    /**
+     * RCAS sharpening of the reconstructed image, 0..1.
+     *
+     * @default 0.8
+     */
     sharpness?: number;
-    /** UE's dynamic resolution heuristic; on by default. */
+    /**
+     * UE's dynamic resolution heuristic; on by default.
+     *
+     * @default enabled: true
+     */
     dynamicResolution?: IDynamicResolutionEffect;
 }
