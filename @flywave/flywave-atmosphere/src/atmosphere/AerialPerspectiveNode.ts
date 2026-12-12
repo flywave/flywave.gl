@@ -10,8 +10,6 @@ import {
     positionGeometry,
     positionView,
     remapClamp,
-    screenCoordinate,
-    screenUV,
     texture,
     vec2,
     vec3,
@@ -25,7 +23,11 @@ import { type NodeBuilder, type Texture, type TextureNode } from "three/webgpu";
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { rayEllipsoidIntersection } from "../tsl/math";
 import { TempNode, type Node } from "../tsl/node";
-import { depthToViewZ, screenToPositionView } from "../tsl/transformations";
+import {
+    depthToViewZ,
+    scenePassLoad,
+    screenToPositionView
+} from "../tsl/transformations";
 import { hashValues, isWebGPU } from "../tsl/utils";
 import { getAtmosphereContext } from "./AtmosphereContext";
 import { getIndirectLuminanceToPoint, getSplitIlluminance } from "./runtime";
@@ -178,17 +180,14 @@ export class AerialPerspectiveNode extends TempNode {
             skyNode._shadowLengthNode = effectiveShadowLengthNode;
         }
 
-        // Backend-dependent scene depth read: WebGPU resolves .load()
-        // (texelFetch) on the scene-pass depth texture correctly, while the
-        // WebGL backend returns all zeros through .load() — there the depth
-        // must be read via texel-center UV sampling instead (same pattern as
-        // composing/vrm/effects/outline.ts). A wrong read (depth == 0) takes
-        // the sky branch for every pixel and hides all geometry.
-        const depthSize = depthNode.size();
-        const depthUv = screenUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
-        const depth = isWebGPU(builder)
-            ? depthNode.load(screenCoordinate).r.toConst()
-            : depthNode.sample(depthUv).r.toConst();
+        // Scene depth read through the shared scenePassLoad helper: it picks
+        // the backend's read (WebGL returns all zeros through .load()) AND
+        // resolves the pass's own texel when this full-screen node renders
+        // larger than the scene pass (a temporal upscaler's reduced-
+        // resolution pass) — a plain .load(screenCoordinate) reads past the
+        // pass's last column/row there and returns 0, which takes the sky
+        // branch and hides all geometry.
+        const depth = scenePassLoad(depthNode, !isWebGPU(builder)).r.toConst();
 
         const getCameraPositionUnit = (): Node<"vec3"> => {
             if (this.scope === BACKDROP) {

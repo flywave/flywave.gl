@@ -39,7 +39,11 @@ import { getIndirectLuminance } from "./runtime";
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { FnVar } from "../tsl/FnVar";
 import { TempNode } from "../tsl/node";
-import { depthToViewZ, screenToPositionView } from "../tsl/transformations";
+import {
+    depthToViewZ,
+    scenePassLoad,
+    screenToPositionView
+} from "../tsl/transformations";
 import { isWebGPU } from "../tsl/utils";
 
 /** ln(2) — Taylor expansion constant of the fog line integral around Falloff≈0. */
@@ -183,15 +187,10 @@ export class HeightFogNode extends TempNode {
         const { worldToUnit } = atmosphereContext.parameters;
         const { _colorNode: colorNode, _depthNode: depthNode, _csmShadowNode: csm } = this;
 
-        // Mirror AerialPerspectiveNode's reconstruction exactly (same pass
-        // depth texture). WebGPU resolves .load(screenCoordinate) (texelFetch);
-        // the WebGL backend reads all zeros through it and needs texel-center
-        // UV sampling instead.
-        const depthSize = depthNode.size();
-        const depthUv = viewportUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
-        const depth = (
-            this._webglDepthRead ? depthNode.sample(depthUv) : depthNode.load(screenCoordinate)
-        ).r.toConst();
+        // Mirror AerialPerspectiveNode's reconstruction exactly: same pass
+        // depth texture, read through the same scenePassLoad helper (backend
+        // read + the pass's own texel when this node out-renders the pass).
+        const depth = scenePassLoad(depthNode, this._webglDepthRead).r.toConst();
 
         // ---- CSM shadow sampling machinery (mirrors the epipolar shadow-length
         // chain: same RTE translation, same unit-space cascade bands). The

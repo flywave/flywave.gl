@@ -7,6 +7,7 @@ import {
     depthToViewZ,
     inverseProjectionMatrix,
     projectionMatrix,
+    scenePassLoad,
     screenToPositionView
 } from "@flywave/flywave-atmosphere";
 import {
@@ -16,7 +17,6 @@ import {
     Fn,
     int,
     Loop,
-    screenCoordinate,
     select,
     uniform,
     uniformArray,
@@ -82,15 +82,10 @@ export const fogLight = (
     webglDepthRead = false
 ): ReturnType<ReturnType<typeof Fn>> =>
     Fn(() => {
-        // Mirror AerialPerspectiveNode's reconstruction exactly (same pass
-        // depth texture). The backend decides the depth read: WebGPU resolves
-        // .load(screenCoordinate) (texelFetch) while the WebGL backend reads
-        // all zeros through it and needs texel-center UV sampling instead.
-        const depthSize = depthNode.size();
-        const depthUv = viewportUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
-        const depth = (
-            webglDepthRead ? depthNode.sample(depthUv) : depthNode.load(screenCoordinate)
-        ).r.toVar();
+        // Mirror AerialPerspectiveNode's reconstruction exactly: same pass
+        // depth texture, read through the same scenePassLoad helper (backend
+        // read + the pass's own texel when this node out-renders the pass).
+        const depth = scenePassLoad(depthNode, webglDepthRead).r.toVar();
         const viewZ = depthToViewZ(depth, camera).toVar();
         const positionView = screenToPositionView(
             viewportUV,

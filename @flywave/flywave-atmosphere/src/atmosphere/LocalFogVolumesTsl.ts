@@ -13,7 +13,6 @@ import {
     Loop,
     pow,
     positionGeometry,
-    screenCoordinate,
     select,
     uniform,
     uniformArray,
@@ -38,7 +37,11 @@ import { getTransmittanceToSun } from "./common";
 import { getIndirectLuminance } from "./runtime";
 import { cameraFar, inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { TempNode } from "../tsl/node";
-import { depthToViewZ, screenToPositionView } from "../tsl/transformations";
+import {
+    depthToViewZ,
+    scenePassLoad,
+    screenToPositionView
+} from "../tsl/transformations";
 
 /**
  * Fixed instance capacity — UE caps the per-tile list at
@@ -270,14 +273,10 @@ export class LocalFogVolumesNode extends TempNode {
             );
         }, NodeUpdateType.RENDER);
 
-        // Mirror the height fog / aerial perspective depth read: WebGPU
-        // resolves `.load(screenCoordinate)` (texelFetch), the WebGL backend
-        // reads zeros through it and needs texel-center UV sampling.
-        const depthSize = depthNode.size();
-        const depthUv = viewportUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
-        const depth = (
-            this._webglDepthRead ? depthNode.sample(depthUv) : depthNode.load(screenCoordinate)
-        ).r.toConst();
+        // Mirror the height fog / aerial perspective depth read: same pass
+        // depth texture, read through the same scenePassLoad helper (backend
+        // read + the pass's own texel when this node out-renders the pass).
+        const depth = scenePassLoad(depthNode, this._webglDepthRead).r.toConst();
 
         return Fn(() => {
             // Sky pixels carry no surface (reversed depth clears to 0, the

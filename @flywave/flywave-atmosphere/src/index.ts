@@ -36,6 +36,7 @@ export {
 } from "./tsl/accessors";
 export {
     depthToViewZ,
+    scenePassLoad,
     screenToPositionView,
     equirectToDirectionWorld
 } from "./tsl/transformations";
