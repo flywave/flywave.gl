@@ -79,3 +79,29 @@ export * from "./MapViewEnvironment";
 export * from "./MapViewThemeManager";
 export * from "./BackgroundDataSource";
 export { TileKeyEntry } from "./FrustumIntersection";
+
+// Vendored pmndrs/upscaler (FSR3-shaped temporal upscale) — the standalone
+// three/WebGPU surface, used by the fsr-how-low / fsr-map-yard examples and
+// available to hosts that drive a bare WebGPURenderer (see effects/fsr/README.md).
+export { UpscalePass } from "./composing/vrm/effects/fsr/three/UpscalePass";
+export type {
+    UpscalePassConfig,
+    UpscalePassOptions,
+    UpscalePassResetSignal
+} from "./composing/vrm/effects/fsr/three/UpscalePass";
+export { Upscaler } from "./composing/vrm/effects/fsr/three/Upscaler";
+export type { UpscalerOptions } from "./composing/vrm/effects/fsr/three/Upscaler";
+export {
+    DebugView,
+    QualityMode
+} from "./composing/vrm/effects/fsr/three/types";
+export type {
+    DispatchInputs,
+    GuideDispatchInputs,
+    JitterOffset,
+    RuntimeSettings,
+    TemporalGuides,
+    DepthMode,
+    UpscalePath,
+    UpscalerConfig
+} from "./composing/vrm/effects/fsr/three/types";

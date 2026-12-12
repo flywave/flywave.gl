@@ -2,10 +2,11 @@
 
 /**
  * Anti-aliasing mode. A single field selects the active AA strategy (they are
- * mutually exclusive): `"none"` disables AA, `"taa"` uses temporal AA,
- * `"smaa"` uses subpixel morphological AA.
+ * mutually exclusive): `"fsr"` (the default) renders the scene pass below
+ * display resolution and reconstructs it temporally, `"none"` disables AA,
+ * `"taa"` uses temporal AA, `"smaa"` uses subpixel morphological AA.
  */
-export type AntialiasingMode = "none" | "taa" | "smaa" | "tsr";
+export type AntialiasingMode = "none" | "taa" | "smaa" | "fsr";
 
 export interface PostEffects {
     bloom?: IBloomEffect;
@@ -50,17 +51,16 @@ export interface PostEffects {
      */
     localExposure?: ILocalExposureEffect;
     /**
-     * Temporal Super Resolution (UE 5.8.4 parity). Selected through
-     * `antialiasing: "tsr"`; this object carries its tuning knobs. TSR is a
-     * temporal upscaler: the scene pass renders at `screenPercentage` and is
-     * resolved to full output resolution with a jittered temporal history.
+     * FSR3-shaped temporal upscaling (vendored @pmndrs/upscaler core), the
+     * default antialiasing. Selected through `antialiasing: "fsr"`; this
+     * object carries its tuning knobs, including UE's dynamic resolution.
      * Requires the WebGPU backend.
      */
-    tsr?: ITSREffect;
+    fsr?: IFSREffect;
     /**
-     * Anti-aliasing strategy selector (mutually exclusive). Replaces the
-     * legacy `taa?: boolean` field; `taa: true` is still accepted as a
-     * deprecated alias for `antialiasing: "taa"`.
+     * Anti-aliasing strategy selector (mutually exclusive), `"fsr"` when
+     * omitted. Replaces the legacy `taa?: boolean` field; `taa: true` is
+     * still accepted as a deprecated alias for `antialiasing: "taa"`.
      */
     antialiasing?: AntialiasingMode;
     /** @deprecated Use `antialiasing: "taa"` instead. */
@@ -541,69 +541,53 @@ export interface ITranslucentLayerConfig {
 }
 
 /**
- * UnrealEngine 5.8.4 Temporal Super Resolution parameters (see
- * `vrm/effects/tsr.ts`). The `quality` field selects the
- * `sg.AntiAliasingQuality` profile (BaseScalability.ini: history resolution,
- * update quality, flickering, rejection anti-aliasing, reprojection field and
- * resurrection); the remaining fields override individual cvars.
+ * Dynamic resolution — UnrealEngine's `r.DynamicRes.*` heuristic. The frame
+ * time budget is held by varying the resolution the scene pass renders at:
+ * a frame that runs long lowers it, headroom raises it again, and the
+ * resolution does not change more often than the change period, to keep the
+ * temporal upsample's jitter pattern intact. Every field is optional and
+ * defaults to UE's value; only `frameTimeBudgetMs` defaults to a 60 Hz budget
+ * where UE ships 33.3 ms.
  */
-export interface ITSREffect {
+export interface IDynamicResolutionEffect {
+    /** Runs the heuristic. Off keeps the FSR `ratio` fixed. */
+    enabled?: boolean;
+    /** `r.DynamicRes.FrameTimeBudget`: the frame's time budget in milliseconds. 0 disables the heuristic. */
+    frameTimeBudgetMs?: number;
+    /** `r.DynamicRes.TargetedGPUHeadRoomPercentage` as a fraction (0.1 = 10%): headroom kept below the budget. */
+    targetedHeadRoom?: number;
+    /** `r.DynamicRes.MinScreenPercentage` as a fraction of the display resolution (0.5 = 50%). */
+    minResolutionFraction?: number;
+    /** `r.DynamicRes.MaxScreenPercentage` as a fraction; capped at 1, the scene pass never renders above the display. */
+    maxResolutionFraction?: number;
+    /** `r.DynamicRes.HistorySize`: number of frames kept in the history. */
+    historySize?: number;
+    /** `r.DynamicRes.FrameWeightExponent`: recursive weight of frame N-1 against frame N. */
+    frameWeightExponent?: number;
+    /** `r.DynamicRes.MinResolutionChangePeriod`: frames between two resolution changes. */
+    minResolutionChangePeriod?: number;
+    /** `r.DynamicRes.IncreaseAmortizationBlendFactor`: damps raising the resolution back, to avoid oscillation. */
+    increaseAmortizationFactor?: number;
+    /** `r.DynamicRes.ChangePercentageThreshold` as a fraction: smaller changes than this are skipped. */
+    changeThreshold?: number;
+    /** `r.DynamicRes.MaxConsecutiveOverBudgetGPUFrameCount`: this many consecutive over-budget frames react at once. */
+    maxConsecutiveOverBudgetFrameCount?: number;
+}
+
+/**
+ * FSR3-shaped temporal upscaling: the scene pass renders below the display
+ * resolution and is reconstructed to it from a jittered temporal history.
+ * Every field is optional.
+ */
+export interface IFSREffect {
     /**
-     * UE AntiAliasingQuality profile, 0 (Low) – 3 (Epic, the UE default):
-     * 2 → history 100 %; 3 → history 200 % (Nyquist) with the Epic update
-     * quality. Toggling rebuilds the graph.
-     *
-     * @default 3
+     * Fixed per-axis upscale ratio (display / render) the scene pass runs at
+     * while dynamic resolution is off; 1 = render at display resolution
+     * (native AA). 1.5 is FSR's "Quality", 2 its "Performance".
      */
-    quality?: number;
-    /**
-     * Scene render percentage (`r.ScreenPercentage`): the scene pass renders
-     * at `canvas * screenPercentage / 100` and TSR resolves it to the canvas.
-     *
-     * @default 100
-     */
-    screenPercentage?: number;
-    /**
-     * Maximum samples accumulated per output pixel (`r.TSR.History.SampleCount`,
-     * clamped to 8..32).
-     *
-     * @default 16
-     */
-    historySampleCount?: number;
-    /** `r.TSR.History.ScreenPercentage` override (100..200; omit = quality profile). */
-    historyScreenPercentage?: number;
-    /** `r.TSR.History.UpdateQuality` override (0..3; omit = quality profile). */
-    historyUpdateQuality?: number;
-    /** `r.TSR.ShadingRejection.Mode`: 0 responsive, 1 stability (default). */
-    shadingRejectionMode?: number;
-    /** `r.TSR.ShadingRejection.SampleCount` (default 2). */
-    shadingRejectionSampleCount?: number;
-    /** `r.TSR.ShadingRejection.ExposureOffset` (EV, default 0). */
-    shadingRejectionExposureOffset?: number;
-    /** `r.TSR.Velocity.WeightClampingSampleCount` (default 4). */
-    velocityWeightClampingSampleCount?: number;
-    /** `r.TSR.Velocity.WeightClampingPixelSpeed` (default 1). */
-    velocityWeightClampingPixelSpeed?: number;
-    /** `r.TSR.ReprojectionField` override (quality profile decides by default). */
-    reprojectionField?: boolean;
-    /** `r.TSR.ReprojectionField.AntiAliasPixelSpeed` (default 0.125). */
-    reprojectionFieldAntiAliasPixelSpeed?: number;
-    /** `r.TSR.RejectionAntiAliasingQuality` override (0..2). */
-    rejectionAntiAliasingQuality?: number;
-    /** `r.TSR.Resurrection` override. */
-    resurrection?: boolean;
-    /** `r.TSR.Resurrection.PersistentFrameCount` (default 2). */
-    resurrectionPersistentFrameCount?: number;
-    /** `r.TSR.Resurrection.PersistentFrameInterval` (default 31). */
-    resurrectionPersistentFrameInterval?: number;
-    /** `r.TSR.ShadingRejection.Flickering` override. */
-    flickering?: boolean;
-    /** `r.TSR.ShadingRejection.Flickering.Period` (default 2). */
-    flickeringPeriod?: number;
-    /** `r.TSR.ShadingRejection.Flickering.FrameRateCap` (default 60). */
-    flickeringFrameRateCap?: number;
-    /** `r.TSR.ShadingRejection.Flickering.AdjustToFrameRate` (default true). */
-    flickeringAdjustToFrameRate?: boolean;
-    /** `r.TSR.ShadingRejection.Flickering.MaxParallaxVelocity` (default 10). */
-    flickeringMaxParallaxVelocity?: number;
+    ratio?: number;
+    /** RCAS sharpening of the reconstructed image, 0..1. */
+    sharpness?: number;
+    /** UE's dynamic resolution heuristic; on by default. */
+    dynamicResolution?: IDynamicResolutionEffect;
 }

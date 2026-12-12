@@ -3,6 +3,8 @@
 import type { GeoCoordinates } from "@flywave/flywave-geoutils";
 import type * as THREE from "three/webgpu";
 
+import type { IDynamicResolutionSettings } from "./effects/fsr/DynamicResolution";
+
 export interface IBloomConfig {
     enabled: boolean;
     intensity: number;
@@ -215,8 +217,36 @@ export type ToneMappingMode =
     | "agx-punchy"
     | "neutral";
 
-/** Anti-aliasing strategy: "none" | "taa" | "smaa" | "tsr" (mutually exclusive). */
-export type AntialiasingMode = "none" | "taa" | "smaa" | "tsr";
+/** Anti-aliasing strategy: "none" | "taa" | "smaa" | "fsr" (mutually exclusive). */
+export type AntialiasingMode = "none" | "taa" | "smaa" | "fsr";
+
+/**
+ * FSR3-shaped temporal upscale config (VRM side; vendored pmndrs/upscaler
+ * core). `ratio` is the per-axis upscale ratio (display / render) the scene
+ * pass runs at (1 = native-AA mode); `sharpness` is the RCAS amount. WebGPU
+ * only.
+ */
+export interface IFSRConfig {
+    /**
+     * Per-axis upscale ratio (display / render) the scene pass runs at while
+     * dynamic resolution is off; 1 = native-AA mode. Dynamic resolution varies
+     * the ratio between 1 / max and 1 / min resolution fraction instead.
+     */
+    ratio: number;
+    /** RCAS sharpness (0..1). */
+    sharpness: number;
+    /** UE's dynamic resolution heuristic (r.DynamicRes.*); see `IDynamicResolutionConfig`. */
+    dynamicResolution: IDynamicResolutionConfig;
+}
+
+/**
+ * Dynamic resolution config, mirroring the VRM side of
+ * `IDynamicResolutionSettings` (the port of UE's r.DynamicRes.* cvars).
+ * `enabled` off keeps the FSR `ratio` fixed.
+ */
+export interface IDynamicResolutionConfig extends IDynamicResolutionSettings {
+    enabled: boolean;
+}
 
 /**
  * Screen-space reflections config (VRM side, mirrors the theme-facing
@@ -251,38 +281,6 @@ export interface ISSRConfig {
  * `enabled` feeds uniforms / JS-side node props, so edits never rebuild the
  * node graph (see MapRenderingManager.syncConfigToViewRenderManager).
  */
-/**
- * Temporal Super Resolution config (VRM side, mirrors the theme-facing
- * `ITSREffect`). `quality` selects the UE `sg.AntiAliasingQuality` profile;
- * `screenPercentage` is the scene-pass resolution fraction. All fields are
- * read per frame by the TSR node (permutation changes rebuild its kernels, not
- * the graph). WebGPU only.
- */
-export interface ITSRConfig {
-    quality: number;
-    screenPercentage: number;
-    historySampleCount: number;
-    /** Profile-controlled (sg.AntiAliasingQuality); omit to use the quality profile. */
-    historyScreenPercentage?: number;
-    historyUpdateQuality?: number;
-    shadingRejectionMode: number;
-    shadingRejectionSampleCount: number;
-    shadingRejectionExposureOffset: number;
-    velocityWeightClampingSampleCount: number;
-    velocityWeightClampingPixelSpeed: number;
-    reprojectionField?: boolean;
-    reprojectionFieldAntiAliasPixelSpeed: number;
-    rejectionAntiAliasingQuality?: number;
-    resurrection?: boolean;
-    resurrectionPersistentFrameCount: number;
-    resurrectionPersistentFrameInterval: number;
-    flickering?: boolean;
-    flickeringPeriod: number;
-    flickeringFrameRateCap: number;
-    flickeringAdjustToFrameRate: boolean;
-    flickeringMaxParallaxVelocity: number;
-}
-
 /** Mirrors the theme-facing `ISharpenEffect` from datasource-protocol. */
 export interface ISharpenConfig {
     enabled: boolean;
@@ -422,7 +420,7 @@ export interface IViewRenderConfig {
     screenSpaceShadow: IScreenSpaceShadowConfig;
     autoExposure: IAutoExposureConfig;
     localExposure: ILocalExposureConfig;
-    tsr: ITSRConfig;
+    fsr: IFSRConfig;
     outline: IOutlineConfig;
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;
@@ -437,6 +435,8 @@ import type { TranslucentLayerEffect } from "./TranslucentLayerEffect";
 
 export interface IViewRenderManager {
     readonly config: IViewRenderConfig;
+    /** Current FSR node of the built graph (undefined unless fsr mode). */
+    readonly m_fsrNode?: unknown;
     bloomObjects: Set<THREE.Object3D>;
     bloomIgnoreObjects: Set<THREE.Object3D>;
     /**
@@ -471,6 +471,27 @@ export interface IViewRenderManager {
         cameraWorldPosition: THREE.Vector3,
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void;
+    /**
+     * Per-frame camera displacement for the velocity MRT. The scene renders
+     * relative-to-eye, so the render camera's matrices hold no translation;
+     * this supplies the geo camera's frame-to-frame motion (see
+     * `ViewRenderManager.ensureCameraTranslationTerm`). Same call site as
+     * {@link updateFogLights}.
+     */
+    updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void;
+    /**
+     * Counts a rendered frame for the dynamic resolution heuristic's GPU cost
+     * probe. Called after every rendered frame; a no-op while the FSR
+     * antialiasing or its dynamic resolution is off.
+     */
+    countRenderedFrame(): void;
+    /**
+     * Forgets the dynamic resolution history and resumes at full resolution
+     * (UE's `ResetInternal`), for a hitch that is not the frame's own cost.
+     */
+    resetDynamicResolution(): void;
+    /** Resolution fraction the dynamic resolution heuristic renders at (1 = display); NaN while it is off. */
+    readonly dynamicResolutionFraction: number;
     /** Objects registered for the selective outline pass (see MapRenderingManager). */
     outlineObjects: Set<THREE.Object3D>;
     translucentLayerEffect?: TranslucentLayerEffect;

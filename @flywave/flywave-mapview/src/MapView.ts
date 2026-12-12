@@ -112,15 +112,6 @@ import { type WorldPositionOptions } from "./WorldPositionOptions";
 // `process` is provided globally by @types/node (see tsconfig types: ["node"]).
 
 // Cache value, because access to process.env.NODE_ENV is SLOW!
-/**
- * Longest frame interval the dynamic resolution heuristic takes as a frame's
- * cost. A 60 Hz budget is 16.7 ms; a dropped frame or two lands near 33-50 ms.
- * Four budgets' worth can only be a stall that is not the frame's rendering
- * (tab switch, a blocking main-thread task, or this engine's on-demand loop
- * idling while nothing moves), which must not lower the resolution.
- */
-const MAX_MEASURED_FRAME_INTERVAL_MS = (1000 / 60) * 4;
-
 const isProduction = process.env.NODE_ENV === "production";
 if (isProduction) {
     // In production: silence logging below error.
@@ -5092,22 +5083,6 @@ export class MapView extends EventDispatcher {
             currentFrameEvent.setValue("renderCount.frameNumber", this.m_frameNumber);
         }
 
-        // Dynamic resolution (UE r.DynamicRes.*): feed the heuristic the
-        // end-to-end interval since the previous frame. The interval is only
-        // a frame COST while frames follow each other; this engine renders on
-        // demand, so after a pause the next interval is however long the user
-        // left the map alone — not a slow frame. A gap far beyond anything a
-        // slow frame looks like resets the heuristic instead — UE's
-        // ResetInternal: full resolution again, its first frame of timing
-        // ignored, history rebuilt from the frames that follow.
-        if (this.m_previousFrameTimeStamp !== undefined) {
-            const frameIntervalMs = frameStartTime - this.m_previousFrameTimeStamp;
-            if (frameIntervalMs <= MAX_MEASURED_FRAME_INTERVAL_MS) {
-                this.mapRenderingManager.reportFrameTime(frameIntervalMs);
-            } else {
-                this.mapRenderingManager.resetDynamicResolution();
-            }
-        }
         this.m_previousFrameTimeStamp = frameStartTime;
 
         let setupTime: number | undefined;
@@ -5378,6 +5353,10 @@ export class MapView extends EventDispatcher {
             // the geometry creation memory consumption accounted in the next frame.
             stats.addMemoryInfo();
         }
+
+        // Rendered frames are what the dynamic resolution heuristic's GPU
+        // cost probe splits its timestamp readbacks between.
+        this.mapRenderingManager.countRenderedFrame();
 
         this.DID_RENDER_EVENT.time = frameStartTime;
         this.dispatchEvent(this.DID_RENDER_EVENT);

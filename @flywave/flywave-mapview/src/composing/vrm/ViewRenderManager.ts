@@ -29,6 +29,7 @@ import {
     renderTarget as renderTargetRTT,
     depthToViewZ,
     dithering,
+    scenePassLoad,
     heightFog,
     lensFlare,
     localFogVolumes,
@@ -58,7 +59,6 @@ import {
     pass,
     positionLocal,
     positionView,
-    screenCoordinate,
     screenUV,
     select,
     sub,
@@ -66,8 +66,7 @@ import {
     uniform,
     vec2,
     vec3,
-    vec4,
-    viewportUV
+    vec4
 } from "three/tsl";
 import {
     type Renderer,
@@ -93,7 +92,8 @@ import {
 } from "./effects/colorGrading";
 import { colorGradingLut, ColorGradingLutController } from "./effects/colorGradingLUT";
 import { localExposure, type LocalExposureNode } from "./effects/localExposure";
-import { temporalSuperResolution, type TemporalSuperResolutionNode } from "./effects/tsr";
+import { DYNAMIC_RESOLUTION_DEFAULTS, DynamicResolutionHeuristic } from "./effects/fsr/DynamicResolution";
+import { fsrTemporalUpscale } from "./effects/fsr/FsrTemporalUpscaleNode";
 import {
     type IDecalUniforms,
     createDecalUniforms,
@@ -244,23 +244,6 @@ export class ViewRenderManager implements IViewRenderManager {
             highlightThresholdStrength: 1,
             shadowThresholdStrength: 1
         },
-        tsr: {
-            quality: 3,
-            screenPercentage: 100,
-            historySampleCount: 16,
-            shadingRejectionMode: 1,
-            shadingRejectionSampleCount: 2,
-            shadingRejectionExposureOffset: 0,
-            velocityWeightClampingSampleCount: 4,
-            velocityWeightClampingPixelSpeed: 1,
-            reprojectionFieldAntiAliasPixelSpeed: 0.125,
-            resurrectionPersistentFrameCount: 2,
-            resurrectionPersistentFrameInterval: 31,
-            flickeringPeriod: 2,
-            flickeringFrameRateCap: 60,
-            flickeringAdjustToFrameRate: true,
-            flickeringMaxParallaxVelocity: 10
-        },
         outline: {
             enabled: false,
             thickness: 2,
@@ -269,13 +252,27 @@ export class ViewRenderManager implements IViewRenderManager {
             keepPassAlive: true
         },
         taa: { enabled: false },
+        fsr: {
+            // FSR "Quality": the scene pass renders at 2/3 per axis.
+            ratio: 1.5,
+            sharpness: 0.8,
+            // UE's dynamic resolution (r.DynamicRes.*): holds the frame time
+            // budget by varying the render scale between the min and max
+            // resolution fraction. The budget targets 60 Hz; UE ships 33.3 ms.
+            dynamicResolution: {
+                enabled: true,
+                ...DYNAMIC_RESOLUTION_DEFAULTS
+            }
+        },
         clouds: { enabled: false },
         heightFog: { enabled: false },
         localFogVolumes: { enabled: false },
-        // SMAA is the default: it is the fastest of the temporal/AA modes on
-        // the measured hardware (43 fps vs TAA 33 / TSR 22 at 3456x2234) and
-        // has no temporal history to invalidate.  TSR stays opt-in.
-        antialiasing: "smaa",
+        // FSR is the default: it renders the scene pass below display
+        // resolution and reconstructs it (jitter + accumulation + RCAS), so it
+        // is the only AA mode that gets CHEAPER as the display gets larger —
+        // and the dynamic resolution heuristic holds the frame budget on top.
+        // SMAA stays the non-temporal fallback, TAA the plain temporal one.
+        antialiasing: "fsr",
         lensFlare: {
             enabled: true,
             // The glare (diffraction spikes), halo and ghosts are what makes a
@@ -309,6 +306,14 @@ export class ViewRenderManager implements IViewRenderManager {
         scratch: THREE.Matrix4;
         initialized: boolean;
     };
+    /**
+     * Geo-frame camera position of the previous rendered frame, and the
+     * frame-to-frame camera displacement it yields (see
+     * `updateCameraTranslation`). Undefined until the second frame.
+     */
+    private m_velocityPrevGeoCamera?: THREE.Vector3;
+    private m_velocityCameraDelta = new THREE.Vector3();
+    private m_velocityTranslation?: any;
     private buildingColorPassNode?: ReturnType<typeof pass>;
     /** Outline-only mask pass (OUTLINE_LAYER_BIT objects, fresh depth buffer). */
     private outlineMaskPassNode?: ReturnType<typeof pass>;
@@ -326,7 +331,7 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     /**
-     * Per-frame camera velocity feeding the TAA velocity MRT.
+     * Per-frame camera velocity feeding the TAA / FSR velocity MRT.
      *
      * The per-object velocity nodes (the atmosphere package's highpVelocity
      * AND three r187's official `velocity`) update JS-side uniform pairs per
@@ -335,18 +340,65 @@ export class ViewRenderManager implements IViewRenderManager {
      * velocity MRT fills with garbage (~0.6 NDC), making the TAA reject its
      * history every frame — the output degenerates to the raw jittered sample
      * (whole-image jitter at rest, smeared lines in motion). Map geometry is
-     * static in world space, so the per-vertex reprojection offset is fully
-     * determined by the camera transform: feed current/previous
-     * view-projection matrices as ordinary FRAME-scoped uniforms and compute
-     * the offset in the vertex stage — no per-object state at all.
+     * static in world space, so the reprojection offset is fully determined by
+     * the camera transform: feed the current / previous view-projection
+     * matrices as ordinary FRAME-scoped uniforms and compute the offset from
+     * them — no per-object state at all.
+     *
+     * THE CAMERA TRANSLATION TERM. The scene renders RELATIVE-TO-EYE: the
+     * render camera sits at the origin and every object's world position is
+     * `geoPosition - cameraGeoPosition`. Both matrices therefore carry the
+     * camera's ROTATION and PROJECTION only — a camera translation (wheel
+     * zoom, dolly, pan) leaves them unchanged, while it does move the camera
+     * relative to the scene, which is exactly what changes the picture.
+     * Reprojecting this frame's position with the previous matrices alone
+     * misses that entirely, so the measured motion was ~0 for a zoom: every
+     * temporal consumer kept reprojecting a still history over frames that
+     * were scaling, and stacked one zoom level over another (ghosting on
+     * wheel zoom in TAA and FSR alike — measured on the fsr-map-yard
+     * stage: 1590 of 1626 frames of real wheel zoom moved the geo camera by
+     * up to kilometres while the view-projection pair did not change).
+     *
+     * Static geometry lets the previous-frame position be reconstructed
+     * exactly. For a point at geo `G`, cameras `C0` (this frame) / `C1`
+     * (previous):
+     *     p0 = G - C0,  p1 = G - C1 = p0 + (C0 - C1)
+     * The RTE frame shares the geo frame's orientation, so the camera
+     * displacement `C0 - C1` is added to this frame's position as is.
+     * `updateCameraTranslation` supplies it; under pure rotation it is ~0
+     * and the reprojection reduces to the previous behaviour.
      */
     private ensureCameraVelocity(): any {
         if (this.m_cameraVelocity == null) {
-            const current = uniform(new THREE.Matrix4());
-            const previous = uniform(new THREE.Matrix4());
+            // FRAME-scoped on purpose. A uniform with no update callback has
+            // updateType NONE: three uploads it ONCE, when the bind group is
+            // built, and never again — per-frame JS-side mutations then never
+            // reach the GPU. Returning the value re-uploads it every frame;
+            // `updateCameraVelocity` / `updateCameraTranslation` run before
+            // the pipeline renders, so each frame uploads that frame's values.
+            const currentMatrix = new THREE.Matrix4();
+            const previousMatrix = new THREE.Matrix4();
+            const cameraDelta = this.m_velocityCameraDelta;
+            const current = uniform(currentMatrix).onUpdate(
+                () => currentMatrix,
+                NodeUpdateType.FRAME
+            );
+            const previous = uniform(previousMatrix).onUpdate(
+                () => previousMatrix,
+                NodeUpdateType.FRAME
+            );
+            const translation = uniform(cameraDelta).onUpdate(
+                () => cameraDelta,
+                NodeUpdateType.FRAME
+            );
+            this.m_velocityTranslation = translation;
             const worldPos = modelWorldMatrix.mul(positionLocal);
             const currentClip = current.mul(worldPos).toVertexStage();
-            const previousClip = previous.mul(worldPos).toVertexStage();
+            // Where this very point was LAST frame, in last frame's RTE frame:
+            // this frame's position plus the camera displacement (homogeneous
+            // w = 1, so the added translation is not scaled by w).
+            const previousWorldPos = vec4(worldPos.xyz.add(translation), 1).toVertexStage();
+            const previousClip = previous.mul(previousWorldPos).toVertexStage();
             const node = sub(
                 currentClip.xyz.div(currentClip.w),
                 previousClip.xyz.div(previousClip.w)
@@ -370,7 +422,7 @@ export class ViewRenderManager implements IViewRenderManager {
      */
     private updateCameraVelocity(camera: THREE.Camera): void {
         const v = this.m_cameraVelocity;
-        if (v == null) return; // TAA never enabled → no velocity MRT
+        if (v == null) return; // no temporal consumer → no velocity MRT
         const vp = v.scratch.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
         if (!v.initialized) {
             // First frame (or first after a reset): zero velocity.
@@ -381,6 +433,182 @@ export class ViewRenderManager implements IViewRenderManager {
             v.previous.value.copy(v.current.value);
             v.current.value.copy(vp);
         }
+    }
+
+    /**
+     * Supplies the camera's frame-to-frame GEO displacement to the velocity
+     * MRT (see `ensureCameraVelocity`). Called by MapRenderingManager right
+     * before `render`, with the same camera-world-position argument as
+     * `updateFogLights` / `updateDecals`.
+     *
+     * @param cameraWorldPosition - The geo camera's world position this frame
+     */
+    updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void {
+        if (this.m_cameraVelocity == null) return; // no temporal consumer
+        const prev = this.m_velocityPrevGeoCamera;
+        if (prev === undefined) {
+            // No previous frame yet: no displacement (zero velocity).
+            this.m_velocityCameraDelta.set(0, 0, 0);
+            this.m_velocityPrevGeoCamera = cameraWorldPosition.clone();
+            return;
+        }
+        this.m_velocityCameraDelta.copy(cameraWorldPosition).sub(prev);
+        prev.copy(cameraWorldPosition);
+    }
+
+    /** Clamps an FSR upscale ratio to what the scene pass can be sized at. */
+    private clampFsrRatio(ratio: number): number {
+        return Math.min(4, Math.max(1, ratio));
+    }
+
+    /**
+     * Whether UE's dynamic resolution heuristic drives the FSR render scale:
+     * FSR selected, the heuristic switched on, and a GPU that can time its
+     * passes (see `gpuTimingAvailable`).
+     */
+    private fsrDynamicResolutionEnabled(): boolean {
+        return (
+            this.config.antialiasing === "fsr" &&
+            this.config.fsr.dynamicResolution?.enabled === true &&
+            this.config.fsr.dynamicResolution.frameTimeBudgetMs > 0 &&
+            this.gpuTimingAvailable()
+        );
+    }
+
+    /**
+     * Mirrors `config.fsr.dynamicResolution` into the heuristic. Called from
+     * the graph build and from `applyUniformParams`, so a settings edit takes
+     * effect without a rebuild (the settings are plain numbers read per frame).
+     * The fraction bounds double as ratio bounds: the FSR scene pass cannot
+     * render ABOVE display resolution, so the max fraction is capped at 1.
+     */
+    private syncDynamicResolutionSettings(): void {
+        const d = this.config.fsr.dynamicResolution;
+        if (d == null) {
+            return;
+        }
+        this.m_dynamicResolution.configure({
+            frameTimeBudgetMs: d.frameTimeBudgetMs,
+            targetedHeadRoom: d.targetedHeadRoom,
+            minResolutionFraction: d.minResolutionFraction,
+            maxResolutionFraction: Math.min(d.maxResolutionFraction, 1),
+            historySize: d.historySize,
+            frameWeightExponent: d.frameWeightExponent,
+            minResolutionChangePeriod: d.minResolutionChangePeriod,
+            increaseAmortizationFactor: d.increaseAmortizationFactor,
+            changeThreshold: d.changeThreshold,
+            maxConsecutiveOverBudgetFrameCount: d.maxConsecutiveOverBudgetFrameCount
+        });
+    }
+
+    /**
+     * Hands the heuristic the GPU cost measured for the previous frame(s) and
+     * moves the scene pass to the resolution fraction it chose. Runs once per
+     * frame, before anything renders — the same order as UE, which times the
+     * frames it has already rendered and sizes the next one.
+     *
+     * Changing the fraction is `PassNode.setResolutionScale` only: the pass
+     * sizes its render target on its next update, and the FSR node follows the
+     * scene colour's new GPU size on its own (its per-frame size sync). No
+     * graph rebuild, no shader recompile — UE resizes its targets the same
+     * way between frames.
+     */
+    private updateDynamicResolution(): void {
+        const pass = this.passNode;
+        if (pass == null || !this.fsrDynamicResolutionEnabled()) {
+            return;
+        }
+        this.pollGpuFrameCost();
+        const fraction = this.m_dynamicResolution.resolutionFraction;
+        if (fraction !== this.m_dynamicResolutionScale) {
+            this.m_dynamicResolutionScale = fraction;
+            pass.setResolutionScale(fraction);
+        }
+    }
+
+    /**
+     * Whether the GPU can time its passes at all (`timestamp-query`). Without
+     * it there is no honest frame cost to steer by: a frame INTERVAL is not
+     * one under vsync (it is the refresh period whenever the GPU keeps up,
+     * whatever the load), so the heuristic stays off rather than guess.
+     */
+    private gpuTimingAvailable(): boolean {
+        return this.renderer.hasFeature?.("timestamp-query") === true;
+    }
+
+    /**
+     * Feeds the heuristic the GPU cost of the frames covered by the last
+     * resolved timestamp readback, one sample per frame, and requests the
+     * next readback when none is in flight. The readback is asynchronous and
+     * spans the frames rendered since the previous one; its sum is split
+     * evenly between them. That keeps the heuristic's one-sample-per-frame
+     * contract without stalling the frame for a GPU→CPU round trip.
+     */
+    private pollGpuFrameCost(): void {
+        const probe = this.m_gpuFrameCost;
+        const renderer = this.renderer;
+        if (probe.pending) {
+            return;
+        }
+        if (probe.framesSinceReadback > 0 && probe.lastMs > 0) {
+            const perFrameMs = probe.lastMs / probe.framesSinceReadback;
+            for (let i = 0; i < probe.framesSinceReadback; i++) {
+                this.m_dynamicResolution.pushFrameTime(perFrameMs);
+            }
+        }
+        probe.framesSinceReadback = 0;
+        probe.pending = true;
+        const render = renderer.resolveTimestampsAsync("render");
+        const compute = renderer.resolveTimestampsAsync("compute");
+        void Promise.all([render, compute])
+            .then(([renderMs, computeMs]) => {
+                probe.lastMs = (Number(renderMs) || 0) + (Number(computeMs) || 0);
+            })
+            .catch(() => {
+                probe.lastMs = 0;
+            })
+            .finally(() => {
+                probe.pending = false;
+            });
+    }
+
+    /**
+     * Forgets the dynamic resolution history and resumes at full resolution
+     * (UE's `ResetInternal`, used there after a device loss or a hitch that
+     * is not the frame's own cost). The heuristic starts over from UE's
+     * initial state — full resolution, one frame of timing ignored — exactly
+     * as on engine start.
+     */
+    resetDynamicResolution(): void {
+        this.m_dynamicResolution.reset();
+        this.m_dynamicResolutionScale = 1;
+        // The next readback must not be split across the frames before it.
+        this.m_gpuFrameCost.framesSinceReadback = 0;
+        this.m_gpuFrameCost.lastMs = 0;
+        if (this.passNode != null && this.fsrDynamicResolutionEnabled()) {
+            this.passNode.setResolutionScale(1);
+        }
+    }
+
+    /**
+     * Counts a submitted frame for the GPU cost probe. Called by
+     * MapRenderingManager after every rendered frame; a no-op while the
+     * heuristic is off.
+     */
+    countRenderedFrame(): void {
+        if (this.fsrDynamicResolutionEnabled()) {
+            this.m_gpuFrameCost.framesSinceReadback++;
+        }
+    }
+
+    /**
+     * The resolution fraction the dynamic resolution heuristic is rendering
+     * at (1 = display resolution), for diagnostics. NaN while it is off.
+     */
+    get dynamicResolutionFraction(): number {
+        return this.fsrDynamicResolutionEnabled()
+            ? this.m_dynamicResolutionScale
+            : Number.NaN;
     }
 
     /**
@@ -539,7 +767,35 @@ export class ViewRenderManager implements IViewRenderManager {
      * settings are uniforms, so `applyUniformParams` retunes it in place.
      */
     private m_localExposureNode?: LocalExposureNode;
-    private m_tsrNode?: TemporalSuperResolutionNode;
+    /**
+     * FSR3-shaped temporal upscale node of the CURRENT graph build (vendored
+     * pmndrs/upscaler core; see effects/fsr/). Recreated per rebuild;
+     * beginFrame/endFrame drive the jitter and the per-frame dispatch lands
+     * inside the graph (updateBefore).
+     */
+    m_fsrNode?: import("./effects/fsr/FsrTemporalUpscaleNode").FsrTemporalUpscaleNode;
+    /**
+     * UE's dynamic resolution heuristic (r.DynamicRes.*). Persistent across
+     * graph rebuilds like the velocity uniforms: its frame-time history must
+     * span rebuilds, or every rebuild would restart it at full resolution.
+     */
+    private readonly m_dynamicResolution = new DynamicResolutionHeuristic();
+    /** The scene-pass resolution scale the heuristic last applied. */
+    private m_dynamicResolutionScale = 1;
+    /**
+     * GPU frame-cost probe for the heuristic (UE's
+     * `TotalFrameGPUBusyTimeMs`). WebGPU timestamp queries time every render
+     * and compute pass; the sums are read back asynchronously, at most one
+     * readback in flight, and never block a frame.
+     */
+    private readonly m_gpuFrameCost = {
+        /** A readback was issued and has not resolved yet. */
+        pending: false,
+        /** Last GPU cost of a whole frame, render + compute, in ms. */
+        lastMs: 0,
+        /** Frames submitted since the last readback resolved (idle-gap guard). */
+        framesSinceReadback: 0
+    };
     /** SSAO node of the CURRENT graph build (see config.ssao; recreated per rebuild). */
     private ssaoNode?: SSAONode;
     /**
@@ -936,7 +1192,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // determined by the camera transform — feed current/previous
         // view-projection matrices as FRAME-scoped uniforms instead
         // (`ensureCameraVelocity`), which measures exactly zero at rest.
-        if (taaEnabled || this.config.antialiasing === "tsr") {
+        if (taaEnabled || this.config.antialiasing === "fsr") {
             mrtEntries.velocity = this.ensureCameraVelocity();
         }
         if (bloomEnabled) mrtEntries.bloomIntensity = float(0);
@@ -1027,9 +1283,10 @@ export class ViewRenderManager implements IViewRenderManager {
         // feature (TAA history copy, SSR depth raymarch, outline depth
         // morphology) forces single-sampled scene passes. TAA provides its
         // own AA, so nothing is lost in that mode.
+        const fsrEnabled = this.config.antialiasing === "fsr";
         const sceneSamples =
             this.config.antialiasing === "taa" ||
-            this.config.antialiasing === "tsr" ||
+            fsrEnabled ||
             ssrEnabled ||
             ssaoEnabled ||
             decalsEnabled ||
@@ -1037,15 +1294,26 @@ export class ViewRenderManager implements IViewRenderManager {
             ghostEnabled
                 ? 0
                 : this.renderer.samples;
+        // Depth format note for the fsr mode: the FSR core loads depth with
+        // textureLoad, which needs depth32float. No custom depth texture is
+        // needed — PassNode.setup already forces FloatType on the pass depth
+        // whenever the renderer uses a reversed depth buffer, so the fsr pass
+        // is built exactly like every other mode's.
         this.passNode =
             Object.keys(mrtEntries).length > 1
                 ? pass(scene, camera, { samples: sceneSamples }).setMRT(mrt(mrtEntries))
                 : pass(scene, camera, { samples: sceneSamples });
-        // TSR renders the scene at `screenPercentage` (UE r.ScreenPercentage);
-        // the pass node scales its internal render target while every
-        // downstream consumer samples by UV.
-        if (this.config.antialiasing === "tsr") {
-            const scale = Math.min(1, Math.max(0.1, this.config.tsr.screenPercentage / 100));
+        // FSR renders the scene below display resolution; the pass node
+        // scales its internal render target while every downstream consumer
+        // samples by UV. The scale is the reciprocal of the upscale ratio,
+        // which matches the core's `getPassRenderResolution` floor rounding
+        // exactly. With dynamic resolution on, the heuristic owns it from
+        // the next frame on (see `updateDynamicResolution`); the first frame
+        // starts at the scale it last settled on.
+        if (fsrEnabled) {
+            const scale = this.fsrDynamicResolutionEnabled()
+                ? this.m_dynamicResolutionScale
+                : 1 / this.clampFsrRatio(this.config.fsr.ratio);
             this.passNode.setResolutionScale(scale);
         }
 
@@ -1089,28 +1357,34 @@ export class ViewRenderManager implements IViewRenderManager {
 
         let outputNode = colorNode;
 
-        // TSR: UE applies TSR to the linear HDR scene colour before bloom and
-        // tone mapping (PostProcessing.cpp: TAA/TSR upscale sits right after
-        // motion blur, before bloom).  The engine's chain applies atmosphere/
-        // fog/SSR as post-tonemap-ordered expressions, so TSR is inserted at
-        // the head (raw scene colour + depth + velocity) and the rest of the
-        // chain consumes its resolved output (documented in effects/tsr.ts).
-        if (this.config.antialiasing === "tsr" && !webglBackend) {
+        // FSR: the vendored pmndrs/upscaler core (hand-written WGSL compute,
+        // FSR3-shaped) upscales the scene pass. It consumes the raw scene
+        // colour + depth + velocity, and the scene pass renders below display
+        // resolution (setResolutionScale above). The node
+        // applies the Halton jitter itself from the beginFrame/endFrame calls
+        // in render(); the velocity MRT stays jitter-free because the velocity
+        // uniforms are refreshed before the jitter lands (updateCameraVelocity
+        // ordering).
+        if (fsrEnabled && !webglBackend) {
             const velocityNode = this.passNode.getTextureNode("velocity");
-            this.m_tsrNode?.dispose();
-            this.m_tsrNode = temporalSuperResolution(colorNode, depthNode, velocityNode, camera);
-            this.m_tsrNode.setConfig(this.config.tsr);
-            // Materialise the resolved colour so downstream effects can tap it
-            // with TextureNode.sample() (SSR and friends require a texture
-            // node, exactly like `convertToTexture(finalNode)` for the TAA
-            // input).
-            outputNode = convertToTexture(this.m_tsrNode, {
-                name: "TSR [Output]",
+            this.m_fsrNode?.dispose();
+            this.m_fsrNode = fsrTemporalUpscale(colorNode, depthNode, velocityNode, camera, this.config.fsr);
+            // Dynamic resolution is uniform-free and rebuild-free: the
+            // heuristic just moves the scene pass's resolution scale. A graph
+            // rebuild must not restart it, so only sync the settings. The
+            // renderer is initialised by the time a graph is built, which is
+            // when its timestamp tracking can be switched on for the probe.
+            this.syncDynamicResolutionSettings();
+            if (this.fsrDynamicResolutionEnabled()) {
+                this.renderer.backend.trackTimestamp = true;
+            }
+            outputNode = convertToTexture(this.m_fsrNode, {
+                name: "FSR [Output]",
                 updateBeforeType: NodeUpdateType.RENDER
             });
-        } else if (this.m_tsrNode != null) {
-            this.m_tsrNode.dispose();
-            this.m_tsrNode = undefined;
+        } else if (this.m_fsrNode != null) {
+            this.m_fsrNode.dispose();
+            this.m_fsrNode = undefined;
         }
 
         // SSR first in the chain (linear, pre-tonemap, pre-atmosphere): it
@@ -1163,17 +1437,12 @@ export class ViewRenderManager implements IViewRenderManager {
             // strides whole depth bands and self-occlusion turns into banded
             // false-occlusion stripes. Fade the AO to neutral with view
             // distance so contact darkening stays near the camera and the far
-            // field reads clean. Depth read follows the backend convention
-            // (fogLight's): WebGPU resolves .load(screenCoordinate), WebGL
-            // needs texel-center UV sampling.
+            // field reads clean. Depth read through the shared scenePassLoad
+            // helper (backend read + the pass's own texel, see the helper).
             this.m_ssaoFadeStart = uniform(this.config.ssao.fadeStart);
             this.m_ssaoFadeEnd = uniform(this.config.ssao.fadeEnd);
             const fadeSpan = max(this.m_ssaoFadeEnd.sub(this.m_ssaoFadeStart), 1).toConst();
-            const depthSize = depthNode.size();
-            const depthUv = viewportUV.mul(depthSize).sub(0.5).floor().add(0.5).div(depthSize);
-            const fadeDepth = (
-                webglBackend ? depthNode.sample(depthUv) : depthNode.load(screenCoordinate)
-            ).r;
+            const fadeDepth = scenePassLoad(depthNode, webglBackend).r;
             const viewDistance = depthToViewZ(fadeDepth, camera).abs();
             const aoFade = clamp(
                 this.m_ssaoFadeEnd.sub(viewDistance).div(fadeSpan),
@@ -1736,12 +2005,15 @@ export class ViewRenderManager implements IViewRenderManager {
         }
         this.renderSsaoIblTarget();
 
-        // TSR consumes the jittered scene pass: apply the frame's jitter and
-        // refresh the reprojection matrices right before the pipeline renders
-        // (the scene pass runs inside it), then restore the camera after.
-        this.m_tsrNode?.beginFrame(this.renderer);
+        // FSR consumes the jittered scene pass: apply the frame's jitter
+        // right before the pipeline renders (the scene pass runs inside it),
+        // then restore the camera after. The velocity uniforms above were
+        // refreshed BEFORE this jitter lands, so the motion MRT stays
+        // jitter-free.
+        this.updateDynamicResolution();
+        this.m_fsrNode?.beginFrame(this.renderer);
         this.pipeline.render();
-        this.m_tsrNode?.endFrame();
+        this.m_fsrNode?.endFrame();
 
         // The scene pass above is also the first shadow pass, which is what
         // creates the CSM cascade lights. If the graph was built before they
@@ -1993,7 +2265,7 @@ export class ViewRenderManager implements IViewRenderManager {
         // are applied by its own updateBefore sizing).
         this.ssrNode?.setConfig(this.config.ssr);
         this.m_localExposureNode?.setConfig(this.config.localExposure);
-        this.m_tsrNode?.setConfig(this.config.tsr);
+        this.syncDynamicResolutionSettings();
 
         if (this.ssaoNode != null) {
             this.ssaoNode.radius.value = this.config.ssao.radius;

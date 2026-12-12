@@ -244,13 +244,13 @@ describe("post-effects rebuild fingerprint", function () {
 
     it("antialiasing mode changes are structural", function () {
         const { mrm, vrm } = createWiredManager();
-        // Explicit start value: the engine default is now "smaa", so switching
-        // TO "smaa" from the default is a no-op (same caveat as ssao.applyMode).
+        // Explicit start value: the engine default is now "fsr", so switching
+        // TO "fsr" from the default is a no-op (same caveat as ssao.applyMode).
         mrm.antialiasing = "none";
         mrm.syncPostEffectsToVRM();
         vrm.needsUpdate = false;
 
-        mrm.antialiasing = "smaa";
+        mrm.antialiasing = "fsr";
         mrm.syncPostEffectsToVRM();
         assert.isTrue(vrm.needsUpdate);
     });

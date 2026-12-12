@@ -29,12 +29,13 @@ import {
     type IDecalDef,
     type IDecalWorldFrame,
     type IFogLightDef,
+    type IFSRConfig,
     type IScreenSpaceShadowConfig,
     type ISharpenConfig,
-    type ITSRConfig,
     type IViewRenderManager
 } from "./vrm";
 import { packOctahedralNormal } from "./vrm/effects/ssr";
+import { DYNAMIC_RESOLUTION_DEFAULTS } from "./vrm/effects/fsr/DynamicResolution";
 import { OUTLINE_LAYER_BIT, TranslucentLayerEffect } from "./vrm/TranslucentLayerEffect";
 
 /**
@@ -128,7 +129,8 @@ export interface IMapRenderingManager extends IPassManager {
     removeIgnoreBloomObject(object: THREE.Object3D): void;
 
     ssr: ISSREffect;
-    tsr: ITSRConfig;
+    /** FSR3-shaped temporal upscale config (see the class field below). */
+    fsr: IFSRConfig;
     /** Local exposure (UE Lens → Local Exposure, bilateral-grid method). */
     localExposure: ILocalExposureEffect;
     /** Screen-space ambient occlusion config (see the property docs below). */
@@ -182,6 +184,22 @@ export interface IMapRenderingManager extends IPassManager {
         cameraWorldPosition: THREE.Vector3,
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void;
+    /**
+     * Per-frame camera displacement for the velocity MRT (the relative-to-eye
+     * render camera's matrices carry no translation). Same call site as
+     * `updateFogLights`.
+     */
+    updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void;
+    /**
+     * Counts a rendered frame for the dynamic resolution heuristic's GPU cost
+     * probe (UE r.DynamicRes.*). Called after every rendered frame.
+     */
+    countRenderedFrame(): void;
+    /**
+     * Forgets the dynamic resolution history and resumes at full resolution
+     * (UE's `ResetInternal`), for a hitch that is not the frame's own cost.
+     */
+    resetDynamicResolution(): void;
 
     addOutlineObject(object: THREE.Object3D): void;
     removeOutlineObject(object: THREE.Object3D): void;
@@ -325,11 +343,14 @@ export class MapRenderingManager implements IMapRenderingManager {
      * Active anti-aliasing strategy. Drives `vrm.config.antialiasing`.
      * `taaEnabled` is kept as a deprecated alias (maps to "taa").
      *
-     * Default "smaa"：原生 MSAA 已默认关闭（alpha 裁剪植被成本 ×8，且多采样
-     * 深度不可被 compute 采样、HZB 遮挡剔除失效），未显式指定 AA 的应用
-     * 走后处理 SMAA 而不是完全无抗锯齿。
+     * Default "fsr"：原生 MSAA 已默认关闭（alpha 裁剪植被成本 ×8，且多采样
+     * 深度不可被 compute 采样、HZB 遮挡剔除失效），未显式指定 AA 的应用走
+     * 后处理抗锯齿而不是完全无抗锯齿。默认是 FSR 时域上采样：场景 pass 以
+     * 低于显示的分辨率渲染再重建，是唯一随显示器变大反而更省的抗锯齿，
+     * 且 UE 的动态分辨率启发式在其上守住帧时间预算。"smaa"（非时域）与
+     * "taa"（普通时域）保留为可选项。
      */
-    antialiasing: AntialiasingMode = "smaa";
+    antialiasing: AntialiasingMode = "fsr";
 
     /**
      * Screen-space ambient occlusion (three's SSAONode: Vogel-disk sampling +
@@ -411,30 +432,22 @@ export class MapRenderingManager implements IMapRenderingManager {
     };
 
     /**
-     * UE 5.8.4 TSR configuration (selected through `antialiasing: "tsr"`).
-     * `quality` selects the `sg.AntiAliasingQuality` profile
-     * (BaseScalability.ini) for history screen percentage / update quality /
-     * flickering / rejection AA / reprojection field / resurrection; those stay
-     * undefined here so the TSR node applies the selected profile, and a theme
-     * may still override any of them explicitly. Every field is read per frame
-     * by the TSR node; only switching `antialiasing` rebuilds the graph.
+     * FSR3-shaped temporal upscale configuration (the default
+     * antialiasing, `"fsr"`; vendored pmndrs/upscaler core). `ratio` is the
+     * fixed upscale ratio used while dynamic resolution is off — it sets the
+     * scene-pass resolution scale, which is structural (in the rebuild
+     * fingerprint). `sharpness` is a live RCAS setting. `dynamicResolution`
+     * is UE's r.DynamicRes.* heuristic: when enabled it varies the render
+     * scale itself between the min and max resolution fraction, so the fixed
+     * `ratio` is not part of the graph and no rebuild is involved either way.
      */
-    tsr: ITSRConfig = {
-        quality: 3,
-        screenPercentage: 100,
-        historySampleCount: 16,
-        shadingRejectionMode: 1,
-        shadingRejectionSampleCount: 2,
-        shadingRejectionExposureOffset: 0,
-        velocityWeightClampingSampleCount: 4,
-        velocityWeightClampingPixelSpeed: 1,
-        reprojectionFieldAntiAliasPixelSpeed: 0.125,
-        resurrectionPersistentFrameCount: 2,
-        resurrectionPersistentFrameInterval: 31,
-        flickeringPeriod: 2,
-        flickeringFrameRateCap: 60,
-        flickeringAdjustToFrameRate: true,
-        flickeringMaxParallaxVelocity: 10
+    fsr: IFSRConfig = {
+        ratio: 1.5,
+        sharpness: 0.8,
+        dynamicResolution: {
+            enabled: true,
+            ...DYNAMIC_RESOLUTION_DEFAULTS
+        }
     };
 
     private m_msaaEnabled: boolean = true;
@@ -536,8 +549,14 @@ export class MapRenderingManager implements IMapRenderingManager {
                 c.sharpen.enabled,
                 c.screenSpaceShadow.enabled,
                 c.localExposure.enabled,
-                c.antialiasing === "tsr" ? c.tsr.quality : -1,
-                c.antialiasing === "tsr" ? c.tsr.screenPercentage : -1
+                // fsr: the scene-pass resolution scale is structural, but
+                // with dynamic resolution on the heuristic moves it between
+                // frames without a rebuild — so only a FIXED ratio counts.
+                // sharpness and the heuristic's settings are live.
+                c.antialiasing === "fsr" && c.fsr.dynamicResolution.enabled !== true
+                    ? c.fsr.ratio
+                    : -1,
+                c.antialiasing === "fsr" ? c.fsr.dynamicResolution.enabled === true : false
             ]);
         };
         const before = signature();
@@ -614,7 +633,7 @@ export class MapRenderingManager implements IMapRenderingManager {
 
         Object.assign(vrm.config.localExposure, this.localExposure);
 
-        Object.assign(vrm.config.tsr, this.tsr);
+        Object.assign(vrm.config.fsr, this.fsr);
 
         vrm.config.taa.enabled = this.taaEnabled;
         // Resolve the active AA mode: the explicit `antialiasing` field wins,
@@ -742,6 +761,18 @@ export class MapRenderingManager implements IMapRenderingManager {
         cameraWorldMatrixInverse: THREE.Matrix4
     ): void {
         this.viewRenderManager?.updateFogLights(cameraWorldPosition, cameraWorldMatrixInverse);
+    }
+
+    updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void {
+        this.viewRenderManager?.updateCameraTranslation(cameraWorldPosition);
+    }
+
+    countRenderedFrame(): void {
+        this.viewRenderManager?.countRenderedFrame();
+    }
+
+    resetDynamicResolution(): void {
+        this.viewRenderManager?.resetDynamicResolution();
     }
 
     addDecal(def: IDecalDef, world: IDecalWorldFrame): void {
