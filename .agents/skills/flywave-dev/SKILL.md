@@ -54,7 +54,10 @@ flywave.gl 是基于 **three/webgpu**（`WebGPURenderer` + TSL 节点材质，�
    "有几何/无几何" 的深度判断必须按 `depth > 0` 写，写反会静默失效。
 2. **永不把持久对象挂到场景根**：场景根每帧清空重建。用户/持久对象必须走
    `MapAnchor`。证据：`@flywave/flywave-mapview/src/MapView.ts` 的 `render()`
-   开头 `m_sceneRoot.children.length = 0`。
+   开头 `m_sceneRoot.children.length = 0`。例外：引擎自有瓦片内容
+   （`TileObjectRenderer`、HLOD `HlodTile`）每帧重挂 `m_sceneRoot` 并自己算
+   RTE 位置（`root.position = anchor - cameraPosition`，identity 旋转）——
+   见 `references/coordinates.md` 范式 D。
 3. **改视觉状态后调 `update()`**：渲染循环是按需的。静态帧下不调
    `update()` 就不重绘。证据：`MapView.ts` 的 `update()` / `renderLoop()`。
 4. **数据源名全局唯一；如实上报缓存与几何高度**：tile LRU 键含数据源名

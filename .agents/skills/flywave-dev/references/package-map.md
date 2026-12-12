@@ -69,7 +69,7 @@
 
 | 包 | 能力 | 详见 |
 |---|---|---|
-| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体；`composing/nanite/` 是 Nanite 运行时（`NaniteLoader` 资源加载 → `NaniteMesh` 场景对象；`NaniteContainer` v4 单文件 `.nanite` 的 HTTP Range 读取；`NaniteSystem` 场景级总管理 + 页调度；`NaniteRenderer` GPU 割/间接绘制；`NaniteCapabilities` 原子能力探测） | `api-surface.md`（API 面）、`architecture.md`（因果链） |
+| **flywave-mapview** | MapView/Tile/渲染循环/拾取/主题/合成层/Worker facade——引擎本体；`composing/nanite/` 是 Nanite 运行时（`NaniteLoader` 资源加载 → `NaniteMesh` 场景对象；`NaniteContainer` v1 单文件 `.nanite` 的 HTTP Range 读取；`NaniteSystem` 场景级总管理 + 页调度；`NaniteRenderer` GPU 割/间接绘制；`NaniteCapabilities` 原子能力探测）；`hlod/` 是 HLOD 运行时（扁平世界笛卡尔 tile manifest 严格解析、按距离选 level + 迟滞、选中层未就绪时粗层兜底、粗层失败请求直接子层、fade 带内强制加载直接子层、粗层在子层未 ready 前不透明、互补 screen-door dither 过渡（`screenDoorFade.ts`，不切 alpha 混合）、每帧挂 `m_sceneRoot` 的 RTE 放置、`glb`/`nanite` 代理工厂；不使用 MapAnchor） | `api-surface.md`（API 面）、`architecture.md`（因果链） |
 
 ## 中间层（数据源 / 控件 / 模型）
 

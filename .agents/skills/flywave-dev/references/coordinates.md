@@ -55,6 +55,19 @@ unproject 必须用 **VRM 的 render camera**（原点相机），得到的点�
 权威实现：`@flywave/flywave-3dtile-datasource/src/TilesRenderer.ts` 的
 `raycast`。
 
+### 范式 D：每帧重建的瓦片内容（HLOD）—— 场景根 + RTE 放置，不用 MapAnchor
+
+引擎自有的瓦片内容（`TileObjectRenderer`、HLOD）不进 `mapAnchors`，而是每帧
+重新挂到被清空的 `m_sceneRoot`：位置自己算成 RTE，
+`root.position = anchor - cameraPosition`、`root.quaternion = identity`。
+HLOD 契约（世界笛卡尔 tile manifest）见
+`@flywave/flywave-mapview/src/hlod/HlodTile.ts` 的 `syncFrame`。
+
+**坑**：`m_sceneRoot.children.length = 0` 只清数组，不清 `child.parent`——被清
+掉的根仍指向 `m_sceneRoot`。因此"父节点没变就跳过 add"的判断会让瓦片整帧不
+出现，必须每帧无条件 `sceneRoot.add(root)`（three 的 `add()` 会先
+`removeFromParent()`，对陈旧 parent 是安全的）。
+
 ## Bug 特征速查
 
 | 特征 | 根因 |
