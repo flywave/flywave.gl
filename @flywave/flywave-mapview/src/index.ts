@@ -69,6 +69,7 @@ export * from "./Tile";
 export * from "./geometry/TileDataAccessor";
 export * from "./geometry/TileGeometry";
 export * from "./geometry/AddGroundPlane";
+export * from "./hlod";
 export * from "./Utils";
 export * from "./VisibleTileSet";
 export * from "./WorkerBasedDecoder";

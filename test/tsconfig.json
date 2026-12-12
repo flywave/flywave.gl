@@ -15,7 +15,7 @@
             "@flywave/flywave-test-utils/*": ["../@flywave/flywave-test-utils/src/*"]
         }
     },
-    "include": ["./ImportTest.ts"],
+    "include": ["./ImportTest.ts", "./HlodArchitectureTest.ts"],
     "exclude": ["dist/**", "node_modules"],
     "references": [
         {

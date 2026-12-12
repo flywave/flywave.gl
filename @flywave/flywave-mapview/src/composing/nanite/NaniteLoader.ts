@@ -1,11 +1,12 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 /**
- * Loads Nanite v4 single-file containers (`<name>.nanite`) through the
+ * Loads Nanite single-file containers (`<name>.nanite`, v1 only) through the
  * {@link NaniteContainer} HTTP Range reader.
  *
  * v3 松散文件格式（`.nanite.json` manifest + `.nanite.bin` + `.p{i}.bin` 页 +
- * 兄弟贴图）已停止支持；旧资产请先用 `flywave-nanite pack` 转成单文件。
+ * 兄弟贴图）已停止支持；legacy v4 单文件容器也已停止支持，需用 v1 构建工具
+ * 重新生成。
  *
  * A loaded {@link NaniteAsset} owns the decoded attribute arrays; renderer
  * objects ({@link NaniteMesh}) share it across instances.
@@ -14,7 +15,12 @@
 import { NaniteContainer } from "./NaniteContainer";
 import type { TextureLoaderLike } from "./NaniteMaterialFactory";
 import { NaniteMesh } from "./NaniteMesh";
-import { NaniteResource, type NaniteResourceMeta, type NaniteVertexRange } from "./NaniteResource";
+import {
+    NaniteResource,
+    nanitePerf,
+    type NaniteResourceMeta,
+    type NaniteVertexRange
+} from "./NaniteResource";
 
 function isContainerUrl(url: string): boolean {
     return /\.nanite(?:[?#]|$)/i.test(url);
@@ -148,6 +154,11 @@ export class NaniteAsset {
  * datasources and primitives.
  */
 export class NaniteLoader {
+    /** URL → shared asset + reference count (UE: one StaticMesh asset). */
+    private readonly m_loaded = new Map<string, { asset: NaniteAsset; refs: number }>();
+    /** URL → in-flight load, so concurrent tiles share one container read. */
+    private readonly m_pending = new Map<string, Promise<NaniteAsset>>();
+
     /**
      * Loads a Nanite resource and returns a scene object sharing the decoded
      * asset. Add it to `mapView.mapAnchors` (or any scene node) like a regular
@@ -162,15 +173,50 @@ export class NaniteLoader {
      * page, so the returned asset is immediately renderable.
      */
     async loadAsset(url: string, options: { signal?: AbortSignal } = {}): Promise<NaniteAsset> {
+        const cached = this.m_loaded.get(url);
+        if (cached) {
+            cached.refs++;
+            return cached.asset;
+        }
+        const pending = this.m_pending.get(url);
+        if (pending) {
+            const asset = await pending;
+            const entry = this.m_loaded.get(url);
+            if (entry) {
+                entry.refs++;
+            }
+            return asset;
+        }
+        const promise = this.openAsset(url, options);
+        this.m_pending.set(url, promise);
+        try {
+            const asset = await promise;
+            this.m_loaded.set(url, { asset, refs: 1 });
+            return asset;
+        } finally {
+            this.m_pending.delete(url);
+        }
+    }
+
+    private async openAsset(
+        url: string,
+        options: { signal?: AbortSignal }
+    ): Promise<NaniteAsset> {
         if (!isContainerUrl(url)) {
             throw new Error(
                 `Nanite 松散文件格式（.nanite.json/.nanite.bin/pages/兄弟贴图）已停止支持：${url}；` +
-                    `请用 flywave-nanite pack 转成单文件 .nanite`
+                    `请用 flywave-nanite build 重建为 v1 单文件 .nanite`
             );
         }
         const container = await NaniteContainer.open(url, { signal: options.signal });
         const meta = container.meta;
+        const structureStartedAt =
+            typeof performance !== "undefined" ? performance.now() : 0;
         const structure = await container.readStructure(options.signal);
+        if (structureStartedAt !== 0) {
+            nanitePerf.structureMs += performance.now() - structureStartedAt;
+            nanitePerf.structureBytes += structure.byteLength;
+        }
         const resource = new NaniteResource(meta, structure);
         const asset = new NaniteAsset(url, meta, resource, container);
         // Root page first: the coarse layer makes the asset drawable.
@@ -178,8 +224,27 @@ export class NaniteLoader {
         return asset;
     }
 
-    /** Releases the container's lazy texture image cache. */
+    /**
+     * Releases one reference to a shared asset. Instanced proxies share one
+     * asset across N meshes/tiles; the container is disposed only when the
+     * last reference is released.
+     */
+    releaseAsset(asset: NaniteAsset): void {
+        const entry = this.m_loaded.get(asset.url);
+        if (!entry || entry.asset !== asset) {
+            // Asset was not created by this loader (or already released).
+            asset.container.dispose();
+            return;
+        }
+        entry.refs--;
+        if (entry.refs <= 0) {
+            this.m_loaded.delete(asset.url);
+            asset.container.dispose();
+        }
+    }
+
+    /** Convenience for single-instance callers: releases the mesh's asset. */
     release(mesh: NaniteMesh): void {
-        mesh.asset.container.dispose();
+        this.releaseAsset(mesh.asset);
     }
 }

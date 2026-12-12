@@ -13,3 +13,8 @@ resources/HVAC/**/*
 !resources/three-nebula.module.js
 !global.d.ts
 *.js
+
+resources/hlod-test/
+resources/hlod-volume/
+
+resources/hlod-*/

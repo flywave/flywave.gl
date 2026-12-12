@@ -121,6 +121,24 @@ canvas.toDataURL(...)))`，只读、不动页面状态。自己复现时要让�
   Chrome 会话拖垮整个套件；`EXCLUDE_PATTERNS` 里的条目都有成因注释。
 - **坑 3**：`KARMA_SCOPE=utils npx karma start` 可按包名片段缩小收集范围
   （二分定位挂住的测试用）。
+- **坑 4（2026-12-11 本机实测）**：端口 9876 被 Blender MCP 插件的
+  `127.0.0.1:9876` 占着——karma 仍能绑 `*:9876`，但 Chrome 连
+  `127.0.0.1:9876` 落到 Blender 的 socket 上，表现为
+  "ChromeHeadless has not captured in 120000 ms"（连错服务，不是 Chrome 起不来）。
+  先 `lsof -nP -iTCP:9876` 确认，换端口跑：
+  `CHROME_BIN="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" npx karma start --single-run --port 9878`。
+  只跑部分文件：临时配置 `require("./karma.options")` 后覆盖 `files`/
+  `preprocessors`（glob 换成 `@flywave/<pkg>/test/Hlod*Test.ts`），并让
+  `customLaunchers` 带 `--user-data-dir=/tmp/karma-profile` 避免和用户已开的
+  Chrome 抢默认 profile。实测：HLOD 三个套件 84 用例全绿（约 30s，含 webpack；含三级链、teleport 粗层兜底、粗层失败请求子层、336 tile 大 manifest、`HlodScreenDoorFadeTest` 的离线 WGSL 编译断言）。C++ `hlod_unit`/`hlod_volume`/`hlod_fixture`/`hlod_mesh_simplify` 覆盖清单校验、tile 划分、GLB 合并与简化、nanite 输出、mesh-instancing（每物种模板 + 实例 payload）、以及 coverage-card/mesh-approximate/非 Nanite GLB 实例的显式拒绝。
+  C++ HLOD 构建器的 fixture 用例需要仓库内 v1 nanite 构建器
+  （`tools/flywave-nanite-tools/build/flywave-nanite`），CMake 存在时自动传入；
+  PATH 上的 legacy TS CLI 写容器 v4，运行时会拒绝。
+- **坑 5**：`npx ts-mocha ./test/*.ts` 当前在 ts-node ESM 模式下把
+  `__dirname` 判为未定义（`test/ImportTest.ts` 因此红），根 `test/` 下的
+  node 测试一律用 `process.cwd()` 定位仓库根；`test/HlodArchitectureTest.ts`
+  （HLOD 架构守卫，可单独跑：`npx ts-mocha --no-timeouts ./test/HlodArchitectureTest.ts`）
+  即按此写。
 - 剩余红色用例（数值断言类，约 30 个）见下方「已知失败」节，属
   "实现变化后断言待人工裁决"，勿为凑绿改断言。
 
