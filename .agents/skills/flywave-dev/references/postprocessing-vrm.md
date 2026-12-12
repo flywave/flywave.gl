@@ -658,8 +658,9 @@ GPU 真超载时提交队列积压，帧间隔仍是 16.7 → 也测不出超载
    完全看不到它。正解：打开 core 自带的 `upscaler.gpuTiming`，把
    `gpuMs`（`FsrTemporalUpscaleNode.gpuMs`）按帧数加进窗口。
 VRM 的探针 `m_gpuFrameCost`：最多一个回读在飞、异步、按帧数均摊，在渲染前喂给
-启发式——与 UE 相同的"量上一帧、定下一帧"；`frameGpuMs` 是同一口径的平滑读数
-（向下快、向上慢、忽略 >1.5× 的尖峰：按需渲染的静态页会把重建/上传帧冻在读数里）。
+启发式——与 UE 相同的"量上一帧、定下一帧"；`frameGpuMs` 是同一口径的人类读数
+（最近 16 个原始窗口值的**中位数**；不要做尖峰过滤——同一负载的单帧可因窗口覆盖
+到哪些 RTT pass 而在 5~18ms 间波动，过滤高值会让读数比真实喂入值低一半）。
 分辨率变化只是 `passNode.setResolutionScale(fraction)`，不重建图、不重编译。
 UE 已核对：`ResetInternal()` 把 fraction 设为 **1.0** 起步，范围
 `[0.5, 1.0]`（`kDefaultMin/MaxResolutionFraction`），`r.ScreenPercentage` 在动态

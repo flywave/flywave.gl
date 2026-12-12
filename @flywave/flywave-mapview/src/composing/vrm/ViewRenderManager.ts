@@ -567,16 +567,13 @@ export class ViewRenderManager implements IViewRenderManager {
         if (probe.windowFrames > 0 && probe.windowMs > 0) {
             const perFrameMs = probe.windowMs / probe.windowFrames;
             probe.perFrameMs = perFrameMs;
-            // Readout smoothing: converge down quickly, creep up, and ignore
-            // one-off spikes (a rebuild's shader compilation / a texture
-            // upload — this engine renders on demand, so a static page freezes
-            // the last value and must not freeze a spike).
-            if (probe.displayMs === 0 || perFrameMs < probe.displayMs) {
-                probe.displayMs =
-                    probe.displayMs > 0 ? probe.displayMs * 0.5 + perFrameMs * 0.5 : perFrameMs;
-            } else if (perFrameMs < probe.displayMs * 1.5) {
-                probe.displayMs = probe.displayMs * 0.8 + perFrameMs * 0.2;
-            }
+            // Readout history: the median of the recent raw window costs. No
+            // spike filter — a single GPU frame's passes can cost 5 or 18 ms
+            // for the same workload depending on which RTT passes the drained
+            // window happened to cover, and clamping high samples made the
+            // readout disagree with what the heuristic was actually fed.
+            probe.samples.push(perFrameMs);
+            if (probe.samples.length > 16) probe.samples.shift();
             if (this.fsrDynamicResolutionEnabled()) {
                 for (let i = 0; i < probe.windowFrames; i++) {
                     this.m_dynamicResolution.pushFrameTime(perFrameMs);
@@ -646,7 +643,7 @@ export class ViewRenderManager implements IViewRenderManager {
         this.m_gpuFrameCost.framesSinceReadback = 0;
         this.m_gpuFrameCost.windowMs = 0;
         this.m_gpuFrameCost.windowFrames = 0;
-        this.m_gpuFrameCost.displayMs = 0;
+        this.m_gpuFrameCost.samples.length = 0;
         if (this.passNode != null && this.fsrDynamicResolutionEnabled()) {
             this.passNode.setResolutionScale(1);
         }
@@ -669,7 +666,10 @@ export class ViewRenderManager implements IViewRenderManager {
      * readback lands. Diagnostics today, the dynamic-resolution input.
      */
     get frameGpuMs(): number {
-        return this.m_gpuFrameCost.displayMs;
+        const samples = this.m_gpuFrameCost.samples;
+        if (samples.length === 0) return 0;
+        const sorted = samples.slice().sort((a, b) => a - b);
+        return sorted[Math.floor(sorted.length / 2)];
     }
 
     /**
@@ -868,8 +868,8 @@ export class ViewRenderManager implements IViewRenderManager {
         windowFrames: 0,
         /** Window cost normalised per frame — what the heuristic is fed. */
         perFrameMs: 0,
-        /** Smoothed per-frame cost for the readout (window boundaries jitter). */
-        displayMs: 0,
+        /** Recent per-frame costs for the readout (median; no spike filter). */
+        samples: [] as number[],
         /** Frames submitted since the last readback was issued. */
         framesSinceReadback: 0
     };
