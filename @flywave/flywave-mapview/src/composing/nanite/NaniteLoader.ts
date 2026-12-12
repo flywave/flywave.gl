@@ -230,7 +230,7 @@ export class NaniteLoader {
      * last reference is released.
      */
     releaseAsset(asset: NaniteAsset): void {
-        const entry = this.m_loaded.get(asset.url);
+        const entry = this.m_loaded.get(asset.manifestUrl);
         if (!entry || entry.asset !== asset) {
             // Asset was not created by this loader (or already released).
             asset.container.dispose();
@@ -238,7 +238,7 @@ export class NaniteLoader {
         }
         entry.refs--;
         if (entry.refs <= 0) {
-            this.m_loaded.delete(asset.url);
+            this.m_loaded.delete(asset.manifestUrl);
             asset.container.dispose();
         }
     }
