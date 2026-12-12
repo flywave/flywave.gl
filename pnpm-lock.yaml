@@ -1545,6 +1545,9 @@ importers:
       '@flywave/flywave-geometry':
         specifier: workspace:*
         version: link:../flywave-geometry
+      '@flywave/flywave-gltf':
+        specifier: workspace:*
+        version: link:../flywave-gltf
       '@flywave/flywave-geoutils':
         specifier: workspace:*
         version: link:../flywave-geoutils

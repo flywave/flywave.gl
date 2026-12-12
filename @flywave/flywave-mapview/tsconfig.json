@@ -12,6 +12,8 @@
             "@flywave/flywave-fetch": ["../flywave-fetch"],
             "@flywave/flywave-geometry": ["../flywave-geometry/src"],
             "@flywave/flywave-geometry/*": ["../flywave-geometry/src/*"],
+            "@flywave/flywave-gltf": ["../flywave-gltf/src"],
+            "@flywave/flywave-gltf/*": ["../flywave-gltf/src/*"],
             "@flywave/flywave-geoutils": ["../flywave-geoutils/src"],
             "@flywave/flywave-geoutils/*": ["../flywave-geoutils/src/*"],
             "@flywave/flywave-lines": ["../flywave-lines/src"],
@@ -39,6 +41,9 @@
         },
         {
             "path": "../flywave-geometry"
+        },
+        {
+            "path": "../flywave-gltf"
         },
         {
             "path": "../flywave-geoutils"
