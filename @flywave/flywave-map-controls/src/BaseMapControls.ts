@@ -379,11 +379,11 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         const firstPersonGravity = firstPersonRotation ? rotationGravity : undefined;
 
         const canRotate = !this._disableTilt && !this._disableHeading;
-        this.mouseState.prevDown[2] = canRotate;
         this.handleRotationOperations(
             mouseDown,
             mouseX,
             mouseY,
+            canRotate,
             firstPersonPivot,
             firstPersonGravity
         );
@@ -655,6 +655,7 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         mouseDown: boolean[],
         mouseX: number,
         mouseY: number,
+        canRotate: boolean,
         firstPersonPivot?: Vector3,
         firstPersonGravity?: Vector3
     ): void {
@@ -663,7 +664,8 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
 
         // On the right-button press edge: capture the rotation pivot at the cursor (one CPU ray + projection fallback).
         // In first-person mode the pivot is the camera itself, so no ray is needed.
-        if (mouseDown[2] && !this.m_rotateDragging) {
+        const pressEdge = mouseDown[2] && !this.m_rotateDragging;
+        if (pressEdge) {
             this.m_rotateDragging = true;
             if (firstPerson) {
                 this.m_rotatePivotDistance = -1;
@@ -674,7 +676,12 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
             this.m_rotateDragging = false;
         }
 
-        if (mouseDown[2] && this.mouseState.prevDown[2]) {
+        // Accumulate only from the second frame of the press: on the edge frame the
+        // delta would be the pointer travel since the previous frame, i.e. the motion
+        // that merely brought the cursor to the press point. Played as a rotation it
+        // turns a plain right-click into a spin whose inertia then runs on through
+        // the next click.
+        if (canRotate && mouseDown[2] && !pressEdge) {
             const deltaX = mouseX - this.mouseState.x;
             const deltaY = mouseY - this.mouseState.y;
 
