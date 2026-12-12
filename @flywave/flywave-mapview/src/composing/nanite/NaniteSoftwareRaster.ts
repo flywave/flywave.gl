@@ -125,6 +125,7 @@ import {
     tangentSpaceNormalMap,
     wireStandardTextureSlots
 } from "./NaniteMaterialSlots";
+import { createScreenDoorFade, type ScreenDoorFade } from "../../hlod/screenDoorFade";
 import { atomicStoreMaxVec2u } from "./NaniteAtomicVec2";
 import {
     SubgroupUniformityDiagnostic,
@@ -838,6 +839,14 @@ export class NaniteSoftwareRaster {
     /** 本帧要跑的光栅 pass 序列（融合 = 单遍；否则 depth → payload） */
     private readonly m_passes: RasterPass[];
     private readonly m_resolveMeshes: Mesh[] = [];
+    /** HLOD 跨淡：resolve 材质的 screen-door 覆盖率（1 = 原始；创建时与逐帧更新共用） */
+    private m_opacityFactor = 1;
+    /** 跨淡细层一侧标记（图案取粗层补集） */
+    private m_invertDither = false;
+    /** resolve 材质的源不透明度（克隆自工厂材质时的值） */
+    private readonly m_resolveBaseOpacity = new WeakMap<Material, number>();
+    /** resolve 材质的 screen-door 节点（每个材质一份，逐帧改覆盖率） */
+    private readonly m_resolveDithers = new WeakMap<Material, ScreenDoorFade>();
     /**
      * 资产的 WPO 材质图（UE MaterialShader.EvaluateWorldPositionOffset 的本仓对应）；null = 资产没有
      * WPO，内核与 resolve 不生成任何 WPO 代码。
@@ -1148,6 +1157,60 @@ export class NaniteSoftwareRaster {
 
     get resolveMeshes(): Mesh[] {
         return this.m_resolveMeshes;
+    }
+
+    /**
+     * HLOD 跨淡：设置本光栅器 resolve 材质的 screen-door 覆盖率（0..1，1 = 原始）。
+     * 已建材质立即更新，尚未创建的 resolve 材质在创建时继承当前覆盖率。
+     */
+    setOpacity(factor: number, invertDither: boolean = false): void {
+        this.m_opacityFactor = Math.min(
+            1,
+            Math.max(0, Number.isFinite(factor) ? factor : 1)
+        );
+        this.m_invertDither = invertDither;
+        for (const mesh of this.m_resolveMeshes) {
+            const material = mesh.material as Material | null;
+            if (material) {
+                this.applyResolveOpacity(material);
+            }
+        }
+    }
+
+    private applyResolveOpacity(material: Material): void {
+        let base = this.m_resolveBaseOpacity.get(material);
+        if (base === undefined) {
+            base = material.opacity;
+            this.m_resolveBaseOpacity.set(material, base);
+        }
+        material.opacity = base;
+        if (material.transparent) {
+            material.transparent = false;
+            material.needsUpdate = true;
+        }
+        let dither = this.m_resolveDithers.get(material);
+        if (!dither) {
+            if (this.m_opacityFactor >= 1) {
+                // Never faded: leave the material untouched (no noise cost).
+                return;
+            }
+            // Resolve materials are opaque (BLEND segments are not built): use a
+            // screen-door mask so the fade never leaves an alpha-blended forest.
+            dither = createScreenDoorFade(base);
+            this.m_resolveDithers.set(material, dither);
+            const target = material as Material & {
+                opacityNode?: unknown;
+                alphaTestNode?: unknown;
+                alphaTest: number;
+                needsUpdate: boolean;
+            };
+            target.opacityNode = dither.node;
+            if (!target.alphaTestNode && !(target.alphaTest > 0)) {
+                target.alphaTestNode = float(1e-4);
+            }
+            target.needsUpdate = true;
+        }
+        dither.set(this.m_opacityFactor, this.m_invertDither);
     }
 
     /** 本光栅器的写入目标（单元测试回读用）：可见性缓冲 / 深度专用缓冲 */
@@ -1794,6 +1857,9 @@ export class NaniteSoftwareRaster {
             material.transparent = false;
             material.depthTest = true;
             material.depthWrite = true;
+            // HLOD 跨淡：创建时继承当前因子（已建材质的更新走 setOpacity）
+            this.m_resolveBaseOpacity.set(material, material.opacity);
+            this.applyResolveOpacity(material);
             // 全屏三角形的顶点 = 像素射线上 NDC 深度 z0 处的视空间点（z0 见
             // m_uResolveDepth）：
             //  - 裁剪输出 (x, y, z0, 1) 仍铺满全屏；

@@ -79,6 +79,7 @@ import {
 import { FrustumIntersection } from "./FrustumIntersection";
 import { overlayOnElevation } from "./geometry/overlayOnElevation";
 import { TileGeometryManager } from "./geometry/TileGeometryManager";
+import { HlodSystem, type HlodSystemOptions } from "./hlod/HlodSystem";
 import { MapViewImageCache } from "./image/MapViewImageCache";
 import { type IntersectParams } from "./IntersectParams";
 import { MapAnchors } from "./MapAnchors";
@@ -111,6 +112,15 @@ import { type WorldPositionOptions } from "./WorldPositionOptions";
 // `process` is provided globally by @types/node (see tsconfig types: ["node"]).
 
 // Cache value, because access to process.env.NODE_ENV is SLOW!
+/**
+ * Longest frame interval the dynamic resolution heuristic takes as a frame's
+ * cost. A 60 Hz budget is 16.7 ms; a dropped frame or two lands near 33-50 ms.
+ * Four budgets' worth can only be a stall that is not the frame's rendering
+ * (tab switch, a blocking main-thread task, or this engine's on-demand loop
+ * idling while nothing moves), which must not lower the resolution.
+ */
+const MAX_MEASURED_FRAME_INTERVAL_MS = (1000 / 60) * 4;
+
 const isProduction = process.env.NODE_ENV === "production";
 if (isProduction) {
     // In production: silence logging below error.
@@ -1075,6 +1085,8 @@ export class MapView extends EventDispatcher {
 
     private readonly m_mapAnchors: MapAnchors = new MapAnchors();
     private m_naniteSystem?: NaniteSystem;
+    /** HLOD runtime (manifest-driven source/proxy switching); created by {@link loadHlod}. */
+    private m_hlodSystem?: HlodSystem;
     /** 主题里的 nanite 配置（theme.nanite）：系统惰性创建，创建后立即应用；补丁路径实时应用 */
     private m_naniteThemeConfig?: NaniteThemeConfig;
     /** theme.nanite.occlusion（默认 true）：false 时本帧不提供遮挡深度来源 */
@@ -1695,6 +1707,7 @@ export class MapView extends EventDispatcher {
         for (const dataSource of this.m_tileDataSources) {
             dataSource.dispose();
         }
+        this.disposeHlod();
         this.m_surfaceCapturePass?.dispose();
         this.m_visibleTiles.clearTileCache();
         this.m_textElementsRenderer.clearRenderStates();
@@ -2422,6 +2435,66 @@ export class MapView extends EventDispatcher {
      */
     get naniteSystem(): NaniteSystem | undefined {
         return this.m_naniteSystem;
+    }
+
+    /**
+     * HLOD runtime installed by {@link loadHlod}, if any.
+     */
+    get hlodSystem(): HlodSystem | undefined {
+        return this.m_hlodSystem;
+    }
+
+    /**
+     * Loads an `hlod.manifest.json` and drives it from the render loop.
+     *
+     * The manifest is a flat world-Cartesian tile list (docs/hlod-pipeline-design.md
+     * §2-4): tile roots are mounted into this view's per-frame {@link m_sceneRoot}
+     * with `position = anchor - cameraPosition` and an identity rotation, so
+     * tiles render in the same relative-to-eye frame as the rest of the scene.
+     * No map anchor is created for them. Asynchronous proxy loads request a frame
+     * through {@link update}. Source visibility is delegated to
+     * `options.sceneAdapter.setSourceState` (the editor owns the source data) and
+     * defaults to leaving it untouched.
+     *
+     * A previously installed HLOD system is disposed before the new manifest is
+     * fetched; if loading fails, the new system is disposed and the error is
+     * rethrown.
+     */
+    async loadHlod(
+        manifestUrl: string,
+        options: Omit<HlodSystemOptions, "sceneRoot"> = {}
+    ): Promise<HlodSystem> {
+        if (this.disposed) {
+            throw new Error("loadHlod(): MapView has been disposed of.");
+        }
+        this.disposeHlod();
+        const system = new HlodSystem({
+            ...options,
+            sceneRoot: this.m_sceneRoot,
+            naniteSystem: options.naniteSystem ?? (() => this.m_naniteSystem),
+            onNeedsUpdate: () => {
+                options.onNeedsUpdate?.();
+                this.update();
+            }
+        });
+        this.m_hlodSystem = system;
+        try {
+            await system.loadManifest(manifestUrl);
+        } catch (error) {
+            if (this.m_hlodSystem === system) {
+                this.m_hlodSystem = undefined;
+            }
+            system.dispose();
+            throw error;
+        }
+        this.update();
+        return system;
+    }
+
+    /** Disposes the installed HLOD system (releases proxies and unmounts its tile roots). */
+    disposeHlod(): void {
+        this.m_hlodSystem?.dispose();
+        this.m_hlodSystem = undefined;
     }
 
     /**
@@ -3925,24 +3998,6 @@ export class MapView extends EventDispatcher {
             highlightThresholdStrength: 1,
             shadowThresholdStrength: 1
         };
-        this.mapRenderingManager.tsr = {
-            quality: 3,
-            screenPercentage: 100,
-            historySampleCount: 16,
-            shadingRejectionMode: 1,
-            shadingRejectionSampleCount: 2,
-            shadingRejectionExposureOffset: 0,
-            velocityWeightClampingSampleCount: 4,
-            velocityWeightClampingPixelSpeed: 1,
-            reprojectionFieldAntiAliasPixelSpeed: 0.125,
-            resurrectionPersistentFrameCount: 2,
-            resurrectionPersistentFrameInterval: 31,
-            flickeringPeriod: 2,
-            flickeringFrameRateCap: 60,
-            flickeringAdjustToFrameRate: true,
-            flickeringMaxParallaxVelocity: 10
-        };
-
         if (this.m_postEffects !== undefined) {
             if (this.m_postEffects.bloom !== undefined) {
                 Object.assign(this.mapRenderingManager.bloom, this.m_postEffects.bloom);
@@ -4018,8 +4073,18 @@ export class MapView extends EventDispatcher {
                     this.m_postEffects.localExposure
                 );
             }
-            if (this.m_postEffects.tsr !== undefined) {
-                Object.assign(this.mapRenderingManager.tsr, this.m_postEffects.tsr);
+            if (this.m_postEffects.fsr !== undefined) {
+                // The heuristic's settings are one nested object: assign it
+                // whole so a theme that sets any of its fields replaces the
+                // rest of them too, rather than leaving a half-old set.
+                const { dynamicResolution, ...fsr } = this.m_postEffects.fsr;
+                Object.assign(this.mapRenderingManager.fsr, fsr);
+                if (dynamicResolution !== undefined) {
+                    this.mapRenderingManager.fsr.dynamicResolution = {
+                        ...this.mapRenderingManager.fsr.dynamicResolution,
+                        ...dynamicResolution
+                    };
+                }
             }
             if (this.m_postEffects.antialiasing !== undefined) {
                 this.mapRenderingManager.antialiasing = this.m_postEffects.antialiasing;
@@ -4951,6 +5016,43 @@ export class MapView extends EventDispatcher {
         });
     }
 
+    /**
+     * Advances the HLOD system for this frame. Runs after the scene root has
+     * been truncated (so tile roots are re-mounted every frame) and before
+     * rendering. The camera position and the frustum are in world (pre-RTE)
+     * coordinates, matching the tile anchors and world bounds; the system
+     * converts every tile root into the relative-to-eye frame itself.
+     */
+    private updateHlod(): void {
+        const system = this.m_hlodSystem;
+        if (!system || system.disposed) {
+            return;
+        }
+        // The map tiling frustum is in the tile/geo frame and can be empty in
+        // planar/local views. HLOD tile bounds are world Cartesian, so build the
+        // frustum from the public world camera instead.
+        const viewProjection = new THREE.Matrix4().multiplyMatrices(
+            this.m_camera.projectionMatrix,
+            this.m_camera.matrixWorldInverse
+        );
+        const frustum = new THREE.Frustum().setFromProjectionMatrix(
+            viewProjection,
+            this.m_camera.coordinateSystem,
+            this.m_camera.reversedDepth
+        );
+        if (
+            system.update({
+                cameraPosition: this.m_camera.position,
+                // World-frame view frustum (same frame as the tile anchors/bounds).
+                frustum
+            })
+        ) {
+            // Visible state changed (fade step / fallback): keep the on-demand
+            // loop alive so the fade reaches its target without camera motion.
+            this.update();
+        }
+    }
+
     private render(frameStartTime: number): void {
         if (this.m_drawing) {
             return;
@@ -4990,6 +5092,22 @@ export class MapView extends EventDispatcher {
             currentFrameEvent.setValue("renderCount.frameNumber", this.m_frameNumber);
         }
 
+        // Dynamic resolution (UE r.DynamicRes.*): feed the heuristic the
+        // end-to-end interval since the previous frame. The interval is only
+        // a frame COST while frames follow each other; this engine renders on
+        // demand, so after a pause the next interval is however long the user
+        // left the map alone — not a slow frame. A gap far beyond anything a
+        // slow frame looks like resets the heuristic instead — UE's
+        // ResetInternal: full resolution again, its first frame of timing
+        // ignored, history rebuilt from the frames that follow.
+        if (this.m_previousFrameTimeStamp !== undefined) {
+            const frameIntervalMs = frameStartTime - this.m_previousFrameTimeStamp;
+            if (frameIntervalMs <= MAX_MEASURED_FRAME_INTERVAL_MS) {
+                this.mapRenderingManager.reportFrameTime(frameIntervalMs);
+            } else {
+                this.mapRenderingManager.resetDynamicResolution();
+            }
+        }
         this.m_previousFrameTimeStamp = frameStartTime;
 
         let setupTime: number | undefined;
@@ -5079,6 +5197,8 @@ export class MapView extends EventDispatcher {
             });
         });
 
+        this.updateHlod();
+
         this.m_mapAnchors.update(
             this.projection,
             this.camera.position,
@@ -5145,6 +5265,12 @@ export class MapView extends EventDispatcher {
         this.mapRenderingManager.updateDecals(
             (this.m_pointOfView ?? this.camera).position,
             camera.matrixWorldInverse
+        );
+        // The velocity MRT reprojects through the render camera's matrices,
+        // which carry no translation in the relative-to-eye frame — hand it
+        // the geo camera's position so it recovers the frame's camera motion.
+        this.mapRenderingManager.updateCameraTranslation(
+            (this.m_pointOfView ?? this.camera).position
         );
         this.updateNaniteInstances();
 

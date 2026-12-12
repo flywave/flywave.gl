@@ -92,6 +92,7 @@ import {
     tangentSpaceNormalMap,
     wireStandardTextureSlots
 } from "./NaniteMaterialSlots";
+import { createScreenDoorFade, type ScreenDoorFade } from "../../hlod/screenDoorFade";
 
 import {
     BIN_DATA_STRIDE,
@@ -246,6 +247,17 @@ interface PendingBatch {
 }
 
 /**
+ * 一个资产已建批处理材质的跨淡登记：不透明材质走 screen-door，
+ * 本征透明材质（BLEND）退回统一 alpha。
+ */
+interface NaniteFadeMaterials {
+    materials: Material[];
+    baseOpacity: number[];
+    baseTransparent: boolean[];
+    dithers: Array<ScreenDoorFade | null>;
+}
+
+/**
  * 首次 compute 前声明缓冲的最终用途（index / indirect）。必须在绑定 storage 之前，
  * 否则 WebGPU 按纯 storage 创建，后续 SetIndexBuffer 因缺 BufferUsage::Index 整帧失败。
  */
@@ -270,6 +282,15 @@ export class NaniteRenderer implements NaniteRenderBackend {
         GpuCutPipeline,
         { wpo: NaniteWpoBinding | null; materials: Material[] }
     >();
+    /**
+     * HLOD 跨淡：资产级不透明度因子（1 = 原始）。主遍 / 后遍批处理材质克隆与软光栅
+     * resolve 材质都在此因子下求值；阴影 / 深度 pass 不参与淡出。
+     */
+    private readonly m_assetOpacity = new WeakMap<NaniteAsset, number>();
+    /** 跨淡细层一侧标记（screen-door 图案取粗层补集） */
+    private readonly m_assetInvertDither = new WeakMap<NaniteAsset, boolean>();
+    /** 已建的批处理材质（按资产去重），淡入淡出时同步改写 */
+    private readonly m_fadeMaterialLists = new WeakMap<NaniteAsset, NaniteFadeMaterials[]>();
     /** 最近一次主视图 prepareInstances 时各割管线实例表对应的网格（表下标 = 数组下标；单元测试用） */
     private readonly m_pipelineMeshes = new WeakMap<GpuCutPipeline, readonly NaniteMesh[]>();
     /** 全部已建的批处理段（主遍 / 后遍 / 阴影）：WPO 材质图更换时给它们换材质 */
@@ -531,6 +552,96 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 segment.material = materials[m];
             });
         }
+    }
+
+    /**
+     * 资产级不透明度覆盖（HLOD 跨淡）：0..1，1 = 原始。直接作用于该资产的主遍 / 后遍
+     * 批处理材质与软光栅 resolve 材质；已建段立即更新，新段在构建时继承当前因子。
+     *
+     * 材质归资产所有，因此同资产的多个实例共享同一淡出值（HLOD 每个 cell 一份资产，
+     * 正好是需要的那一档粒度）。阴影 / 深度 pass 不参与淡出。
+     */
+    setAssetOpacity(asset: NaniteAsset, opacity: number, invertDither: boolean = false): void {
+        const factor = Math.min(1, Math.max(0, Number.isFinite(opacity) ? opacity : 1));
+        if (
+            (this.m_assetOpacity.get(asset) ?? 1) === factor &&
+            (this.m_assetInvertDither.get(asset) ?? false) === invertDither
+        ) {
+            return;
+        }
+        this.m_assetOpacity.set(asset, factor);
+        this.m_assetInvertDither.set(asset, invertDither);
+        const lists = this.m_fadeMaterialLists.get(asset);
+        if (lists) {
+            for (const entry of lists) {
+                this.applyFadeOpacity(entry, factor, invertDither);
+            }
+        }
+        // 软光栅路径：resolve 材质是工厂材质的独立克隆，单独套用因子
+        for (const raster of this.m_rasterList) {
+            if (raster.pipeline.resource === asset.resource) {
+                raster.setOpacity(factor, invertDither);
+            }
+        }
+        const resolve = this.m_resolveMaterials.get(asset);
+        if (resolve) {
+            const base = this.getMaterials(asset);
+            resolve.forEach((material, index) => {
+                material.color.w = (base[index]?.opacity ?? 1) * factor;
+            });
+        }
+    }
+
+    /**
+     * Builds the screen-door mask for one opaque material clone. Alpha-tested
+     * foliage keeps its own `alphaTestNode` (mip coverage); the mask multiplies
+     * the diffuse alpha so a rejected pixel is discarded, never blended.
+     */
+    private createMaterialDither(material: Material, baseOpacity: number): ScreenDoorFade {
+        const dither = createScreenDoorFade(baseOpacity);
+        const target = material as Material & {
+            opacityNode?: unknown;
+            alphaTestNode?: unknown;
+            alphaTest: number;
+            needsUpdate: boolean;
+        };
+        target.opacityNode = dither.node;
+        if (!target.alphaTestNode && !(target.alphaTest > 0)) {
+            target.alphaTestNode = float(1e-4);
+        }
+        target.needsUpdate = true;
+        return dither;
+    }
+
+    private applyFadeOpacity(
+        entry: NaniteFadeMaterials,
+        factor: number,
+        invertDither: boolean = false
+    ): void {
+        entry.materials.forEach((material, index) => {
+            let dither = entry.dithers[index];
+            if (material.transparent) {
+                // Intrinsically transparent material: uniform alpha is correct.
+                material.opacity = entry.baseOpacity[index] * factor;
+                return;
+            }
+            if (!dither && factor < 1) {
+                // Opaque material entering a fade: switch it to dithered coverage
+                // (UE dithered LOD transition) instead of alpha blending.
+                dither = this.createMaterialDither(material, entry.baseOpacity[index]);
+                entry.dithers[index] = dither;
+            }
+            if (dither) {
+                dither.set(factor, invertDither);
+                return;
+            }
+            // Not fading: keep the original opaque material untouched.
+            material.opacity = entry.baseOpacity[index];
+            if (material.transparent !== entry.baseTransparent[index]) {
+                material.transparent = entry.baseTransparent[index];
+                material.needsUpdate = true;
+            }
+        });
     }
 
     /** 资产的全部割管线（主视图 / 阴影视图） */
@@ -1356,6 +1467,29 @@ export class NaniteRenderer implements NaniteRenderBackend {
             }
             return mat;
         });
+        // HLOD 跨淡：构建时套用当前资产因子，并把克隆登记到资产名下；后续 setAssetOpacity
+        // 直接改写这些材质。基础材质保持源 alpha 因子不动，避免再次克隆时叠加。
+        if (!shadow) {
+            const fade: NaniteFadeMaterials = {
+                materials: out,
+                baseOpacity: base.map(material => material.opacity),
+                baseTransparent: out.map(material => material.transparent),
+                // Built on the first real fade only (see applyFadeOpacity):
+                // assets that never fade must not pay for the noise pattern.
+                dithers: out.map(() => null)
+            };
+            let lists = this.m_fadeMaterialLists.get(asset);
+            if (!lists) {
+                lists = [];
+                this.m_fadeMaterialLists.set(asset, lists);
+            }
+            lists.push(fade);
+            this.applyFadeOpacity(
+                fade,
+                this.m_assetOpacity.get(asset) ?? 1,
+                this.m_assetInvertDither.get(asset) ?? false
+            );
+        }
         return out;
     }
 
@@ -2650,6 +2784,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
             id,
             wpo
         );
+        // HLOD 跨淡：resolve 材质创建时继承当前覆盖率与补集标记
+        raster.setOpacity(
+            this.m_assetOpacity.get(asset) ?? 1,
+            this.m_assetInvertDither.get(asset) ?? false
+        );
         this.m_rasters.set(pipeline, raster);
         this.m_rasterList.push(raster);
         return raster;
@@ -2736,7 +2875,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     color ? color.r : 1,
                     color ? color.g : 1,
                     color ? color.b : 1,
-                    material.opacity
+                    material.opacity * (this.m_assetOpacity.get(asset) ?? 1)
                 ),
                 metalness: (material as { metalness?: number }).metalness ?? 0,
                 roughness: (material as { roughness?: number }).roughness ?? 0.8,

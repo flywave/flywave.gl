@@ -22,6 +22,18 @@ const VERTEX_UV_BYTES = 4;
 /** 有风通道时每顶点追加 24B（布局见 nanite-tools quantize.ts VERTEX_WIND_BYTES） */
 const VERTEX_WIND_BYTES = 24;
 
+/** Cumulative decode timings (diagnostics / HUD). */
+export const nanitePerf = {
+    /** Total time spent in `decodePage` (main thread). */
+    decodeMs: 0,
+    /** Number of decoded pages. */
+    decodePages: 0,
+    /** Time spent reading the structure section. */
+    structureMs: 0,
+    /** Bytes read for the structure section. */
+    structureBytes: 0
+};
+
 /** One contiguous range of decoded vertices (for partial attribute uploads). */
 export interface NaniteVertexRange {
     start: number;
@@ -339,6 +351,18 @@ export class NaniteResource {
      * for the cut kernel's index emission and eviction.
      */
     decodePage(pageIndex: number, bytes: Uint8Array): NaniteVertexRange[] {
+        const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+        try {
+            return this.decodePageImpl(pageIndex, bytes);
+        } finally {
+            if (startedAt !== 0) {
+                nanitePerf.decodeMs += performance.now() - startedAt;
+                nanitePerf.decodePages += 1;
+            }
+        }
+    }
+
+    private decodePageImpl(pageIndex: number, bytes: Uint8Array): NaniteVertexRange[] {
         if (pageIndex < 0 || pageIndex >= this.totalPages || this.isPageLoaded(pageIndex)) {
             throw new Error(`Nanite page ${pageIndex} is out of range or already decoded`);
         }

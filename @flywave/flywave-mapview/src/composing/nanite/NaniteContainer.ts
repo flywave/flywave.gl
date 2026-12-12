@@ -1,7 +1,12 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 /**
- * 单文件 Nanite 容器 v4 的运行时读取器（`<name>.nanite`）。
+ * 单文件 Nanite 容器的运行时读取器（`<name>.nanite`），只接受容器 v1。
+ *
+ * 容器版本（header offset 8 与 manifest 的 `version` 取同一个值）唯一为 1。
+ * 旧 TypeScript 工具链写出的 legacy v4 容器已停止支持：header / TOC / payload
+ * 布局与 v1 相同，但版本号不同；本读取器对 v4 直接拒绝，只接受 v1 容器。
+ * v4 资产需用 v1 构建工具重新生成。
  *
  * v3 的多文件布局（manifest / structure / pages / textures）已由
  * `@flywave/flywave-nanite-tools` 打包成 header + TOC + 对齐 payload 的单文件；
@@ -16,7 +21,7 @@
  * 本地切片。webpack-dev-server 就属于这一类；生产静态宿主（nginx/S3/OSS/
  * COS/R2）通常支持 206。
  *
- * 格式常量与 `flywave-nanite-tools/src/build/container.ts` 必须保持一致。
+ * 格式常量与 C++ 构建工具 `flywave-nanite-tools/src/container.h` 保持一致。
  */
 
 import { TransferManager } from "@flywave/flywave-transfer-manager";
@@ -26,7 +31,18 @@ import type { TextureLoaderLike } from "./NaniteMaterialFactory";
 import type { NaniteResourceMeta } from "./NaniteResource";
 
 const CONTAINER_MAGIC = "FWNANITE";
-const CONTAINER_VERSION = 4;
+/**
+ * 唯一支持的容器版本，header 与 manifest 共用。legacy v4 已停止支持，
+ * 见模块头注释。
+ */
+const CONTAINER_VERSION = 1;
+
+function unsupportedVersionMessage(version: number, url: string): string {
+    if (version === 4) {
+        return `Nanite 容器版本 4 不受支持：legacy v4 已停止支持，` + `只接受 v1 容器（${url}）`;
+    }
+    return `Nanite 容器版本 ${version} 不受支持（只接受 v1 容器，${url}）`;
+}
 const CONTAINER_HEADER_BYTES = 64;
 const CONTAINER_TOC_ENTRY_BYTES = 40;
 const CONTAINER_KIND_MANIFEST = 1;
@@ -185,9 +201,7 @@ export class NaniteContainer {
     private findEntry(kind: number, index: number): NaniteContainerTocEntry {
         const entry = this.m_entryMap.get(kind * 0x100000000 + index);
         if (!entry) {
-            throw new Error(
-                `Nanite 容器缺少 TOC 项 kind=${kind} index=${index}（${this.m_url}）`
-            );
+            throw new Error(`Nanite 容器缺少 TOC 项 kind=${kind} index=${index}（${this.m_url}）`);
         }
         return entry;
     }
@@ -207,9 +221,7 @@ export class NaniteContainer {
         const view = new DataView(head.buffer, head.byteOffset, head.byteLength);
         const version = readU32(view, 8);
         if (version !== CONTAINER_VERSION) {
-            throw new Error(
-                `Nanite 容器版本 ${version} 不受支持（期望 ${CONTAINER_VERSION}，${this.m_url}）`
-            );
+            throw new Error(unsupportedVersionMessage(version, this.m_url));
         }
         const header: ContainerHeader = {
             flags: readU32(view, 12),
@@ -277,10 +289,13 @@ export class NaniteContainer {
             manifestBytes = await this.readEntryBytes(manifestEntry, options.signal);
         }
         const meta = JSON.parse(new TextDecoder().decode(manifestBytes)) as NaniteResourceMeta;
-        if (meta.format !== "flywave-nanite" || meta.version !== CONTAINER_VERSION) {
+        if (meta.format !== "flywave-nanite") {
             throw new Error(
-                `Nanite 容器 manifest 格式不符：${meta.format} v${meta.version}（${this.m_url}）`
+                `Nanite 容器 manifest 格式不符：${meta.format}（期望 flywave-nanite，${this.m_url}）`
             );
+        }
+        if (meta.version !== CONTAINER_VERSION) {
+            throw new Error(unsupportedVersionMessage(meta.version, this.m_url));
         }
         this.m_meta = meta;
 
@@ -289,9 +304,7 @@ export class NaniteContainer {
             this.findEntry(CONTAINER_KIND_PAGE, i);
         }
         if (!this.hasEmbeddedTextures) {
-            throw new Error(
-                `Nanite 单文件容器必须内嵌贴图（不接受松散兄弟贴图）：${this.m_url}`
-            );
+            throw new Error(`Nanite 单文件容器必须内嵌贴图（不接受松散兄弟贴图）：${this.m_url}`);
         }
         for (let i = 0; i < meta.textures.length; i++) {
             this.findEntry(CONTAINER_KIND_TEXTURE, i);

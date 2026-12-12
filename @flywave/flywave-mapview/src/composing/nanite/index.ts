@@ -1,13 +1,13 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 /**
- * Nanite runtime: asset loading (through the shared AssetManager or the v4
- * single-file container's HTTP Range reader), GPU cluster cut / culling,
- * indirect drawing and the scene-level system that drives them.
+ * Nanite runtime: asset loading (through the shared AssetManager or the
+ * single-file container's HTTP Range reader; containers are v1 only),
+ * GPU cluster cut / culling, indirect drawing and the scene-level system that
+ * drives them.
  *
- * The on-disk format is produced by `flywave-nanite` (v3 multi-file or v4
- * single-file `.nanite`) and is independent of the engine; this module is the
- * renderer-side consumer.
+ * The on-disk format is produced by `flywave-nanite` (v1 single-file `.nanite`)
+ * and is independent of the engine; this module is the renderer-side consumer.
  *
  * @packageDocumentation
  */

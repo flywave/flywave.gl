@@ -10,7 +10,14 @@
  * adding/removing an anchor is the only lifecycle operation needed.
  */
 
-import { type Camera, type Frustum, type Object3D, type WebGPURenderer, Vector2, Vector3 } from "three/webgpu";
+import {
+    type Camera,
+    type Frustum,
+    type Object3D,
+    type WebGPURenderer,
+    Vector2,
+    Vector3
+} from "three/webgpu";
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import { mirrorClusterDecision, type MirrorView } from "./NaniteCullingRules";
@@ -19,6 +26,7 @@ import type { DirectionalLight } from "three/webgpu";
 import type { GpuCutPipeline, OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteAsset } from "./NaniteLoader";
+import { nanitePerf } from "./NaniteResource";
 import type { NaniteWpoDefinition } from "./NaniteWorldPositionOffset";
 
 export interface NaniteFrameState {
@@ -57,6 +65,11 @@ export interface NaniteRenderBackend {
     readonly shadowPipelines?: readonly GpuCutPipeline[];
     /** 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset）；实例级开关在 NaniteMesh 上 */
     setWorldPositionOffset?(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void;
+    /**
+     * 资产级不透明度覆盖（HLOD 跨淡）；1 = 原始，0..1 淡出。阴影 / 深度 pass 不参与。
+     * `invertDither` 标记跨淡的细层一侧：screen-door 图案取粗层的补集。
+     */
+    setAssetOpacity?(asset: NaniteAsset, opacity: number, invertDither?: boolean): void;
     /** 当前全局风状态（面板回读；与 setWind 输入同口径） */
     getWind?(): { directionDeg: number; strength: number; speed: number };
     dispose(): void;
@@ -105,7 +118,17 @@ export class NaniteSystem {
         evictedPages: 0,
         /** Σ已加载页 / Σ总页数（所有见过资产） */
         loadedPages: 0,
-        totalPages: 0
+        totalPages: 0,
+        /** 累计页解码耗时（主线程，诊断） */
+        decodeMs: 0,
+        /** 累计解码页数 */
+        decodePages: 0,
+        /** 累计结构段读取耗时 */
+        structureMs: 0,
+        /** 最近一帧 NaniteSystem.update 的 CPU 耗时（含镜像割/实例准备） */
+        lastUpdateMs: 0,
+        /** 历史最大 update 耗时 */
+        maxUpdateMs: 0
     };
 
     constructor(renderer: WebGPURenderer) {
@@ -194,6 +217,14 @@ export class NaniteSystem {
         this.m_backend?.setWorldPositionOffset?.(asset, definition);
     }
 
+    /**
+     * 资产级不透明度覆盖（HLOD 跨淡）：0..1，1 = 原始。由 HlodSystem 在选择/淡入
+     * 过程中逐帧驱动；后端不支持时静默保持原样（子集实现允许省略）。
+     */
+    setAssetOpacity(asset: NaniteAsset, opacity: number, invertDither: boolean = false): void {
+        this.m_backend?.setAssetOpacity?.(asset, opacity, invertDither);
+    }
+
     /** 全局风（UE WindDirectionalSource 的对应物）：作用范围 = 显式声明 mesh.windSway 的资产 */
     setWind(params: { directionDeg?: number; strength?: number; speed?: number }): void {
         this.m_backend?.setWind?.(params);
@@ -210,12 +241,13 @@ export class NaniteSystem {
         this.m_backend?.setOcclusionSource?.(source);
     }
 
-
     /** Per-frame entry point, called before the scene pass. */
     update(instances: NaniteMesh[], frame: NaniteFrameState): void {
         if (this.m_disposed) {
             return;
         }
+        const updateStartedAt =
+            typeof performance !== "undefined" ? performance.now() : 0;
         this.m_frameIndex++;
         // 镜像割必须先于淘汰：位姿变化时淘汰若用 stale 的 selected 集，会把
         // 新位姿需要的页先杀掉（加载/淘汰抖动 → drawn 崩零，实机抓过）。
@@ -227,6 +259,14 @@ export class NaniteSystem {
         if (instances.length > 0) {
             this.schedulePages(instances, frame);
             this.m_backend?.update(instances, frame);
+        }
+        this.stats.decodeMs = nanitePerf.decodeMs;
+        this.stats.decodePages = nanitePerf.decodePages;
+        this.stats.structureMs = nanitePerf.structureMs;
+        if (updateStartedAt !== 0) {
+            const elapsed = performance.now() - updateStartedAt;
+            this.stats.lastUpdateMs = elapsed;
+            this.stats.maxUpdateMs = Math.max(this.stats.maxUpdateMs, elapsed);
         }
     }
 
@@ -336,18 +376,18 @@ export class NaniteSystem {
                     if (selected && selected.has(p)) {
                         continue;
                     }
-                // 从未进过镜像的页（刚加载）按【首次检查时刻】锚定一个镜像周期
-                // 的宽限——旧版用移动参照（frameIndex-30），页龄永远停在 30 帧，
-                // 永远达不到 90 帧陈旧线 = 淘汰永不触发（长时观察实锤）。
-                // 锚定后宽限随真实时间增长；期间被 selected 刷新则由镜像分支重置。
-                let used = pageLastUsed.get(p);
-                if (used === undefined) {
-                    used = this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL;
-                    pageLastUsed.set(p, used);
-                }
-                if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
-                    stale.push(p);
-                }
+                    // 从未进过镜像的页（刚加载）按【首次检查时刻】锚定一个镜像周期
+                    // 的宽限——旧版用移动参照（frameIndex-30），页龄永远停在 30 帧，
+                    // 永远达不到 90 帧陈旧线 = 淘汰永不触发（长时观察实锤）。
+                    // 锚定后宽限随真实时间增长；期间被 selected 刷新则由镜像分支重置。
+                    let used = pageLastUsed.get(p);
+                    if (used === undefined) {
+                        used = this.m_frameIndex - NaniteSystem.MIRROR_INTERVAL;
+                        pageLastUsed.set(p, used);
+                    }
+                    if (this.m_frameIndex - used > NaniteSystem.PAGE_STALE_FRAMES) {
+                        stale.push(p);
+                    }
                 }
                 stale.sort((a, b) => (pageLastUsed.get(a) ?? 0) - (pageLastUsed.get(b) ?? 0));
                 for (const p of stale) {
@@ -370,7 +410,11 @@ export class NaniteSystem {
         if (record.overBudget && !this.m_budgetBreached) {
             this.m_budgetBreached = true;
             console.warn(
-                `[nanite] 页预算超限且淘汰后仍无法回落：live ${(total / 1048576).toFixed(1)}MB > budget ${(budget / 1048576).toFixed(1)}MB（selected 集超过预算本身？可见资产的工作集大于预算，或预算配得太小）`
+                `[nanite] 页预算超限且淘汰后仍无法回落：live ${(total / 1048576).toFixed(
+                    1
+                )}MB > budget ${(budget / 1048576).toFixed(
+                    1
+                )}MB（selected 集超过预算本身？可见资产的工作集大于预算，或预算配得太小）`
             );
         } else if (!record.overBudget) {
             this.m_budgetBreached = false;
@@ -444,7 +488,9 @@ export class NaniteSystem {
         }
         // UE CullingConfig.bUpdateStreaming（r.Shadow.NaniteUpdateStreaming 默认 1）：阴影 pass 的
         // 剔除遍历同样登记页请求——阴影视图割管线的实例表一并进镜像割
-        const viewsOf = backend.shadowPipelines ? pipelines.concat(backend.shadowPipelines) : pipelines;
+        const viewsOf = backend.shadowPipelines
+            ? pipelines.concat(backend.shadowPipelines)
+            : pipelines;
         const byResource = new Map<GpuCutPipeline["resource"], GpuCutPipeline[]>();
         for (const pipeline of viewsOf) {
             let group = byResource.get(pipeline.resource);
@@ -666,7 +712,11 @@ export class NaniteSystem {
                 }
             }
         }
-        return { decisions, selected: [...selected].sort((a, b) => a - b), wanted: [...wanted].sort((a, b) => a - b) };
+        return {
+            decisions,
+            selected: [...selected].sort((a, b) => a - b),
+            wanted: [...wanted].sort((a, b) => a - b)
+        };
     }
 
     private viewportHeight(frame: NaniteFrameState): number {
