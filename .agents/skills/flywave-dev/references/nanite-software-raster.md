@@ -250,36 +250,46 @@
   另：`MI_EuropeanHornbeam_TwoSided_Occlusion` 是 1×1 黑图，nanite 工厂不接
   `occlusionTexture`（接了 `aoMap` 就是全黑）。
 
-### 单文件容器 v4（`.nanite`，2026-12-10 落地）
+### 单文件容器 v1（`.nanite`，唯一标准；legacy v4 已移除）
 
 v3 一个资产 = manifest + 结构 + N 个顶点页 + M 张贴图（hornbeam 13 个文件；
-dracaena 36 个 / 73.8MB）。上传静态宿主时文件数太多，v4 把整个资产装进一个
-文件，运行时按 HTTP Range 只取需要的块。格式常量在
-`flywave-nanite-tools/src/build/container.ts`，运行时读取器在
+dracaena 36 个 / 73.8MB）。上传静态宿主时文件数太多，单文件容器把整个资产装进
+一个文件，运行时按 HTTP Range 只取需要的块。**容器版本唯一为 v1**（header
+offset 8 与 manifest `version` 同为 1）。格式常量在
+`tools/flywave-nanite-tools/src/container.h`，运行时读取器在
 `flywave-mapview/src/composing/nanite/NaniteContainer.ts`——两侧常量必须同改。
+读取器只接受 v1，其他版本在 `open` 直接抛错（v4 提示 legacy 已停止支持、
+只接受 v1 容器）；写侧（`PackNaniteContainer`）只能写 v1。
+
+**v4 迁移（一次性，已完成）**：旧 TS 工具链写 v4（header/TOC/payload 布局与
+v1 相同，只有版本号不同）。仓库内开发资产（`flywave.gl`
+`@flywave/flywave-examples/resources/nanite/**`、工具箱 `demo-assets/nanite/**`）
+已全部改写为 v1 并逐个 `verify` 通过；迁移命令与 v4 读取代码已随清理删除
+（风通道支持前缺 `hasWind` 的旧 manifest 在迁移时补成 false，页解码已由
+verify 证明正确）。`resources/nanite/v3/` 里的**松散布局**（`.nanite.json` +
+`.nanite.bin` + `.pN.bin` + 兄弟贴图）是 v3 历史格式，未迁移、运行时也不支持，
+只作存档；同目录的单文件 `.nanite` 已是 v1。
 
 **布局**（little-endian，payload 4KB 对齐）：
 
-- header 64B：`FWNANITE` magic / version=4 / flags（bit0 贴图内嵌）/ headerBytes /
-  tocOffset / tocBytes / tocCount / fileBytes(u64)
+- header 64B：`FWNANITE` magic / version=1 / flags（bit0 贴图内嵌）/
+  headerBytes / tocOffset / tocBytes / tocCount / fileBytes(u64)
 - TOC 每项 40B：kind（1 manifest / 2 structure / 3 page / 4 texture）/ index /
   codec(0=raw) / flags / offset(u64) / bytes(u64) / rawBytes(u64)
-- payload 顺序：manifest JSON（version=4，`sections` offset 仍相对 structure 块；
+- payload 顺序：manifest JSON（version=1，`sections` offset 仍相对 structure 块；
   `pages[i].file` 仅作诊断名）→ structure bin → page 0..N-1 → texture 0..M-1
 
-**CLI / 支持面（2026-12-10 起只支持单文件）**：
+**CLI（C++ `tools/flywave-nanite-tools`）**：
 
 ```sh
-flywave-nanite build <glb> <out>        # 唯一输出 <name>.nanite（贴图恒内嵌）
-flywave-nanite pack  <resource.json> <out.nanite>   # v3 迁移唯一入口，不重跑简化
-flywave-nanite verify|stats|crack <resource.nanite>
+flywave-nanite build  <glb> <outDir> [--name x] [--up-axis y|z]   # 唯一输出 <name>.nanite（贴图恒内嵌）
+flywave-nanite verify <resource.nanite>
+flywave-nanite stats  <resource.nanite> [--json]
 ```
 
-**v3 松散格式（`.nanite.json` + `.nanite.bin` + `.p{i}.bin` + 兄弟贴图）在运行时
-已停止支持**：`NaniteLoader.loadAsset` 遇到非 `.nanite` URL 直接抛错；`--container`
-作为旧参数兼容吞掉，`--external-textures` 直接报错。`pack` 是唯一还读 v3 文件的
-命令（迁移用）。工具箱 `assetKind.ts` 也只认 `.nanite`。工具侧
-`runtime/resource.ts` 接受 version 4（`isPaged` 仍为 true）。
+**v3 松散格式在运行时已停止支持**：`NaniteLoader.loadAsset` 遇到非 `.nanite`
+URL 直接抛错；v3 资产迁移到单文件属于历史路径（旧 TS 工具链），C++ 工具不再
+提供 `pack`。工具箱 `assetKind.ts` 只认 `.nanite`。
 
 **运行时行为**：
 
@@ -295,7 +305,7 @@ flywave-nanite verify|stats|crack <resource.nanite>
   重试 5 次后抛 `Max number of retries reached`）；
 - 贴图伪 URL `nanite-container-tex:<i>` 只由容器的 `TextureLoader` 解析。
 
-**2026-12-10 实测（旧 v3 → 容器）**：
+**2026-12-10 实测（v4 时代；资产已迁移为 v1——payload 逐字节相同，结论对 v1 成立）**：
 
 - v3 与 v4 解码后的 positions/normals/uvs **逐位相等**；
 - 浏览器 206：首块 64KB + structure 275KB + 7 页各 ~256KB + 4 贴图块，
@@ -597,7 +607,7 @@ UE 的 `RequestPageRange` 是剔除遍历顺手做的；本仓在 CPU 上重放�
 - karma：`cd <repo> && KARMA_SCOPE=mapview pnpm karma-headless`（2026-12-05：769 全过；`NaniteRasterRulesTest`
   17 条、`NaniteCullingRulesTest` 含镜像割 6 条 + HZB 足迹 10 条、`NaniteVisibleClusterTest`）。
 - 页内 GPU 对账：`node @flywave/flywave-examples/scripts/nanite-gpu-tests.mjs "<url>"`
-  （默认资产已是 `/nanite/hornbeam.nanite` v4 容器；`?test=1` + `sw=1` / `vis32=1` 两遍回退 /
+  （默认资产已是 `/nanite/hornbeam.nanite` v1 容器；`?test=1` + `sw=1` / `vis32=1` 两遍回退 /
   `mode=pure` 纯软 / `url=/nanite/truck.nanite` 不透明路径 / `assets=hornbeam,dracaena`
   多资产（读 `/nanite/v3/<名>.nanite`）/ `shadows=1` 开阴影 / `wpo=static|sway` / `wpodist=<米>`
   / `pose=far`），21 条用例：visibleClusters×4、binning、culling、raster×2、rasterRules、rollingCache、
@@ -655,7 +665,7 @@ UE 每个阴影视图建自己的 `FPackedView`（`MaxPixelsPerEdge × 2^r.Shado
   PrevAtlasHZB（UE `"Shadow.AtlasHZB"`，ShadowDepthRendering.cpp:1640-1653）。首帧 `built == null` =
   UE 的 `PrevAtlasHZB == nullptr`，主遍不做遮挡判定。引擎**隔帧更新阴影**：用例等待必须数"阴影帧"
   （`ctx.shadow.shadowFrames()`），伪造开关之后要等两个阴影帧才读（`settleShadow`）。
-- **未做**：每材质 `castShadow`、多视图合批（`FMultiViewDim`）。
+- **未做**：VSM 路径；多视图合批（`FMultiViewDim`，CSM 级联）已落地。UE 的 castShadow 是 primitive 级（`PRIMITIVE_SCENE_DATA_FLAG_CAST_SHADOWS`），本仓实例级 `mesh.castShadow` 对齐。
 
 ### 两遍遮挡（UE bTwoPassOcclusion，2026-12-05 落地，主视图）
 
