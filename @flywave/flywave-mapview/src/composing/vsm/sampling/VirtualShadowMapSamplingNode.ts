@@ -211,11 +211,14 @@ export function createVirtualShadowMapDirectionalShadowNode(
     };
 
     const node = Fn(() => {
-        const translatedWorld = positionWorld
-            .mul(100.0)
-            .add(uniforms.preViewTranslationHigh)
-            .add(uniforms.preViewTranslationLow)
-            .toVar();
+        // UE's `TranslatedWorldPosition` = world - primary view origin. The flywave
+        // materials hand us `positionWorld` in the relative-to-eye frame already
+        // (`world - viewOrigin`, metres), so x100 is the whole conversion: the primary
+        // `PreViewTranslation` must NOT be added here — the per-level
+        // `getViewToShadowTranslation` (= LevelPVT - PrimaryPVT) folds it back in inside
+        // the projection chain. Adding it twice shifted every lookup by the view origin
+        // (symptom: receivers sampled empty pool slots).
+        const translatedWorld = positionWorld.mul(100.0).toVar();
         // uvec2, not uint: uint(vec2) narrows to a scalar u32 in TSL (x only).
         const pixelPos = uvec2(screenCoordinate);
         const noise = samplingNoise(pixelPos, uniforms.stateFrameIndex);
@@ -385,11 +388,9 @@ export function createVirtualShadowMapDirectionalDebugNode(
     };
 
     const node = Fn(() => {
-        const translatedWorld = positionWorld
-            .mul(100.0)
-            .add(uniforms.preViewTranslationHigh)
-            .add(uniforms.preViewTranslationLow)
-            .toVar();
+        // Same convention as the production node: `positionWorld` is already the UE
+        // translated world (metres) — no primary `PreViewTranslation` here.
+        const translatedWorld = positionWorld.mul(100.0).toVar();
         const backfaceDot = dot(normalWorld, uniforms.lightDirection);
         const inLightRegion = backfaceDot.greaterThanEqual(
             max(uniforms.lightSourceRadius.abs(), float(0.1)).negate()

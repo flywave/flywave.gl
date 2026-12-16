@@ -529,6 +529,12 @@ export class MapRenderingManager implements IMapRenderingManager {
     private m_virtualShadowMapsEnabled = false;
     private m_virtualShadowMapView?: VirtualShadowMapView;
     /**
+     * The absolute geo camera world position `MapView` forwards every frame
+     * (`updateCameraTranslation`); the VSM frame-complete listener hands it to the view as
+     * the UE primary-view origin. Undefined until the first frame.
+     */
+    private m_lastCameraWorldPosition?: THREE.Vector3;
+    /**
      * VSM configuration used when the system object is created (scalability preset, CVar
      * overrides, pool size). Set before `setVirtualShadowMaps(true)`.
      */
@@ -870,6 +876,19 @@ export class MapRenderingManager implements IMapRenderingManager {
         }
         const view = this.m_virtualShadowMapView;
         prepass.setFrameCompleteListener((scene, camera) => {
+            // UE primary-view semantics: the whole translated-world chain anchors to the
+            // absolute camera position (null before the first `updateCameraTranslation`
+            // falls back to the render camera's own position, i.e. the old RTE-anchored
+            // behaviour). Must be refreshed before every `renderFrame`.
+            view.setPrimaryViewOrigin(
+                this.m_lastCameraWorldPosition === undefined
+                    ? null
+                    : {
+                          X: this.m_lastCameraWorldPosition.x,
+                          Y: this.m_lastCameraWorldPosition.y,
+                          Z: this.m_lastCameraWorldPosition.z
+                      }
+            );
             view.renderFrame(scene, camera, prepass.depthSource);
         });
         prepass.setSkipFramePredicate((scene, camera, width, height) => {
@@ -988,6 +1007,10 @@ export class MapRenderingManager implements IMapRenderingManager {
     }
 
     updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void {
+        // Kept for the virtual shadow map's primary-view origin: the render camera is
+        // relative-to-eye (position 0), so the VSM frame needs the absolute geo position
+        // `MapView` already computes for the velocity/fog uniforms.
+        this.m_lastCameraWorldPosition = cameraWorldPosition.clone();
         this.viewRenderManager?.updateCameraTranslation(cameraWorldPosition);
     }
 

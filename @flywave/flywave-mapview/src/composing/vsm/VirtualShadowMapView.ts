@@ -114,6 +114,8 @@ import {
     type IVirtualShadowMapPageDepthCacheLevel,
     type IVirtualShadowMapPageDepthCacheState,
     type VsmAllocatedPage,
+    VSM_WORLD_TRANSLATION_EPSILON,
+    allocationCoveredByState,
     buildCasterSignature,
     canSkipPageDepthRender
 } from "./VirtualShadowMapPageDepthCache";
@@ -305,6 +307,11 @@ export class VirtualShadowMapView {
     private m_pageDepthRenderCount = 0;
     private m_pageDepthSkipCount = 0;
     /**
+     * Why the last frame's page-depth pass could not be skipped (null = skipped or the
+     * pass ran with no prior state). See {@link explainSkipMiss}.
+     */
+    private m_pageDepthSkipMiss: string | null = null;
+    /**
      * The latest allocation readback (for the still-current GPU page table) differs from the
      * allocation snapshot the physical pool was rasterized with. Static-frame reuse redraws the
      * page depths with the updated allocation list before the next main pass, without running a
@@ -369,6 +376,15 @@ export class VirtualShadowMapView {
     private m_sceneCamera: Camera | null = null;
     private m_scene: Scene | null = null;
     /**
+     * The caller's absolute (geo) camera world position in metres, supplied by
+     * {@link setPrimaryViewOrigin} every frame before `renderFrame`. This is the UE
+     * primary-view origin the whole translated-world chain anchors to: the flywave render
+     * camera sits at the relative-to-eye origin, so without it the clipmaps would anchor
+     * to (0,0,0) and every camera translation would repaint the whole pool. Null (tests,
+     * hosts that never call the setter) falls back to the render camera's own position.
+     */
+    private m_primaryViewOrigin: Vector | null = null;
+    /**
      * View/scene/light signature of the last successful VSM update (null forces a full
      * update). A frame whose signature is unchanged reuses the previous page table, page
      * pool and projection data: the depth pre-pass and the whole VSM frame update are skipped
@@ -388,6 +404,16 @@ export class VirtualShadowMapView {
     /** `FVirtualShadowMapArray` of this view (null before the first usable frame). */
     get array(): VirtualShadowMapArray | null {
         return this.m_array;
+    }
+
+    /**
+     * Supplies the frame's absolute camera world position (metres, geo frame) as the UE
+     * primary-view origin. Must be called before `renderFrame` (the host's pre-pass
+     * frame-complete listener does so, from the position `MapView` already forwards for
+     * the velocity/fog uniforms). `null` reverts to the render camera's own position.
+     */
+    setPrimaryViewOrigin(origin: { X: number; Y: number; Z: number } | null): void {
+        this.m_primaryViewOrigin = origin === null ? null : { ...origin };
     }
 
     /** The per-frame orchestrator (null before the first usable frame). */
@@ -551,6 +577,15 @@ export class VirtualShadowMapView {
     /** Frames that skipped the page depth pass because the pool content was still exact. */
     get pageDepthSkipCount(): number {
         return this.m_pageDepthSkipCount;
+    }
+
+    /**
+     * Why the last frame's page-depth pass drew instead of skipping (diagnostics: "light",
+     * "sigDiff:<slot>:...", "matrix:<handle>:e<element>:...", "alloc:<handle>", "no-state";
+     * null when the frame skipped cleanly or had no prior state yet).
+     */
+    get pageDepthSkipMiss(): string | null {
+        return this.m_pageDepthSkipMiss;
     }
 
     /** Total allocated pages the last full page-depth drawing covered. */
@@ -1042,6 +1077,20 @@ export class VirtualShadowMapView {
         const pass = this.m_pageDepthPass;
         const camera = this.m_sceneCamera;
         if (pass === null || this.options.webgpuRenderer === undefined || camera === null) return;
+        // The primary-view origin in cm cancels the level's `PreViewTranslation`
+        // (= `-SnappedWorldCenter`, the UE per-level semantics) in the band transform:
+        // the scene's vertices are already relative-to-eye (`world - viewOrigin`, the UE
+        // translated world), so the band consumes `world - WorldCenter` exactly like the
+        // marking/sampling kernels (`DFFastLocalSubtractDemote` chain). The world-anchored
+        // variant keeps only the level translation: applied to absolute world positions it
+        // moves only when the level's snapped centre moves (a page pan), which is what the
+        // skip predicate and the caster signature compare.
+        const viewInput = this.m_lastViewInput;
+        const primaryCm = {
+            X: (viewInput?.viewOrigin.X ?? 0) * 100,
+            Y: (viewInput?.viewOrigin.Y ?? 0) * 100,
+            Z: (viewInput?.viewOrigin.Z ?? 0) * 100
+        };
         const levels: IVirtualShadowMapPageDepthLevel[] = [];
         const cacheLevels: IVirtualShadowMapPageDepthCacheLevel[] = [];
         for (const clip of frame.clipmaps) {
@@ -1058,9 +1107,23 @@ export class VirtualShadowMapView {
                 // (`PreViewTranslation` already includes the primary-view cancellation).
                 const worldToView = new ThreeMatrix4().makeScale(100, 100, 100);
                 worldToView.setPosition(
-                    Math.fround(preViewTranslation.X + preViewTranslationLow.X),
-                    Math.fround(preViewTranslation.Y + preViewTranslationLow.Y),
-                    Math.fround(preViewTranslation.Z + preViewTranslationLow.Z)
+                    Math.fround(primaryCm.X + preViewTranslation.X + preViewTranslationLow.X),
+                    Math.fround(primaryCm.Y + preViewTranslation.Y + preViewTranslationLow.Y),
+                    Math.fround(primaryCm.Z + preViewTranslation.Z + preViewTranslationLow.Z)
+                );
+                // The world-anchored variant for the skip predicate: no primary-view term,
+                // and NO fround — `Math.fround` of the raw `-SnappedWorldCenter` sum would
+                // quantize it to the f32 ulp of a ~1e8 cm ECEF magnitude (32 cm!), while
+                // the f64 sum reconstructs it to ~1e-6 cm. The world-anchored composed
+                // matrices are only compared (never uploaded), so they stay in f64. Their
+                // per-frame drift is then bounded by the f32 rounding of the packed
+                // projection inputs (~1e-5 clip units, see the predicate tolerance below),
+                // while a page pan (snapped centre) moves them by whole pages.
+                const worldToViewAnchored = new ThreeMatrix4().makeScale(100, 100, 100);
+                worldToViewAnchored.setPosition(
+                    preViewTranslation.X + preViewTranslationLow.X,
+                    preViewTranslation.Y + preViewTranslationLow.Y,
+                    preViewTranslation.Z + preViewTranslationLow.Z
                 );
                 const viewToClip = clipMatrixRowsFromShadowUv(
                     decoded.TranslatedWorldToShadowUVMatrix
@@ -1068,6 +1131,10 @@ export class VirtualShadowMapView {
                 // The full drawing transform world -> shadow-UV-clip; bit-identical across
                 // frames means every page would rasterize identical depth.
                 const composed = new ThreeMatrix4().multiplyMatrices(viewToClip, worldToView);
+                const worldComposed = new ThreeMatrix4().multiplyMatrices(
+                    viewToClip,
+                    worldToViewAnchored
+                );
                 const allocatedPages = this.m_allocatedPagesByHandle.get(handleId) ?? [];
                 levels.push({
                     worldToView,
@@ -1086,19 +1153,33 @@ export class VirtualShadowMapView {
                     handleId,
                     mipLevel: level,
                     composedMatrix: Array.from(composed.elements),
+                    worldComposedMatrix: Array.from(worldComposed.elements),
                     allocatedPages
                 });
             }
         }
         if (levels.length === 0) return;
-        // The caster signature is camera-independent (identity + world matrix); a camera
-        // translation that changes the drawn set is caught by the composed matrix compare.
+        // The caster signature is camera-independent (identity + world matrix with the
+        // relative-to-eye camera translation added back); a camera translation that changes
+        // the drawn set is caught by the world-anchored composed matrix compare.
         const casters = collectShadowCasters(scene, camera);
-        const casterSignature = buildCasterSignature(casters);
+        const casterSignature = buildCasterSignature(casters, {
+            x: viewInput?.viewOrigin.X ?? 0,
+            y: viewInput?.viewOrigin.Y ?? 0,
+            z: viewInput?.viewOrigin.Z ?? 0
+        });
         const state = this.m_pageDepthCacheState;
-        if (state !== null && canSkipPageDepthRender(cacheLevels, light, casterSignature, state)) {
-            this.m_pageDepthSkipCount++;
-            return;
+        if (state !== null) {
+            if (canSkipPageDepthRender(cacheLevels, light, casterSignature, state)) {
+                this.m_pageDepthSkipMiss = null;
+                this.m_pageDepthSkipCount++;
+                return;
+            }
+            // Diagnostics: name the first input that moved (light / caster signature /
+            // world-anchored matrix / allocation coverage).
+            this.m_pageDepthSkipMiss = explainSkipMiss(cacheLevels, light, casterSignature, state);
+        } else {
+            this.m_pageDepthSkipMiss = "no-state";
         }
         let pageCount = 0;
         for (const level of levels) pageCount += level.allocatedPages.length;
@@ -1142,7 +1223,7 @@ export class VirtualShadowMapView {
             composedMatrices: new Map(
                 cacheLevels.map((level): [number, number[]] => [
                     level.handleId,
-                    level.composedMatrix
+                    level.worldComposedMatrix
                 ])
             ),
             // The readback replaces the arrays wholesale, so a shallow copy snapshots it.
@@ -1221,6 +1302,15 @@ export class VirtualShadowMapView {
      */
     debugPageAlignment(worldX: number, worldY: number, worldZ: number): unknown {
         if (this.m_lastFrameData === null) return "no frame";
+        // Same frame convention as `renderPageDepthsForFrame`: the composed matrix is the
+        // band frame (applied to relative-to-eye vertices), so the probe point must be
+        // expressed in the render (relative-to-eye) frame in metres.
+        const viewInput = this.m_lastViewInput;
+        const primaryCm = {
+            X: (viewInput?.viewOrigin.X ?? 0) * 100,
+            Y: (viewInput?.viewOrigin.Y ?? 0) * 100,
+            Z: (viewInput?.viewOrigin.Z ?? 0) * 100
+        };
         const levels: Array<{
             handleId: number;
             mipLevel: number;
@@ -1239,9 +1329,9 @@ export class VirtualShadowMapView {
                 const preViewTranslationLow = decoded.PreViewTranslationLow;
                 const worldToView = new ThreeMatrix4().makeScale(100, 100, 100);
                 worldToView.setPosition(
-                    Math.fround(preViewTranslation.X + preViewTranslationLow.X),
-                    Math.fround(preViewTranslation.Y + preViewTranslationLow.Y),
-                    Math.fround(preViewTranslation.Z + preViewTranslationLow.Z)
+                    Math.fround(primaryCm.X + preViewTranslation.X + preViewTranslationLow.X),
+                    Math.fround(primaryCm.Y + preViewTranslation.Y + preViewTranslationLow.Y),
+                    Math.fround(primaryCm.Z + preViewTranslation.Z + preViewTranslationLow.Z)
                 );
                 const viewToClip = clipMatrixRowsFromShadowUv(
                     decoded.TranslatedWorldToShadowUVMatrix
@@ -1750,10 +1840,15 @@ export class VirtualShadowMapView {
         const worldToViewRotation = ueRowsFromThree(
             sourceView.cameraWorldMatrixInverse
         ).removeTranslation();
+        // UE's primary-view origin: the absolute camera world position. The flywave render
+        // camera is relative-to-eye (position 0), so the host hands in the geo camera's
+        // world position (`setPrimaryViewOrigin`); falling back to `camera.position` keeps
+        // test hosts (which render absolute-frame cameras at the scene origin) unchanged.
+        const primary = this.m_primaryViewOrigin;
         let viewOrigin: Vector = {
-            X: camera.position.x,
-            Y: camera.position.y,
-            Z: camera.position.z
+            X: primary?.X ?? camera.position.x,
+            Y: primary?.Y ?? camera.position.y,
+            Z: primary?.Z ?? camera.position.z
         };
         if (this.m_mutation === "metres-as-centimetres") {
             // The adapter multiplies by 100; pre-dividing cancels it, i.e. UE sees metres.
@@ -1779,6 +1874,54 @@ export class VirtualShadowMapView {
 
 function negateVector(value: Vector): Vector {
     return { X: -value.X, Y: -value.Y, Z: -value.Z };
+}
+
+/**
+ * Diagnostics: why {@link canSkipPageDepthRender} rejected this frame, or null when it
+ * accepted. `matrix:<handle>` names the first level whose world-anchored composed matrix
+ * moved; `sigDiff:<index>` names the first differing caster-signature slot (pairs are
+ * (object id, geometry id, 16 matrix elements), so slot 2 is the first matrix element).
+ */
+function explainSkipMiss(
+    levels: readonly IVirtualShadowMapPageDepthCacheLevel[],
+    lightDirection: Vector,
+    casterSignature: number[],
+    state: IVirtualShadowMapPageDepthCacheState
+): string | null {
+    if (
+        lightDirection.X !== state.lightDirection.X ||
+        lightDirection.Y !== state.lightDirection.Y ||
+        lightDirection.Z !== state.lightDirection.Z
+    ) {
+        return "light";
+    }
+    const previous = state.casterSignature;
+    if (previous.length !== casterSignature.length) return `sigLen:${previous.length}`;
+    for (let i = 0; i < casterSignature.length; ++i) {
+        if (previous[i] !== casterSignature[i]) {
+            return `sigDiff:${i}:prev=${previous[i]}:now=${casterSignature[i]}`;
+        }
+    }
+    for (const level of levels) {
+        const matrix = state.composedMatrices.get(level.handleId);
+        const current = level.worldComposedMatrix;
+        if (matrix === undefined) return `matrixUnknown:${level.handleId}`;
+        if (matrix.length !== current.length) return `matrixLen:${level.handleId}`;
+        for (let i = 0; i < current.length; ++i) {
+            const difference = matrix[i] - current[i];
+            if (
+                i >= 12
+                    ? Math.abs(difference) > VSM_WORLD_TRANSLATION_EPSILON
+                    : difference !== 0
+            ) {
+                return `matrix:${level.handleId}:e${i}:prev=${matrix[i]}:now=${current[i]}`;
+            }
+        }
+        if (!allocationCoveredByState(level.allocatedPages, state.allocations.get(level.handleId))) {
+            return `alloc:${level.handleId}`;
+        }
+    }
+    return null;
 }
 
 /** Exact 16-element world-matrix compare (request-frame trust gate). */

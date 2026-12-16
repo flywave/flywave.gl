@@ -307,27 +307,13 @@ describe("HLOD rendering semantics against UE 5.8.4", () => {
             assert.throws(() => parseHlodManifest(data), HlodManifestError, /strictly/);
         });
 
-        const outsideCases = [
-            { name: "+X", anchor: [1000, 200, 0] as [number, number, number] },
-            { name: "-Y", anchor: [100, -500, 0] as [number, number, number] },
-            { name: "+Z", anchor: [100, 200, 500] as [number, number, number] }
-        ] as const;
-
-        for (const row of outsideCases) {
-            it(`rejects a child tile whose bounds fall outside its parent (${row.name})`, () => {
-                const data = validTwoLevelData();
-                (data.tiles as Array<Record<string, unknown>>)[1].anchor = [...row.anchor];
-                assert.throws(
-                    () => parseHlodManifest(data),
-                    HlodManifestError,
-                    /outside its parent tile/
-                );
-            });
-        }
-
-        it("accepts a child tile touching the parent bounds exactly", () => {
+        it("accepts child bounds that slightly exceed the parent box", () => {
+            // Real generated manifests do this (the C++ builder assembles the
+            // parent box from child transforms). UE never requires containment;
+            // each node tests its own bounds, so this must not fail to load.
             const data = validTwoLevelData();
-            (data.tiles as Array<Record<string, unknown>>)[1].anchor = [300, 200, 0];
+            const child = (data.tiles as Array<Record<string, unknown>>)[1];
+            child.bounds = { min: [-100, -100, 0], max: [100, 100, 14.75] };
             assert.doesNotThrow(() => parseHlodManifest(data));
         });
     });

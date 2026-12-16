@@ -623,32 +623,11 @@ function parseTiles(
         }
     });
 
-    // A finer tile must live inside its coarse parent's world box. Levels are
-    // nested grids; a child outside its parent would be unreachable from the
-    // coarse cell's coverage and leave a hole in the distance hand-over. Checked
-    // after reference validation so a broken parent link reports the reference
-    // rather than the resulting geometry.
-    const worldBounds = new Map(tiles.map(tile => [tile.id, tileWorldBounds(tile)] as const));
-    tiles.forEach((tile, index) => {
-        if (tile.parentId === null) {
-            return;
-        }
-        const child = worldBounds.get(tile.id)!;
-        const parent = worldBounds.get(tile.parentId)!;
-        for (let axis = 0; axis < 3; axis++) {
-            if (
-                child.min[axis] < parent.min[axis] - BOUNDS_EPSILON ||
-                child.max[axis] > parent.max[axis] + BOUNDS_EPSILON
-            ) {
-                fail(
-                    `tiles[${index}].bounds`,
-                    `tile "${tile.id}" bounds fall outside its parent tile "${tile.parentId}" ` +
-                        `on axis ${"xyz"[axis]}`,
-                    source
-                );
-            }
-        }
-    });
+    // Note: finer tile bounds are NOT required to sit inside their parent's
+    // box. UE tests each HLOD node against its own bounds, and the generator's
+    // parent boxes are assembled from child transforms with rounding; real
+    // manifests can exceed the parent by a fraction of a metre. Rejecting that
+    // would make valid assets fail to load.
 
     return tiles;
 }
@@ -722,26 +701,6 @@ export function resolveHlodAssetUrl(baseUrl: string | undefined, asset: string):
         const slashIndex = pathOnly.lastIndexOf("/");
         return slashIndex >= 0 ? `${pathOnly.slice(0, slashIndex + 1)}${asset}` : asset;
     }
-}
-
-/** Tolerance for comparing authored tile boxes that are meant to touch exactly. */
-const BOUNDS_EPSILON = 1e-6;
-
-/** World AABB of one tile: `anchor + bounds`, identity rotation. */
-function tileWorldBounds(tile: HlodTileManifest): HlodTileBounds {
-    const { anchor, bounds } = tile;
-    return {
-        min: [
-            anchor[0] + bounds.min[0],
-            anchor[1] + bounds.min[1],
-            anchor[2] + bounds.min[2]
-        ],
-        max: [
-            anchor[0] + bounds.max[0],
-            anchor[1] + bounds.max[1],
-            anchor[2] + bounds.max[2]
-        ]
-    };
 }
 
 function describe(value: unknown): string {

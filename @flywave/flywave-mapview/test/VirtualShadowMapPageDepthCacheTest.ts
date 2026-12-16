@@ -57,12 +57,14 @@ function makeLevels(
             handleId: LEVEL_A,
             mipLevel: 0,
             composedMatrix: overrides[LEVEL_A]?.matrix ?? MATRIX_A,
+            worldComposedMatrix: overrides[LEVEL_A]?.matrix ?? MATRIX_A,
             allocatedPages: overrides[LEVEL_A]?.pages ?? PAGES_A
         },
         {
             handleId: LEVEL_B,
             mipLevel: 1,
             composedMatrix: overrides[LEVEL_B]?.matrix ?? MATRIX_B,
+            worldComposedMatrix: overrides[LEVEL_B]?.matrix ?? MATRIX_B,
             allocatedPages: overrides[LEVEL_B]?.pages ?? PAGES_B
         }
     ];
@@ -91,10 +93,16 @@ describe("VSM page depth cache predicate", () => {
         const changed = [...MATRIX_A];
         changed[5] += 1e-9;
         const overridden = makeLevels();
-        overridden[0] = { ...overridden[0], composedMatrix: changed };
+        overridden[0] = { ...overridden[0], worldComposedMatrix: changed };
         assert.isFalse(canSkipPageDepthRender(overridden, LIGHT, SIGNATURE, makeState()));
         const unknown: IVirtualShadowMapPageDepthCacheLevel[] = [
-            { handleId: 9999, mipLevel: 0, composedMatrix: MATRIX_A, allocatedPages: [] }
+            {
+                handleId: 9999,
+                mipLevel: 0,
+                composedMatrix: MATRIX_A,
+                worldComposedMatrix: MATRIX_A,
+                allocatedPages: []
+            }
         ];
         assert.isFalse(canSkipPageDepthRender(unknown, LIGHT, SIGNATURE, makeState()));
     });
@@ -186,5 +194,26 @@ describe("VSM page depth cache predicate", () => {
         meshA.geometry = new BoxGeometry(2, 1, 1);
         const swappedGeometry = buildCasterSignature(collectShadowCasters(scene, camera));
         assert.notDeepEqual(swappedGeometry, moved);
+    });
+
+    it("caster signature: a relative-to-eye camera translation cancels out", () => {
+        const scene = new Scene();
+        const meshA = new Mesh(new BoxGeometry(1, 1, 1));
+        meshA.castShadow = true;
+        meshA.position.set(1, 2, 3);
+        meshA.updateMatrixWorld(true);
+        scene.add(meshA);
+        const camera = new PerspectiveCamera();
+        const baseline = buildCasterSignature(collectShadowCasters(scene, camera));
+        // The flywave RTE shift bakes `anchor - camera` into matrixWorld; adding the camera
+        // translation back must reproduce the world-anchored signature bit-for-bit.
+        const t = { x: 4800.5, y: -1200.25, z: 800.125 };
+        meshA.position.set(1 - t.x, 2 - t.y, 3 - t.z);
+        meshA.updateMatrixWorld(true);
+        const shifted = buildCasterSignature(collectShadowCasters(scene, camera), t);
+        assert.deepEqual(shifted, baseline);
+        // Without the compensation the raw RTE translation is visible (old behaviour).
+        const uncompensated = buildCasterSignature(collectShadowCasters(scene, camera));
+        assert.notDeepEqual(uncompensated, baseline);
     });
 });
