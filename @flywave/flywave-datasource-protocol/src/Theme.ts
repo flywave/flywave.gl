@@ -1640,10 +1640,29 @@ export interface EquirectangularEnvironmentMapDefinition {
 export interface NaniteThemeConfig {
     /**
      * 屏幕误差目标（像素）= UE r.Nanite.MaxPixelsPerEdge：调大可显著降低绘制三角形数。
+     * 语义是**场景 pass 像素**：主视图由时域上采样重建时，实际目标 = 本值 ×
+     * {@link NaniteThemeConfig.viewMeshLodBias} 推导的乘子（UE
+     * r.Nanite.ViewMeshLODBias），使显示空间的误差与渲染比例无关。
      *
      * @default 1
      */
     errorTargetPx?: number;
+
+    /**
+     * UE `r.Nanite.ViewMeshLODBias`：时域上采样主视图（`postEffects.antialiasing =
+     * "fsr"` 且场景 pass 低于显示分辨率）的误差目标补偿。乘子 =
+     * `1 / min(输出宽/场景pass宽 × 2^-offset, 2^-min)`（DeferredShadingRenderer.cpp:1636-1647）。
+     * 空间上采样的抗锯齿模式（smaa/none）不补偿；阴影视图有自己的
+     * {@link NaniteThemeConfig.shadowLodBias}，不受本组影响。省略字段 = UE 默认。
+     */
+    viewMeshLodBias?: {
+        /** r.Nanite.ViewMeshLODBias.Enable。@default true */
+        enable?: boolean;
+        /** r.Nanite.ViewMeshLODBias.Offset：>0 变粗、<0 变细。@default 0 */
+        offset?: number;
+        /** r.Nanite.ViewMeshLODBias.Min：LODScaleFactor 的上限（-2 = 最多 4）。@default -2 */
+        min?: number;
+    };
 
     /**
      * 光栅化路径：`"hardware"`（默认，硬件段直画场景）或 `"software"`

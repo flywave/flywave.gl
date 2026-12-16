@@ -107,6 +107,12 @@ import {
     type PostHzbSource
 } from "./NaniteCutPipeline";
 import { NANITE_CULLING_FLAG, VISIBLE_CLUSTER_DWORDS } from "./NaniteVisibleCluster";
+import {
+    NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS,
+    resolveMaxPixelsPerEdgeMultiplier,
+    type NaniteViewMeshLodBias
+} from "./NaniteViewMeshLodBias";
+import { resolveNaniteViewSize } from "./NaniteViewSize";
 import type {
     NaniteInstanceWpo,
     NaniteWpoBinding,
@@ -132,7 +138,7 @@ import { deviceSupportsAtomicVec2U } from "./NaniteAtomicFeature";
 import { createNaniteMaterials } from "./NaniteMaterialFactory";
 import type { NaniteAsset } from "./NaniteLoader";
 import type { NaniteMesh } from "./NaniteMesh";
-import type { NaniteFrameState, NaniteRenderBackend } from "./NaniteSystem";
+import type { NaniteFrameState, NaniteRenderBackend, NaniteVelocityProvider } from "./NaniteSystem";
 import {
     compileSpeedTreeWind,
     compileWindSway,
@@ -384,12 +390,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
     m_fusedOverride: boolean | null = null;
     private m_rasters = new WeakMap<GpuCutPipeline, NaniteSoftwareRaster>();
     private readonly m_rasterList: NaniteSoftwareRaster[] = [];
+    /** 速度 MRT 提供者（见 {@link NaniteVelocityProvider}）：转发给每个软光栅 */
+    private m_velocityProvider: NaniteVelocityProvider | null = null;
     private readonly m_pipelineIds = new Map<GpuCutPipeline, number>();
     private readonly m_vertexStorage = new WeakMap<NaniteAsset, NaniteVertexStorage>();
     private readonly m_resolveMaterials = new WeakMap<NaniteAsset, NaniteResolveMaterial[]>();
     private m_active = new Set<NaniteMesh>();
     private m_errorTargetPx = 1;
     private m_occlusion: OcclusionSource | null = null;
+    /** 本帧的绘制缓冲尺寸：可见性缓冲（光栅上下文）按它分配 */
+    private readonly m_drawingBuffer = new Vector2();
+    /** 本帧的 Nanite 视图尺寸（场景 pass 的像素网格）：割集 / 软光栅 / resolve 共用 */
     private readonly m_viewport = new Vector2();
     /** 跨 asset 共享的视口级割资源（HZB 金字塔等，见 NaniteSharedCutResources） */
     private readonly m_sharedCut = new NaniteSharedCutResources();
@@ -411,6 +422,26 @@ export class NaniteRenderer implements NaniteRenderBackend {
     set shadowLodBias(value: number) {
         this.m_shadowLodBias = Number.isFinite(value) ? value : 1;
     }
+    /**
+     * r.Nanite.ViewMeshLODBias（UE 默认 enable=1 / offset=0 / min=-2）：时域上采样的
+     * 主视图把屏幕误差目标乘 {@link resolveMaxPixelsPerEdgeMultiplier}。只作用于主视图——
+     * 阴影视图有自己的 2^-NaniteLODBias（见上方 m_shadowLodBias），不参与本补偿。
+     */
+    private m_viewMeshLodBias: NaniteViewMeshLodBias = { ...NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS };
+    get viewMeshLodBias(): NaniteViewMeshLodBias {
+        return this.m_viewMeshLodBias;
+    }
+    /** 全量赋值（主题 partial 由 MapView 合并）；主视图下一帧的割指纹自动失效，无需强制重割 */
+    set viewMeshLodBias(value: Readonly<NaniteViewMeshLodBias>) {
+        const defaults = NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS;
+        this.m_viewMeshLodBias = {
+            enable: value.enable === true,
+            offset: Number.isFinite(value.offset) ? value.offset : defaults.offset,
+            min: Number.isFinite(value.min) ? value.min : defaults.min
+        };
+    }
+    /** 本帧主视图的 MaxPixelsPerEdge 乘子（1 = 不补偿）；update() 开头按本帧两个网格重算 */
+    private m_mainViewMppe = 1;
     /**
      * 阴影视图共享的视口级割资源（同址模式）：UE 每个阴影图集一座 PrevAtlasHZB（PrevAtlasHZBs[AtlasIndex]）
      * = 该图集上一帧 Nanite 深度的金字塔；本仓每个级联相机一槽，帧中 HZB 与它同址（见 NaniteSharedCutResources）
@@ -758,6 +789,20 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_occlusion = source;
     }
 
+    /**
+     * 速度 MRT 的逐像素提供者（`MapView.updateNaniteInstances` 每帧注入）。
+     * 只作用于软光栅 resolve 材质（全屏三角形的着色位置是常数深度平面，不能当速度用）；
+     * 硬件批处理段的速度本来就是真实顶点世界点，不接。阴影视图没有 velocity MRT，
+     * `m_shadowRasterList` 同样不接。
+     */
+    setVelocityProvider(provider: NaniteVelocityProvider | null): void {
+        if (this.m_velocityProvider === provider) return;
+        this.m_velocityProvider = provider;
+        for (const raster of this.m_rasterList) {
+            raster.setVelocityProvider(provider);
+        }
+    }
+
     /** Per-frame instance statistics (observability: HUD / diagnostics). */
     readonly stats = {
         /** Instances collected from the scene graph this frame. */
@@ -765,16 +810,44 @@ export class NaniteRenderer implements NaniteRenderBackend {
         /** Instances that passed the CPU frustum test. */
         visible: 0,
         /** Instances submitted to a GPU cut pipeline (bounded by the pipeline pool). */
-        submitted: 0
+        submitted: 0,
+        /** 本帧主视图的 MaxPixelsPerEdge 乘子（r.Nanite.ViewMeshLODBias；1 = 无补偿） */
+        mainViewMaxPixelsPerEdgeMultiplier: 1,
+        /** 本帧主视图实际使用的屏幕误差目标（像素）= errorTargetPx × 上一项 */
+        mainViewErrorTargetPx: 1
     };
 
     update(instances: NaniteMesh[], frame: NaniteFrameState): void {
         this.releaseRemoved(instances);
 
         const renderer = frame.renderer as unknown as ComputeRenderer & RendererWithBufferSize;
-        renderer.getDrawingBufferSize(this.m_viewport);
-        const viewportHeight = Math.max(this.m_viewport.y, 1);
-        const viewportWidth = Math.max(this.m_viewport.x, 1);
+        // Nanite 视图 = 场景 pass 的像素网格（UE FPackedView.ViewSizeAndInvSize，割集的
+        // LOD 比例由它推导）：FSR 把场景 pass 降到显示分辨率以下时，割集 / 软光栅 /
+        // resolve 必须一起跟过去，否则 resolve 按渲染目标像素索引只会读到可见性缓冲的
+        // 左上角。可见性缓冲仍按绘制缓冲分配（UE 的 RasterContextSize，视图是其子矩形），
+        // 动态分辨率改比例时不必重建。
+        renderer.getDrawingBufferSize(this.m_drawingBuffer);
+        const viewSize = resolveNaniteViewSize(
+            this.m_drawingBuffer.x,
+            this.m_drawingBuffer.y,
+            frame.scenePassSize
+        );
+        this.m_viewport.set(viewSize.width, viewSize.height);
+        // r.Nanite.ViewMeshLODBias（DeferredShadingRenderer.cpp:1636-1647）：时域上采样的
+        // 主视图把误差目标乘 1/LODScaleFactor。比例的两个网格都用本帧实际值：视图是
+        // resolveNaniteViewSize 裁决后的那个（与 k 同源），输出网格 = 绘制缓冲。目标一变
+        // 割指纹自动失效（NaniteCutPipeline.prepareViews mix(errorTargetPx)），动态分辨率
+        // 变档时随之重割。
+        this.m_mainViewMppe = resolveMaxPixelsPerEdgeMultiplier(
+            frame.temporalUpscale === true,
+            this.m_drawingBuffer,
+            viewSize,
+            this.m_viewMeshLodBias
+        );
+        this.stats.mainViewMaxPixelsPerEdgeMultiplier = this.m_mainViewMppe;
+        this.stats.mainViewErrorTargetPx = this.m_errorTargetPx * this.m_mainViewMppe;
+        const viewportHeight = viewSize.height;
+        const viewportWidth = viewSize.width;
         const camera = frame.camera;
         // 阴影视图（UE 每个阴影视图各自剔除）在本帧场景渲染前钩子里取用：全部实例、主相机、场景
         this.m_instances = instances;
@@ -838,8 +911,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
             ? this.ensureVisibilityBuffer(
                   frame.renderer,
                   this.m_capabilities.visibilityWrite,
-                  this.m_viewport.x,
-                  this.m_viewport.y
+                  this.m_drawingBuffer.x,
+                  this.m_drawingBuffer.y
               )
             : null;
         // resolve 全屏三角形先整体隐藏，本帧有提交的 pipeline 再显示
@@ -915,7 +988,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 }
                 const models = batch.meshes.map(mesh => mesh.matrixWorld);
                 pipeline.loadedPages = asset.loadedPages;
-                pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
+                pipeline.setParams(this.mainViewErrorTargetPx(), this.m_hwEdgePx);
                 // 硬件模式 = UE NANITE_RENDER_FLAG_FORCE_HW_RASTER：全部簇走硬件光栅
                 pipeline.setForceHardwareRaster(!software);
                 renderablesDeclare(pipeline, renderer);
@@ -929,7 +1002,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
                     viewportHeight,
                     viewportWidth,
                     this.m_occlusion,
-                    batch.meshes.map(mesh => this.instanceWpo(mesh))
+                    batch.meshes.map(mesh => this.instanceWpo(mesh)),
+                    // UE FPackedViewParams::RasterContextSize = 绘制缓冲：视图（场景 pass）是它的
+                    // 子矩形，HZB 容量按它分配，视图尺寸随 FSR 变化时只改表不重建。
+                    { width: this.m_drawingBuffer.x, height: this.m_drawingBuffer.y }
                 );
                 this.m_pending.push({ asset, pipeline, batch, prepared });
                 this.m_pipelineMeshes.set(pipeline, batch.meshes);
@@ -1016,13 +1092,78 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.freeSlot(mesh.asset, renderables.slot);
     }
 
+    /**
+     * Empty-scene freeze (`NaniteSystem` calls this once when the last instance
+     * leaves the scene). `update()` is the only place that hides the resolve
+     * meshes / segment roots / shadow depth mesh, and an empty instance list
+     * used to skip it entirely — the full-screen `nanite-resolve-*` meshes then
+     * kept drawing the last visibility buffer (a frozen forest). Hides every
+     * Nanite-owned object and drops the instance state; the scene hook is
+     * detached too, so shadow passes do no Nanite work while the scene is empty.
+     * The next `update()` re-hooks and re-shows what its frame needs.
+     */
+    deactivate(): void {
+        for (const raster of this.m_rasterList) {
+            for (const mesh of raster.resolveMeshes) {
+                mesh.visible = false;
+            }
+        }
+        // 主遍 / 后遍 / 阴影视图的批处理段（含硬件路由段）全在段根下，逐根隐藏
+        // （段是共享对象，不能摘除；update 会按本帧提交重新点亮）。
+        for (const entry of this.m_segmentRegistry) {
+            entry.group.root.visible = false;
+        }
+        if (this.m_shadowDepthMesh) {
+            this.m_shadowDepthMesh.visible = false;
+        }
+        // 旧实例表若留着，空场景里的阴影 pass 会拿它重新点亮段。
+        this.m_instances = [];
+        this.m_mainCamera = null;
+        this.m_pending.length = 0;
+        this.m_frameRasters.length = 0;
+        this.m_mainPending = 0;
+        // update() is what normally rewrites the per-frame counters; without it
+        // they would keep reporting the last frame's instances forever.
+        this.stats.instances = 0;
+        this.stats.visible = 0;
+        this.stats.submitted = 0;
+        this.shadowStats.views = 0;
+        this.shadowStats.instances = 0;
+        this.unhookScene();
+    }
+
     dispose(): void {
         this.unhookScene();
         this.m_shadowDepthMesh?.removeFromParent();
-        // 段根归渲染器所有：销毁时整棵摘除（缓存里的 BatchedSegments.parent 指向它）
+        // resolve 全屏网格挂在帧场景根（不是段根）：单独摘除，否则 dispose 之后
+        // 仍在场景里画最后一张可见性缓冲。
+        for (const raster of this.m_rasterList) {
+            for (const mesh of raster.resolveMeshes) {
+                mesh.removeFromParent();
+            }
+        }
+        this.m_rasterList.length = 0;
+        this.m_rasters = new WeakMap();
+        for (const raster of this.m_shadowRasterList) {
+            for (const mesh of raster.resolveMeshes) {
+                mesh.removeFromParent();
+            }
+        }
+        this.m_shadowRasterList.length = 0;
+        this.m_shadowRasters = new WeakMap();
+        // 段根归渲染器所有：销毁时整棵摘除（缓存里的 BatchedSegments.parent 指向它）。
+        // 登记表里可能还有已从段根摘下的旧段（阴影池重建），逐个确认不在场景中。
         this.m_renderRoot?.removeFromParent();
         this.m_renderRoot = null;
         this.m_renderRootScene = null;
+        for (const entry of this.m_segmentRegistry) {
+            entry.group.root.removeFromParent();
+        }
+        this.m_segmentRegistry.length = 0;
+        this.m_batchedAssets.length = 0;
+        this.m_postSegmentList.length = 0;
+        this.m_shadowSegmentList.length = 0;
+        this.m_shadowPostSegmentList.length = 0;
         for (const mesh of this.m_active) {
             this.release(mesh);
         }
@@ -1050,7 +1191,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
             return null;
         }
         const pipeline = this.getPipeline(asset, Math.floor(slot / this.m_maxInstances));
-        pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
+        pipeline.setParams(this.mainViewErrorTargetPx(), this.m_hwEdgePx);
         const renderables: InstanceRenderables = { pipeline, slot };
         this.m_renderables.set(mesh, renderables);
         return renderables;
@@ -1084,7 +1225,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
         const vertex = this.getVertexStorage(asset);
         const pipeline = this.getPipeline(asset, chunk);
-        pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
+        pipeline.setParams(this.mainViewErrorTargetPx(), this.m_hwEdgePx);
         renderablesDeclare(pipeline, renderer);
         const created = this.buildSegments(
             asset,
@@ -1545,7 +1686,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
         while (pool.length <= chunk) {
             const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_sharedCut);
-            pipeline.setParams(this.m_errorTargetPx, this.m_hwEdgePx);
+            pipeline.setParams(this.mainViewErrorTargetPx(), this.m_hwEdgePx);
             pool.push(pipeline);
         }
         return pool[chunk];
@@ -1798,7 +1939,13 @@ export class NaniteRenderer implements NaniteRenderBackend {
                         hzbOrtho: state?.ortho ?? false
                     });
                 }
-                const cut = pipeline.prepareViews(compute, inputs, width, height);
+                // 合并阴影视图：视图矩形 = 整张阴影图，raster 上下文同尺寸（UE 阴影视图的
+                // FPackedView 覆盖整个阴影图 → RasterContextSize == ViewRect 尺寸；阴影槽容量恒等于
+                // 活动尺寸，跨级联尺寸不同也是各自的槽，不会互相顶掉）
+                const cut = pipeline.prepareViews(compute, inputs, width, height, {
+                    width,
+                    height
+                });
                 chunks.push({
                     asset,
                     pipeline,
@@ -1955,6 +2102,15 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.m_shadowShared.dispatchHzb(compute);
         }
         this.shadowStats.views++;
+    }
+
+    /**
+     * 主视图的屏幕误差目标（场景 pass 像素）= r.Nanite.MaxPixelsPerEdge × ViewMeshLODBias
+     * 乘子（UE DeferredShadingRenderer.cpp:1647 的 MaxPixelsPerEdgeMultipler）。阴影视图
+     * 不用它——见 {@link shadowErrorTargetPx}。
+     */
+    private mainViewErrorTargetPx(): number {
+        return this.m_errorTargetPx * this.m_mainViewMppe;
     }
 
     /** 阴影视图的目标屏幕误差 = 主视图目标 × 2^r.Shadow.NaniteLODBias（见 m_shadowLodBias） */
@@ -2217,7 +2373,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                         height,
                         width,
                         OCCLUSION_FROM_ACTIVE_SLOT,
-                        list.map(mesh => this.instanceWpo(mesh))
+                        list.map(mesh => this.instanceWpo(mesh)),
+                        // 阴影视图覆盖整张阴影图：raster 上下文 = 阴影图尺寸
+                        { width, height }
                     )
                 });
             }
@@ -2791,6 +2949,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         );
         this.m_rasters.set(pipeline, raster);
         this.m_rasterList.push(raster);
+        raster.setVelocityProvider(this.m_velocityProvider);
         return raster;
     }
 

@@ -14,6 +14,7 @@ import { NaniteLoader, type NaniteAsset } from "../composing/nanite/NaniteLoader
 import { NaniteMesh } from "../composing/nanite/NaniteMesh";
 import type { NaniteSystem } from "../composing/nanite/NaniteSystem";
 import type { HlodLevelType } from "./HlodManifest";
+import { applyHlodShadowFlags } from "./HlodShadowFlags";
 import { createScreenDoorFade, type ScreenDoorFade } from "./screenDoorFade";
 
 /** A manifest tile resolved to a URL, ready for a proxy factory. */
@@ -319,6 +320,7 @@ class NaniteInstancedHlodProxy implements HlodProxy {
         meshes: readonly NaniteMesh[],
         loader: NaniteLoader
     ) {
+        applyHlodShadowFlags(object);
         this.object = object;
         this.m_assets = assets;
         this.m_meshes = meshes;
@@ -389,6 +391,7 @@ class GlbHlodProxy implements HlodProxy {
 
     constructor(scene: Object3D) {
         this.object.name = "hlod-glb";
+        applyHlodShadowFlags(scene);
         this.object.add(scene);
         this.collect(scene);
         this.applyFade();
@@ -502,6 +505,7 @@ class NaniteHlodProxy implements HlodProxy {
     private m_disposed = false;
 
     constructor(mesh: NaniteMesh, loader: NaniteLoader, system?: () => NaniteSystem | undefined) {
+        applyHlodShadowFlags(mesh);
         this.m_mesh = mesh;
         this.object = mesh;
         this.m_loader = loader;

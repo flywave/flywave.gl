@@ -26,6 +26,7 @@ import {
     agxPunchyToneMapping,
     cloudRender,
     convertToTexture,
+    overCloudOverlay,
     renderTarget as renderTargetRTT,
     depthToViewZ,
     dithering,
@@ -59,6 +60,7 @@ import {
     pass,
     positionLocal,
     positionView,
+    rtt,
     screenUV,
     select,
     sub,
@@ -66,7 +68,8 @@ import {
     uniform,
     vec2,
     vec3,
-    vec4
+    vec4,
+    viewportUV
 } from "three/tsl";
 import {
     type Renderer,
@@ -77,6 +80,7 @@ import {
     RenderPipeline
 } from "three/webgpu";
 
+import type { VsmDepthPrepass } from "../vsm/VsmDepthPrepass";
 import { bloom } from "./effects/bloom";
 import {
     AutoExposureAdapter,
@@ -415,6 +419,51 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     /**
+     * NDC velocity (current − previous) for an ARBITRARY RTE world position,
+     * evaluated wherever the caller builds it. Fullscreen resolve materials
+     * need it per FRAGMENT, so — unlike `ensureCameraVelocity`, which varies
+     * the clip pair for ordinary meshes — the result must NOT be wrapped in
+     * `.toVertexStage()`.
+     *
+     * Same inputs as the scene-pass velocity MRT: the unjittered
+     * current/previous view-projection pair plus the camera delta that turns
+     * this frame's RTE point into last frame's RTE point (`p_prev = p + ΔC`).
+     *
+     * The Nanite software-raster resolve material is the consumer
+     * (`NaniteSoftwareRaster.buildResolveMeshes`): its `positionNode` is a
+     * constant-depth shading plane (z0) and using that point for velocity
+     * scales the translation term by `z_pixel / z0` (measured 4.1x at 108 m,
+     * 19x at 499 m). Its per-pixel world point already exists for the shadow
+     * lookup; feed that one instead. UE does the same: Nanite velocity is
+     * reconstructed per pixel from SvPosition + depth
+     * (`NaniteVertexDeformation.ush:348`, `NaniteDepthExport.usf:185`).
+     *
+     * @param worldPos - RTE world position node (vec3)
+     */
+    buildPerPixelVelocityNode(worldPos: any): any {
+        const v = this.m_cameraVelocity;
+        if (v == null) {
+            // No temporal consumer: the scene pass carries no velocity attachment,
+            // so callers must NOT install a velocity-only material MRT (a
+            // material-level MRT replaces the fragment output when the pass has
+            // no renderer MRT at all). Report "no override".
+            return null;
+        }
+        // Both clips come from the SAME unjittered pair. Do not substitute a
+        // clip position interpolated in the material: those carry the pass's
+        // jitter (measured 2.4e-4 NDC at 8 px/frame) and the producer must emit
+        // the jitter-free delta, exactly like UE's Calculate3DVelocity, which
+        // subtracts both frames' TemporalAAJitter (VelocityCommon.ush:11-12).
+        /* eslint-disable @typescript-eslint/no-unsafe-argument -- TSL node graph:
+           the node inputs are untyped in this @ts-nocheck file. */
+        const currentClip = v.current.mul(vec4(worldPos, 1.0));
+        const previousWorld = vec4(worldPos.xyz.add(this.m_velocityTranslation), 1.0);
+        const previousClip = v.previous.mul(previousWorld);
+        return sub(currentClip.xyz.div(currentClip.w), previousClip.xyz.div(previousClip.w));
+        /* eslint-enable @typescript-eslint/no-unsafe-argument */
+    }
+
+    /**
      * Advance the camera-velocity uniform pair once per rendered frame. Must
      * run BEFORE the pipeline renders (the camera projection is still
      * unjittered at that point — the TAA applies its jitter later, inside the
@@ -522,7 +571,59 @@ export class ViewRenderManager implements IViewRenderManager {
         if (fraction !== this.m_dynamicResolutionScale) {
             this.m_dynamicResolutionScale = fraction;
             pass.setResolutionScale(fraction);
+            // The aerial RTT shares the scene pass's pixel grid; both sides
+            // size as floor(drawingBufferSize * scale), so they must move
+            // together or the FSR input would see a resized color texture.
+            if (this.m_aerialInputRtt != null) {
+                this.m_aerialInputRtt.setResolutionScale(fraction);
+            }
         }
+    }
+
+    /**
+     * Decides the scene pass resolution for the frame in progress: hands the
+     * heuristic the GPU cost of the frames already rendered and moves the pass
+     * to the fraction it chose. Idempotent within a frame. The host calls it
+     * before anything that must share the scene pass's pixel grid (the Nanite
+     * view, see `getScenePassSize`); `render` calls it again right before the
+     * pipeline renders, which is a no-op when the host already did.
+     */
+    prepareScenePassResolution(): void {
+        if (this.m_scenePassResolutionPrepared) {
+            return;
+        }
+        this.m_scenePassResolutionPrepared = true;
+        // GPU frame-cost probe (render + FSR compute): runs for the whole FSR
+        // lifetime so the readout has a number with dynamic resolution off,
+        // and so the heuristic starts from a warmed window when it is on.
+        if (this.config.antialiasing === "fsr" && this.gpuTimingAvailable()) {
+            this.pollGpuFrameCost();
+        }
+        this.updateDynamicResolution();
+    }
+
+    /**
+     * Pixel size of the scene pass render target for the frame in progress:
+     * floor(drawing buffer × the pass's resolution scale), the rounding of
+     * three's `PassNode.setSize`. Consumers that address the scene pass in
+     * texels — the Nanite view (UE `FPackedView.ViewSizeAndInvSize`) — must
+     * use this size, never the drawing buffer: with FSR the two differ. Call
+     * `prepareScenePassResolution` first, or the size is the previous frame's
+     * while the heuristic is moving the fraction.
+     */
+    getScenePassSize(target: THREE.Vector2): THREE.Vector2 {
+        this.renderer.getDrawingBufferSize(target);
+        // Same scale the pass was built with and last moved to (buildNodeGraph
+        // / updateDynamicResolution).
+        let scale = 1;
+        if (this.passNode != null && this.config.antialiasing === "fsr") {
+            scale = this.fsrDynamicResolutionEnabled()
+                ? this.m_dynamicResolutionScale
+                : 1 / this.clampFsrRatio(this.config.fsr.ratio);
+        }
+        target.x = Math.max(1, Math.floor(target.x * scale));
+        target.y = Math.max(1, Math.floor(target.y * scale));
+        return target;
     }
 
     /**
@@ -683,6 +784,20 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     /**
+     * UE `EPrimaryScreenPercentageMethod::TemporalUpscale`: the primary view is
+     * reconstructed from a lower-resolution scene pass by a temporal upscaler
+     * (`fsrTemporalUpscale` — the only one here, and the only mode that scales
+     * the scene pass, see `getScenePassSize`). At ratio 1 the two grids match
+     * and the Nanite LOD-bias multiplier is exactly 1, so reporting "fsr" is
+     * correct even at native resolution. Spatial-only modes (smaa / none) do
+     * not compensate; `taa` keeps the pass at display resolution, which equals
+     * UE's "TemporalUpscale at 100%" where the factor is 1 as well.
+     */
+    get isTemporalUpscaling(): boolean {
+        return this.config.antialiasing === "fsr";
+    }
+
+    /**
      * Rewrite the fog-light uniform slots from the {@link fogLights} set.
      * Scene frame is the geo world frame translated by the camera's world
      * position (same convention as `MapAnchors.update`), but the fog shader
@@ -806,9 +921,24 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     private aerialNode?: AerialPerspectiveNode;
+    /**
+     * Aerial-perspective RTT at the scene-pass resolution, used as the FSR
+     * color input when both are enabled: it must render after the scene pass
+     * and before the FSR dispatch, once per frame (see the FSR block).
+     */
+    private m_aerialInputRtt?: any;
+    /** The scene pass's resolution scale of the current build (dynamic res or 1/ratio). */
+    private m_scenePassScale = 1;
     private heightFogNode?: ReturnType<typeof heightFog>;
     private localFogVolumesNode?: ReturnType<typeof localFogVolumes>;
     private m_cloudNode?: CloudRenderNode;
+    /**
+     * Samples the cloud overlay for the composite after the temporal upscaler
+     * (see `buildNodeGraph`). The cloud node ping-pongs its output buffers, so
+     * the node stays in the graph and only its texture is reassigned on every
+     * swap (`onTexturesSwapped`).
+     */
+    private m_cloudOverlayNode?: any;
     private readonly pendingCloudConfig?: Record<string, unknown>;
     /**
      * Called once the cloud render node finishes its async texture load and is
@@ -846,6 +976,12 @@ export class ViewRenderManager implements IViewRenderManager {
      */
     m_fsrNode?: import("./effects/fsr/FsrTemporalUpscaleNode").FsrTemporalUpscaleNode;
     /**
+     * Optional VSM main-view depth pre-pass (T2a). Installed by
+     * `MapRenderingManager.setVirtualShadowMapDepthPrepass`; when undefined the
+     * per-frame call below is a no-op (default off = zero behavior change).
+     */
+    vsmDepthPrepass?: VsmDepthPrepass;
+    /**
      * UE's dynamic resolution heuristic (r.DynamicRes.*). Persistent across
      * graph rebuilds like the velocity uniforms: its frame-time history must
      * span rebuilds, or every rebuild would restart it at full resolution.
@@ -853,6 +989,8 @@ export class ViewRenderManager implements IViewRenderManager {
     private readonly m_dynamicResolution = new DynamicResolutionHeuristic();
     /** The scene-pass resolution scale the heuristic last applied. */
     private m_dynamicResolutionScale = 1;
+    /** The frame in progress already had its scene pass resolution decided. */
+    private m_scenePassResolutionPrepared = false;
     /**
      * GPU frame-cost probe for the heuristic (UE's
      * `TotalFrameGPUBusyTimeMs`). WebGPU timestamp queries time every render
@@ -1391,6 +1529,7 @@ export class ViewRenderManager implements IViewRenderManager {
             const scale = this.fsrDynamicResolutionEnabled()
                 ? this.m_dynamicResolutionScale
                 : 1 / this.clampFsrRatio(this.config.fsr.ratio);
+            this.m_scenePassScale = scale;
             this.passNode.setResolutionScale(scale);
         }
 
@@ -1434,6 +1573,21 @@ export class ViewRenderManager implements IViewRenderManager {
 
         let outputNode = colorNode;
 
+        // The cloud node is a pass-through (its `setup` returns its colour
+        // input) that renders the frame's cloud targets in `updateBefore`. A
+        // pass that samples those targets must have the node in its own input
+        // chain: three runs a pass's `updateBefore` nodes before drawing it, so
+        // the cloud update lands ahead of the pass — without the node the pass
+        // draws first and composites the previous frame's clouds (they lagged
+        // the terrain by one frame of camera motion). When the aerial
+        // perspective runs inside the temporal upscaler (below), that pass is
+        // the upscaler's input, so the node is created here to lead its chain.
+        const cloudsEnabled = Boolean(this.config.clouds?.enabled);
+        const cloudsLeadAerial = cloudsEnabled && fsrEnabled && !webglBackend && aerialEnabled;
+        if (cloudsLeadAerial) {
+            this.attachCloudNode(outputNode, depthNode);
+        }
+
         // FSR: the vendored pmndrs/upscaler core (hand-written WGSL compute,
         // FSR3-shaped) upscales the scene pass. It consumes the raw scene
         // colour + depth + velocity, and the scene pass renders below display
@@ -1444,8 +1598,83 @@ export class ViewRenderManager implements IViewRenderManager {
         // ordering).
         if (fsrEnabled && !webglBackend) {
             const velocityNode = this.passNode.getTextureNode("velocity");
+            // Aerial perspective belongs INSIDE the temporal accumulation. UE
+            // applies it on opaque in the base pass
+            // (`r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque`), i.e.
+            // before the temporal upscaler. Downstream of FSR it reads a
+            // display pixel from the sub-display-resolution, jittered scene
+            // depth; at the horizon the depth jumps between "far surface" and
+            // "sky" across one pixel, the depth clip rejects the history
+            // there, and the haze flips every frame — the shimmering horizon.
+            // Evaluating it at the scene-pass resolution into an RTT that FSR
+            // consumes as its color input puts the haze in the accumulator.
+            let fsrColorInput: any = outputNode;
+            if (aerialEnabled) {
+                let shadowLengthNode = null;
+                if (hasGodRays) {
+                    const viewZUnitTex = this.passNode.getTextureNode("viewZUnit");
+                    shadowLengthNode = shadowLength(this.csmShadowNode, viewZUnitTex);
+                }
+                // The cloud node leads the input chain (see above), so this
+                // frame's cloud shadow length (god rays) is ready when the
+                // pass samples it.
+                this.aerialNode = aerialPerspective(
+                    cloudsLeadAerial ? this.m_cloudNode! : outputNode,
+                    depthNode,
+                    shadowLengthNode
+                );
+                this.aerialNode.setConfig(this.config.aerialPerspective);
+                // The cloud OVERLAY is not composited in this pass. The cloud
+                // node resolves it at display resolution, and inside the
+                // upscaler it would be upsampled with the scene and carried by
+                // camera-only motion (the clouds' own depth is not in that
+                // motion). It is composited after the upscaler, below, as on
+                // the graphs without an upscaler.
+                this.aerialNode.compositeCloudOverlay = false;
+                // `convertToTexture` is NOT usable here: the atmosphere node is
+                // a TSL proxy and answers `isTextureNode` truthy, so
+                // convertToTexture returns the node itself instead of wrapping
+                // it in an RTT (verified on device: the "RTT" had no
+                // renderTarget and kept a display-size value texture). `rtt()`
+                // always allocates one.
+                const aerialInput = rtt(this.aerialNode);
+                aerialInput.autoUpdate = false;
+                aerialInput.textureNeedsUpdate = true;
+                // Same scale as the scene pass: both derive the render target
+                // size as floor(drawingBufferSize * scale), so the haze pass
+                // shares the scene pass's pixel grid exactly.
+                // `updateDynamicResolution` keeps it in step with the
+                // heuristic's fraction.
+                aerialInput.setResolutionScale(this.m_scenePassScale);
+                this.m_aerialInputRtt = aerialInput;
+                fsrColorInput = aerialInput;
+            } else {
+                this.m_aerialInputRtt = undefined;
+            }
             this.m_fsrNode?.dispose();
-            this.m_fsrNode = fsrTemporalUpscale(colorNode, depthNode, velocityNode, camera, this.config.fsr);
+            // The jitter phase count must cover the largest upscale the session
+            // can reach, not the ratio of this instant: under dynamic
+            // resolution the scene pass moves between frames and each step
+            // keeps the same sequence (a changing phase count would change the
+            // jitter pattern mid-flight). See FsrTemporalUpscaleNode.
+            const fsrJitterRatio = this.fsrDynamicResolutionEnabled()
+                ? 1 /
+                  Math.max(
+                      0.01,
+                      this.config.fsr.dynamicResolution?.minResolutionFraction ??
+                          DYNAMIC_RESOLUTION_DEFAULTS.minResolutionFraction
+                  )
+                : this.clampFsrRatio(this.config.fsr.ratio);
+            this.m_fsrNode = fsrTemporalUpscale(fsrColorInput, depthNode, velocityNode, camera, {
+                ...this.config.fsr,
+                jitterPhaseRatio: fsrJitterRatio,
+                dynamicResolution: this.fsrDynamicResolutionEnabled()
+            });
+            // The aerial RTT is not in the scene pass: it samples this frame's
+            // scene color/depth, so it has to render after the pass and before
+            // the dispatch. The graph may reach the FSR node first — the node
+            // renders this pre-input itself (see FsrTemporalUpscaleNode).
+            this.m_fsrNode.preColorNode = this.m_aerialInputRtt ?? null;
             // Dynamic resolution is uniform-free and rebuild-free: the
             // heuristic just moves the scene pass's resolution scale. A graph
             // rebuild must not restart it, so only sync the settings. The
@@ -1473,9 +1702,30 @@ export class ViewRenderManager implements IViewRenderManager {
                 fsrOutput.textureNeedsUpdate = true;
             };
             outputNode = fsrOutput;
+            if (cloudsLeadAerial) {
+                // The cloud overlay on the upscaled frame, at display
+                // resolution: the expression the aerial pass ends with on the
+                // other graphs (`overCloudOverlay`).
+                this.m_cloudOverlayNode ??= texture(this.m_cloudNode!.overlayTexture);
+                this.m_cloudOverlayNode.value = this.m_cloudNode!.overlayTexture;
+                outputNode = vec4(
+                    overCloudOverlay(
+                        outputNode.rgb,
+                        this.m_cloudOverlayNode.sample(viewportUV)
+                    ),
+                    outputNode.a
+                );
+            }
         } else if (this.m_fsrNode != null) {
             this.m_fsrNode.dispose();
             this.m_fsrNode = undefined;
+            this.m_aerialInputRtt = undefined;
+            this.m_cloudOverlayNode = undefined;
+        } else {
+            // Non-FSR rebuild: no pass-resolution aerial RTT lives in the
+            // chain; the aerial (if enabled) stays downstream below.
+            this.m_aerialInputRtt = undefined;
+            this.m_cloudOverlayNode = undefined;
         }
 
         // SSR first in the chain (linear, pre-tonemap, pre-atmosphere): it
@@ -1658,42 +1908,56 @@ export class ViewRenderManager implements IViewRenderManager {
         // Clouds first (matches reference EffectComposer order: Clouds before
         // AerialPerspective). AerialPerspective then processes the cloud+scene
         // composite and applies god rays from cloud shadowLength.
-        if (this.config.clouds?.enabled) {
-            if (!this.m_cloudNode) {
-                this.m_cloudNode = cloudRender(outputNode, depthNode, this.renderer);
-                this.m_cloudNode.onReady = () => {
-                    this.cloudNodeBecameReady(this.pendingCloudConfig);
-                };
-            } else {
-                this.m_cloudNode._colorNode = outputNode;
-                this.m_cloudNode._depthNode = depthNode ?? null;
+        if (cloudsEnabled) {
+            if (!cloudsLeadAerial) {
+                this.attachCloudNode(outputNode, depthNode);
+                outputNode = this.m_cloudNode;
             }
-            outputNode = this.m_cloudNode;
+            // `cloudsLeadAerial`: created above as the passthrough that leads
+            // the upscaler-input aerial pass. It keeps passing the raw scene
+            // colour through that pass, and its overlay was composited after
+            // the upscaler — nothing to do here.
         } else if (this.m_cloudNode != null) {
             this.m_cloudNode.dispose();
             this.m_cloudNode = undefined;
         }
 
         if (aerialEnabled) {
-            let shadowLengthNode = null;
-            if (hasGodRays) {
-                const viewZUnitTex = this.passNode.getTextureNode("viewZUnit");
-                shadowLengthNode = shadowLength(this.csmShadowNode, viewZUnitTex);
+            // When FSR is active the aerial already runs at the scene-pass
+            // resolution ABOVE, inside the upscaler's color input (UE's
+            // base-pass model). Adding it again here would fog the frame twice
+            // and re-introduce the downstream depth lookup this exists to
+            // avoid — only the cloud wiring below applies to that path.
+            if (this.m_aerialInputRtt == null) {
+                let shadowLengthNode = null;
+                if (hasGodRays) {
+                    const viewZUnitTex = this.passNode.getTextureNode("viewZUnit");
+                    shadowLengthNode = shadowLength(this.csmShadowNode, viewZUnitTex);
+                }
+                this.aerialNode = aerialPerspective(outputNode, depthNode, shadowLengthNode);
+                this.aerialNode.setConfig(this.config.aerialPerspective);
+                outputNode = this.aerialNode;
             }
-            this.aerialNode = aerialPerspective(outputNode, depthNode, shadowLengthNode);
-            this.aerialNode.setConfig(this.config.aerialPerspective);
             // Feed cloud shadow length (god rays) + cloud overlay into aerial perspective.
             if (this.m_cloudNode != null) {
-                this.aerialNode.setCloudShadowLength(this.m_cloudNode.shadowLengthTexture);
-                this.aerialNode.setCloudOverlay(this.m_cloudNode.overlayTexture);
-                // RT ping-pong swap changes texture references each frame.
-                // Update aerial node's texture refs after every swap.
-                this.m_cloudNode.onTexturesSwapped = () => {
-                    this.aerialNode.setCloudShadowLength(this.m_cloudNode!.shadowLengthTexture);
-                    this.aerialNode.setCloudOverlay(this.m_cloudNode!.overlayTexture);
+                // The cloud resolve ping-pongs its output buffers, so every
+                // swap hands out new texture objects. The consumers re-bind
+                // them through texture nodes that stay in their graphs — a
+                // binding update (see AerialPerspectiveNode.setCloudOverlay) —
+                // right after the swap, hence ahead of the passes that sample
+                // them in the same frame.
+                const bindCloudOutputs = (): void => {
+                    const clouds = this.m_cloudNode!;
+                    this.aerialNode!.setCloudShadowLength(clouds.shadowLengthTexture);
+                    if (this.m_cloudOverlayNode != null) {
+                        this.m_cloudOverlayNode.value = clouds.overlayTexture;
+                    } else {
+                        this.aerialNode!.setCloudOverlay(clouds.overlayTexture);
+                    }
                 };
+                bindCloudOutputs();
+                this.m_cloudNode.onTexturesSwapped = bindCloudOutputs;
             }
-            outputNode = this.aerialNode;
         }
 
         // Height fog sits after the far-field atmosphere (aerial perspective)
@@ -1979,6 +2243,24 @@ export class ViewRenderManager implements IViewRenderManager {
     }
 
     /**
+     * Creates the cloud node shared by every graph, or re-points it at this
+     * graph's colour and depth. The node's `setup` passes the colour through;
+     * it belongs to a graph so that its `updateBefore` — which renders the
+     * frame's cloud targets — runs ahead of the passes that sample them.
+     */
+    private attachCloudNode(colorNode: any, depthNode: any): void {
+        if (!this.m_cloudNode) {
+            this.m_cloudNode = cloudRender(colorNode, depthNode, this.renderer);
+            this.m_cloudNode.onReady = () => {
+                this.cloudNodeBecameReady(this.pendingCloudConfig);
+            };
+        } else {
+            this.m_cloudNode._colorNode = colorNode;
+            this.m_cloudNode._depthNode = depthNode ?? null;
+        }
+    }
+
+    /**
      * The cloud node finished loading its textures: whatever was deferred
      * until then is applied and the graph is rebuilt. All of this happens
      * outside the frame loop, so the rebuild also asks for the frame that
@@ -2096,20 +2378,42 @@ export class ViewRenderManager implements IViewRenderManager {
         }
         this.renderSsaoIblTarget();
 
+        // The aerial RTT (FSR color input) consumes this frame's scene pass:
+        // mark it dirty once per frame here. A FRAME-updated RTT would
+        // re-render on every `renderer.render()` (the 55-passes-per-frame
+        // bug); the FSR node renders it explicitly before its dispatch.
+        if (this.m_aerialInputRtt != null) {
+            this.m_aerialInputRtt.textureNeedsUpdate = true;
+        }
+
         // FSR consumes the jittered scene pass: apply the frame's jitter
         // right before the pipeline renders (the scene pass runs inside it),
         // then restore the camera after. The velocity uniforms above were
         // refreshed BEFORE this jitter lands, so the motion MRT stays
         // jitter-free.
-        // GPU frame-cost probe (render + FSR compute): runs for the whole FSR
-        // lifetime so the readout has a number with dynamic resolution off,
-        // and so the heuristic starts from a warmed window when it is on.
-        if (this.config.antialiasing === "fsr" && this.gpuTimingAvailable()) {
-            this.pollGpuFrameCost();
-        }
-        this.updateDynamicResolution();
+        // Resolution decision for this frame; a no-op when the host already
+        // made it for a consumer that shares the scene pass's pixel grid. The
+        // stamp only covers the gap up to here — the next frame decides afresh.
+        this.prepareScenePassResolution();
+        this.m_scenePassResolutionPrepared = false;
         this.m_fsrNode?.beginFrame(this.renderer);
+        if (this.vsmDepthPrepass != null) {
+            // VSM ordering: the depth pre-pass AND the VSM frame update (page marking,
+            // allocation, page-depth pool drawing, sampling uniforms) must run BEFORE
+            // pipeline.render(). The flywave RTE frame re-expresses the whole world
+            // relative to the camera every frame, so the page pool has to be rasterized
+            // from this frame's scene transforms; the old ordering (pre-pass in the
+            // pipeline before-callback, VSM update after pipeline.render()) sampled the
+            // previous frame's world and made shadows lag one frame behind camera motion.
+            // A static frame (same view/scene/light) skips both: renderFrameImmediate
+            // returns false and the complete listener (VSM update) is not flushed.
+            if (this.vsmDepthPrepass.renderFrameImmediate(scene, camera, this.passNode)) {
+                this.vsmDepthPrepass.flushFrameComplete();
+            }
+        }
         this.pipeline.render();
+        // No-op on the VSM path above; kept for hosts that flush asynchronously.
+        this.vsmDepthPrepass?.flushFrameComplete();
         this.m_fsrNode?.endFrame();
 
         // The scene pass above is also the first shadow pass, which is what
@@ -2192,6 +2496,7 @@ export class ViewRenderManager implements IViewRenderManager {
         this.lensFlareNode = undefined;
         this.aerialNode = undefined;
         this.m_cloudNode = undefined;
+        this.m_cloudOverlayNode = undefined;
         this.taaNode = undefined;
         this.m_bloomNode = undefined;
         this.ssrNode?.dispose();

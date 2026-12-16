@@ -143,6 +143,28 @@ export interface UpscalerConfig {
     renderWidth?: number;
     /** Explicit render (input) height — see {@link renderWidth}. */
     renderHeight?: number;
+    /**
+     * Allocation size for the render-sized internal textures. Defaults to the
+     * render size. Callers that will move the render size with
+     * {@link UpscalerCore.setRenderSize} (dynamic resolution) pass the largest
+     * render size they can reach here, once — the working set is then big
+     * enough for every step and a step never reallocates. Costs memory
+     * proportional to the capacity, so only pass it when sizes actually move.
+     */
+    capacityRenderWidth?: number;
+    /** Allocation height for the render-sized internal textures — see {@link capacityRenderWidth}. */
+    capacityRenderHeight?: number;
+    /**
+     * Ratio whose jitter phase count (`8 * ratio²`) the sequence uses.
+     * Defaults to the configured upscale ratio (display / render).
+     *
+     * Callers that change the render size between frames (dynamic resolution)
+     * pass the WORST case ratio here, so one sequence covers the largest
+     * upscale the session can reach and a render-size change never rebuilds
+     * the sequence. `UpscalerCore.setRenderSize` is the per-frame entry point
+     * for those callers.
+     */
+    jitterPhaseRatio?: number;
     /** Which upscaling pipeline to run. Defaults to `'temporal'`. */
     path?: UpscalePath;
     /**
@@ -226,6 +248,27 @@ export interface RuntimeSettings {
      * averaged luminance so sub-pixel aliasing doesn't trip it. On by default.
      */
     detectShadingChanges: boolean;
+    /**
+     * Motion validity clamp, ported from UE TSR's `r.TSR.Velocity.WeightClamping*`
+     * (`TemporalSuperResolution/TSRUpdateHistory.usf:1259-1282`): under motion
+     * the history's blend weight is capped at
+     * `1 - amplitude * clamp(pixelVelocity / pixelSpeed, 0, 1)` so a
+     * reprojected history cannot be averaged into a low-pass — the measured
+     * "image goes soft while moving, takes seconds to sharpen after stopping".
+     * `0` disables the term entirely (bit-identical output). The default 0.75
+     * is UE 5.9's derived value (`1 - 4 / r.TSR.History.SampleCount(16)`, i.e.
+     * at most 25% history while moving); the 5.8-era C++ default is not in the
+     * local sparse checkout (`History.SampleCount` may have been 8 → 0.5).
+     */
+    historyWeightAmplitude: number;
+    /**
+     * Output-pixel velocity at which the clamp saturates, in UE's unit: a
+     * reprojection vector is an NDC delta and the viewport spans 2 NDC units,
+     * so `1.0` (UE's `r.TSR.Velocity.WeightClampingPixelSpeed`) = 0.5 display
+     * pixels of content motion per frame. The ramp below that crawls up to the
+     * full cap; any faster motion is fully clamped.
+     */
+    historyWeightPixelSpeed: number;
     /** Debug visualization mode. */
     debugView: DebugView;
 }

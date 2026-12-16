@@ -1,5 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
+import { historyWeightClampUniforms } from "./historyWeightClamp";
 import { ComputePass } from './internal/ComputePass';
 import { notReadyError } from './initializationError';
 import { ConstantsBuffer } from './internal/ConstantsBuffer';
@@ -37,6 +38,7 @@ import { GENERATE_REACTIVE_SHADER } from './shaders/generateReactive';
 import { LUMINANCE_PYRAMID_SHADER } from './shaders/luminancePyramid';
 import { RCAS_SHADER } from './shaders/rcas';
 import { DEPTH_CLIP_SHADER, RECONSTRUCT_LINEAR_SHADER, RECONSTRUCT_SHADER } from './shaders/reconstruct';
+import { DEFAULT_RUNTIME_SETTINGS } from "./settings";
 import { SHADING_CHANGE_SHADER } from './shaders/shadingChange';
 import {
     DebugView,
@@ -326,6 +328,15 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _renderWidth = 0;
     private _renderHeight = 0;
     private _ratio = 1;
+    /**
+     * Largest render size the render-sized internal textures are allocated
+     * for. Dynamic resolution changes the render size between frames; the
+     * textures stay allocated at this capacity, so a scale change never
+     * reallocates anything and the temporal state (history, locks, previous
+     * depth/guides, shading memory) survives it — see `setRenderSize`.
+     */
+    private _capacityWidth = 0;
+    private _capacityHeight = 0;
 
     private _jitter!: JitterSequence;
     private _jitterEnabled = true;
@@ -439,16 +450,10 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._allocate = options.allocateTexture ??
             (createDeviceTextureAllocator(options.device) as unknown as TextureAllocator<THandle>);
         this._motionScale = options.motionScale ?? [0.5, -0.5];
-        this.settings = options.settings ?? {
-            sharpness: 0.8,
-            rcasDenoise: false,
-            maxAccumulation: 24,
-            exposure: 1.0,
-            autoExposure: true,
-            lockThinFeatures: true,
-            detectShadingChanges: true,
-            debugView: DebugView.None,
-        };
+        // A per-instance copy: callers mutate `settings` in place (the node's
+        // configureCore sets maxAccumulation), which must not leak into the
+        // shared module default other instances start from.
+        this.settings = options.settings ?? { ...DEFAULT_RUNTIME_SETTINGS };
         this._effectiveSettings = { ...this.settings };
         this._gpuTiming = options.gpuTiming ?? false;
         // Any override must declare RCAS's alpha-source binding (4) — every
@@ -728,10 +733,60 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._renderHeight = render.height;
         }
 
-        this._jitter.setRatio(this._ratio);
+        this._jitter.setRatio(config.jitterPhaseRatio ?? this._ratio);
+        // Render-sized textures are allocated for the larger of the configured
+        // render size and the caller's declared capacity: dynamic resolution
+        // only ever moves the input inside this capacity — see `setRenderSize`.
+        // Callers that never move the render size leave the capacity unset and
+        // keep the exact-size allocation (no memory penalty).
+        this._capacityWidth = Math.max(
+            this._renderWidth,
+            Math.floor(config.capacityRenderWidth ?? this._renderWidth)
+        );
+        this._capacityHeight = Math.max(
+            this._renderHeight,
+            Math.floor(config.capacityRenderHeight ?? this._renderHeight)
+        );
         this._allocateTextures();
         this.resetHistory();
         void this._queuePreparation(false).catch(() => {});
+    }
+
+    /**
+     * Sets the render (input) size for the next dispatch — the dynamic
+     * resolution path. Nothing is reallocated and nothing is reset: the
+     * render-sized textures were allocated for the capacity captured at
+     * `configure()`, so a new size inside it only moves the per-frame
+     * quantities the shaders already read (`C.renderSize`, its inverse, the
+     * dispatch extents and the jitter unit in render pixels). The temporal
+     * state — display-sized history and locks, and the render-sized guide
+     * buffers (dilated depth, reconstructed depth, shading memory) — is kept.
+     *
+     * The first frames after a change reproject against guide data written at
+     * the previous size; the depth clip rejects those samples (they read as
+     * disocclusions) and the history re-converges. That transient is the
+     * accepted cost of a dynamic resolution step — unlike `resetHistory()`,
+     * which throws the accumulated image away.
+     *
+     * @param width - New render width in pixels
+     * @param height - New render height in pixels
+     * @returns false when the size exceeds the capacity; the caller must
+     * `configure()` again (that call does reallocate and resets the history)
+     */
+    setRenderSize(width: number, height: number): boolean {
+        const w = Math.max(1, Math.floor(width));
+        const h = Math.max(1, Math.floor(height));
+        if (w > this._capacityWidth || h > this._capacityHeight) {
+            return false;
+        }
+        if (w === this._renderWidth && h === this._renderHeight) {
+            return true;
+        }
+        this._renderWidth = w;
+        this._renderHeight = h;
+        // `_ratio` keeps the configure-time value on purpose: it only drives
+        // the jitter phase count, which must not move with the resolution.
+        return true;
     }
 
     //* Accessors
@@ -754,12 +809,20 @@ export class UpscalerCore<THandle = GPUTexture> {
         return this._displayHeight;
     }
 
-    /** Current upscale ratio (display / render). */
+    /**
+     * Current upscale ratio (display / render). Live under dynamic resolution:
+     * it follows `setRenderSize`, while the jitter sequence keeps the
+     * configure-time phase count ({@link jitterPhaseCount}).
+     */
     get upscaleRatio(): number {
-        return this._ratio;
+        return this._displayWidth / Math.max(1, this._renderWidth);
     }
 
-    /** Number of jitter phases at the current ratio. */
+    /**
+     * Number of jitter phases before the sequence repeats. Fixed for the
+     * session at `8 * jitterPhaseRatio²` (configure-time), so a dynamic
+     * resolution step does not change the jitter pattern.
+     */
     get jitterPhaseCount(): number {
         return this._jitter.phaseCount;
     }
@@ -1678,6 +1741,14 @@ export class UpscalerCore<THandle = GPUTexture> {
         c.setDepthNearFar(camera.near, camera.far);
         c.setSharpness(Math.min(1, Math.max(0, this._effectiveSettings.sharpness)));
         c.setMaxAccumulation(Math.max(1, this._effectiveSettings.maxAccumulation));
+        // Motion validity clamp (UE TSR WeightClampingPixelSpeed); the
+        // [0, 1] amplitude clamp and the finite inverse live in the shared
+        // CPU reference the tests exercise.
+        const clampUniforms = historyWeightClampUniforms(
+            this._effectiveSettings.historyWeightAmplitude,
+            this._effectiveSettings.historyWeightPixelSpeed
+        );
+        c.setHistoryWeightClamp(clampUniforms.amplitude, clampUniforms.invPixelSpeed);
         c.setExposure(this._effectiveSettings.exposure);
         c.setDeltaTime(inputs.deltaTime ?? 1 / 60);
         c.setFrameIndex(this._frameIndex);
@@ -1737,8 +1808,12 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     private _allocateTextures(): void {
         this._destroyTextures();
-        const rw = this._renderWidth;
-        const rh = this._renderHeight;
+        // Allocation capacity, not the current render size: dynamic resolution
+        // moves the input between frames and must not reallocate (see
+        // `setRenderSize`). Every render-sized texture below is written/read
+        // within `C.renderSize`, so the unused margin is inert.
+        const rw = this._capacityWidth;
+        const rh = this._capacityHeight;
         const dw = this._displayWidth;
         const dh = this._displayHeight;
         const guidesOnly = this._path === 'guides';

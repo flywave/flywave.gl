@@ -105,12 +105,56 @@
   重算顶点屏幕位置。统一 uniform 若从未赋值就是恒等矩阵，resolve 屏幕位置全错。
 - **顶点 = 像素射线上 NDC 深度 z0 的视空间点**（`vertexNode = (ndc.xy, z0, 1)`，
   `positionNode = invModel × cameraWorld × invProj × (ndc, 1)`）。射线方向对屏幕坐标
-  仿射，varying 逐像素精确：视线方向/速度/线性深度跟着正确；z0 取实例中心深度。直接
+  仿射，varying 逐像素精确：视线方向/线性深度跟着正确；z0 取实例中心深度。直接
   输出裁剪坐标会让 `positionView` 落在远平面（环境光取到大气层外）、视线方向是假顶点
-  插值。
+  插值。**速度不跟着正确**：z0 是视图级常数深度（被 `Math.max(0.02, …)` 钳到
+  `near/0.02`），拿它算速度会把平移项按 `z_pixel/z0` 放大——速度另有逐像素世界点，
+  见下节「速度 MRT」。
 - 贴图采样必须显式 `.level(解析 mip)`：storage 拉取链的隐式导数是垃圾值；不要开
   anisotropy（显式 level 不吃各向异性但驱动仍展开 8-tap）。
 - TSL `select` 是 `(cond, ifTrue, ifFalse)` 的 JS 序，不是 WGSL 序。
+
+## 速度 MRT（2026-12-14 落地）
+
+**根因**：resolve 材质的 `positionNode` 是相机射线上常数 z0 平面的点（着色近似）。
+共享速度节点（`ViewRenderManager.ensureCameraVelocity`）对它做
+`ndc(VP_cur·q) − ndc(VP_prev·(q+ΔC))`：旋转项与点的深度无关（正确），**平移项 ∝ 1/z**
+被按 z0 放大。`z0 = clamp(mean 实例原点 NDC z, 0.02, 0.98)`（`NaniteSoftwareRaster.ts`
+`m_uResolveDepth`），页面 near=0.5 ⇒ 下限 = 25 m；实测 108 m 树冠平移项偏 **4.1×**、
+249 m 偏 **9.2×**、499 m 偏 **19.3×**（z0 回读 0.0200；纯旋转下与解析值差 1.8e-6，
+说明只有平移项错）。硬件批处理段不受影响（`positionLocal` 是真实 storage 世界点，
+`modelWorldMatrix` = 单位阵，实测差 <1e-6）。
+
+**修法**（对齐 UE）：resolve 已经为零延迟阴影算了逐像素真实世界点
+（`perspSample(shifted.c, worldPos0..2)` → `receivedShadowPositionNode`），速度复用同一个点，
+做成**材质级 `mrtNode` 的 `velocity` 覆盖**（three 按名合并，材质级胜出：
+`MRTNode.merge` / `NodeMaterial.setup`）。节点来自
+`ViewRenderManager.buildPerPixelVelocityNode(worldPos)`：与场景 pass 同一对 **unjittered**
+VP 与 `cameraDelta`（`p_prev = p + ΔC`），**不做 `toVertexStage()`**（必须逐片元求值）。
+接线：`MapView.updateNaniteInstances` → `NaniteSystem.setVelocityProvider` →
+`NaniteRenderer.setVelocityProvider` → 每个 `NaniteSoftwareRaster`（阴影 pass 无 velocity
+MRT，不接）。provider 晚到/更换时 raster 对已建材质原地重建 `mrtNode` + `needsUpdate`。
+
+UE 真值：`NaniteVertexDeformation.ush:334-503` 的 `CalculateNaniteVelocity` 就是
+`SVPositionToTranslatedWorld`（像素坐标 + **VisBuffer 逐像素深度**）→ `PostDeformPos ×
+PrevLocalToTranslatedWorld` → `Velocity = ndc_cur − ndc_prev`（两帧 jitter 都减，
+`VelocityCommon.ush:9-22`）；HW/SW 同一式（`NaniteExportGBuffer.usf:141`、
+`NaniteDepthExport.usf:185`），Nanite 不走独立 velocity pass（`VelocityRendering.cpp:201-202`）。
+UE 的着色本身也用这个逐像素点（`NaniteVertexFactory.ush:875-877`）。
+
+**与 UE 的有意偏离（WPO）**：UE `NaniteExportGBuffer.usf:125` 对 WPO 簇写 0，注释原文
+“Don't output velocity here for WPO clusters, as their velocity must be calculated in the
+base pass.”——UE 后面有 base pass 用 `PrevLocalToWorld` 覆盖。flywave 的 resolve 就是最终
+着色，没有覆盖步骤；写 0 会让风摆像素在相机运动时完全不重投影，比现状更差。因此**保留
+相机项**（WPO 位移按当前帧求值，风摆运动本身仍不进速度）。
+
+**验收（2026-12-14 实测，回读 `velocity` 附件 + 逐像素深度反投影解析值）**：`?mode=hw`、
+`?sw=1`、默认混合在 108/499 m 两档纯平移，8px 公转、8px 纯旋转（相机位置不动）、0.25px 公转
+——`|buffer − analytic| / |analytic|` 全部 **0.03–0.18%**（0.25px 档 |diff| 9.5e-9 NDC）；
+修复前 resolve 段 k₂=4.1–19.3（同法实测）。静止整幅 2560×1440 max|v| = 3e-7（f16 底噪）。
+修复的 GPU 代价（同页开关 A/B，`frameGpuMs` p50）：无阴影 +2–3 ms；`?shadows=1` +42–74 ms
+（resolve 片元新增逐像素世界点插值 + 2 次 mat4，阴影下片元已重 → 寄存器压力；
+「复用已插值 clip」的省法会带进 pass jitter（实测 2.9e-4 NDC）已否）。
 
 ## 调度：近距为什么曾掉到 15fps，以及现在的结构（2026-12-04 定案）
 
@@ -895,3 +939,153 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
 - 作用域语义不变：`setWind` 只影响声明 `mesh.windSway` 的资产；风强 0 = 参与实例走非 WPO
   路径、与静止逐位一致。摆幅参数（swayMagnitude 等）是**资产级**语义（风图按资产指纹
   缓存），工具箱侧组件面板只暴露 bool 开关，参数留引擎默认。
+
+## 场景 pass 视图 / 次级修复 / HZB 容量（2026-12-13~14 落地）
+
+### Nanite 视图 = 场景 pass 分辨率（FSR 下黑树冠 / 整片缺失的根因）
+
+- **规则**：一帧的 Nanite 视图像素尺寸 = **场景 pass 渲染目标的尺寸**，不是绘制缓冲。
+  `NaniteViewSize.ts` 的 `resolveNaniteViewSize(drawingBufferW, drawingBufferH, scenePassSize?)`
+  裁决：整数量向下取整、缺失 / 非有限 / 空回退绘制缓冲、结果再 `min(绘制缓冲, scenePass)`
+  （视图是可见性缓冲的子矩形，永不超过它）。`NaniteFrameState.scenePassSize`（`NaniteSystem.ts`）
+  由 `MapView.updateNaniteInstances` 填：本帧先 `ViewRenderManager.prepareScenePassResolution()`
+  定下比例，再 `getScenePassSize()` 读尺寸（见 `postprocessing-vrm.md`）。
+- **可见性缓冲仍按绘制缓冲分配**（UE 的 `RasterContextSize`）：动态分辨率改比例时只改
+  `m_viewport`，缓冲不重建。软光栅写行 stride 与 resolve 的 `pixelIndex` 取**可见性缓冲宽度**
+  （`NaniteSoftwareRaster` 的 `m_vis.width`），不是视图宽度——视图是子矩形，两者不能混用。
+- **割的 LOD 比例由视图自身像素尺寸推导**（UE `FPackedView::UpdateLODScales`，
+  NaniteShared.cpp:195-202：`ViewToPixels = 0.5·ViewToClip[1][1]·ViewSize.Y`），所以视图尺寸
+  一变就必须重割（`k` 在 `prepare` 里逐帧重算，不能缓存成编译期常量）。
+- **机制**：场景 pass 半分辨率时，旧代码按显示尺寸建视图——resolve 以渲染目标像素寻址
+  显示尺寸的可见性缓冲，只读到它的左上角（软件层被放大并整体错位），同时割集为从未
+  光栅化的像素过度细分。
+- **实测**（2560×1440）：同页模拟（`/tmp/nanite-audit-runtime/RESULTS.md` §10）比例 0.5 时
+  绘制三角形 3,034,993 → 1,712,626（−43.6%）、GPU 32.0 → 20.0 ms、36.4 → 57.2 fps；落地后
+  复验（`/tmp/nanite-verify-runtime/RESULTS.md`）割集逐位复现 21,852 簇 / 1,712,626 三角形，
+  覆盖回到全分辨率参照（树冠黑像素 97.7% → 74.9%，全分辨率同口径 74.7–76.5%，剩余为天空
+  背景）；比例 1.0 逐像素 no-op（flat-red 0.000% 像素 >8/255）。
+- **不得破坏**：任何按 texel 寻址场景 pass 的消费者都用场景 pass 尺寸；可见性缓冲的**分配**
+  尺寸不跟它走（否则动态分辨率每变一档就重建缓冲）。
+
+### 五项次级修复
+
+- **风记录偏移**（`NaniteResource.decodeClusterVertices`）：风记录从**整条基础记录之后**
+  开始 = 12 B 基础记录（位置码 + 打包法线）+ 可选 4 B UV，不是只跳 UV 对。生成侧同序
+  （`quantize.cpp` 的 `EncodeClusterVertices`：`byte += kVertexRecordBytes` →
+  `byte += kVertexUvBytes` → 风字段）。测试 `test/NaniteResourceWindTest.ts`。
+- **无预算也出页统计**（`NaniteStreamingStats.ts` 的 `sumNaniteStreamingStats`）：统计与
+  `pageByteBudget` 无关（按资产去重；当前实例集 + 仍持页的历史资产）。`NaniteSystem.evictIfNeeded`
+  先结账再按预算早退——旧实现预算 0 时直接 return，HUD 永远 `页 0/0`。测试 `NaniteSystemTest.ts`。
+- **空场景冻结**（`NaniteRenderer.deactivate`）：最后一个实例离开时 `NaniteSystem` 只调它一次
+  （`m_backendActive` 门控），隐藏全部 resolve 网格 / 段根 / 阴影深度网格并清实例状态；
+  此后的空帧不再进后端。`dispose()` 摘除每个 Nanite 网格（resolve 网格挂在帧场景根、段根归
+  渲染器）。测试 `test/NaniteRendererLifecycleTest.ts`。
+- **实例收集的可见性语义**（`collectNaniteInstances.ts`）：`visible === false` 的节点整棵子树
+  不收集（three 的 project pass 与 UE `bVisible` 同义），`MapView.updateNaniteInstances` 用它
+  替代裸 traverse。测试 `test/NaniteInstanceCollectionTest.ts`。
+- **页位图代数**（`NaniteResource.pageBitmapGeneration`）：`markPageLoaded` / `unmarkPageLoaded`
+  各 +1，给"按页位图变化门控上传"的消费者一个不会漏掉同一帧内 驱逐 + 重解码 的信号
+  （位快照比较会漏：位又复原了，`clusterArenaBase` 却变了）。消费者 =
+  `NaniteCutPipeline.refreshAvailability`（P2，见下）。测试 `test/NanitePageGenerationTest.ts`。
+
+### HZB 容量布局（stage 2a + 2b，2026-12-14 落地）
+
+- **纯模块** `NaniteHzbLayout.ts`：`HZB_BASE_TILE = 2`（mip 0 半分辨率，UE
+  `NaniteHZBCull.ush:97-101`）、`hzbLevels`（逐级 ceil 减半到 1×1）、`hzbLevelCount`、
+  `hzbFloatCount`、`hzbActiveEnd`、`hzbActiveFits`。每座金字塔前 `3 × 级数` 个 float 是
+  `(w, h, base)` 表，格子紧随其后。
+- **容量分配**：`NaniteCutPipeline` 的 `HzbSlot` 增 `capWidth/capHeight`（只增不减），存储按
+  容量 `hzbFloatCount(cap)` 分配、活动视图只是它的子矩形；`rebuildBuffer()`（布局 / 偏移 /
+  新属性 + 新节点）与 `rebuildSlotKernels(i)`（该槽建塔内核）拆开，只有槽集合或容量变化才
+  走重建。
+- **`setSlotSource(renderer, slot, source, rasterContext?)`**：`rasterContext` = UE
+  `FPackedViewParams::RasterContextSize`（NaniteShared.cpp:291-297）。容量 =
+  max(活动深度尺寸, raster 上下文提示)。**纹理槽的键 = `${samples}#${tex.id}`，尺寸不进键**：
+  同一纹理的活动尺寸在容量内变化只写活动级表（`writeLevelTable`，≤ `3 × 级数` 个 float 的
+  ranged `backend.updateAttribute` 上传），容量、缓冲对象、内核全部保留；来源对象 / 采样数
+  变化只重建该槽内核。
+- **容量派发的建塔内核**：派发数 / 分组数按容量级数固定，每级体与每个 store 以 `uHzbLevels` /
+  活动级表门控（`activateSlot` 写 `uHzbLevels / uHzbViewW / uHzbViewH`）；更粗的容量行保持 0，
+  内核按活动级数不碰。
+- **接线（stage 2b，已落）**：`NaniteRenderer` 在三个调用点传 raster 上下文：主视图
+  `prepareInstances(...)` 传 `{ width: m_drawingBuffer.x, height: m_drawingBuffer.y }`
+  （UE `FPackedViewParams::RasterContextSize` = 绘制缓冲）；合并阴影 `prepareViews(...)` 与
+  单视图阴影 `prepareInstances(...)` 传阴影图尺寸（阴影槽容量恒等于活动尺寸）。于是主视图
+  HZB 容量 = 绘制缓冲，FSR 改场景 pass 比例时容量不变：**深度尺寸变化 = 一次级表上传
+  （≤144 B），不重建内核 / 缓冲**；纹理对象或采样数变化只重建该槽的建塔内核；只有容量增长
+  （窗口变大）才重建缓冲。
+- **页可用性上传门控（P2，已落）**：`NaniteCutPipeline.refreshAvailability(renderer)` 以
+  `resource.pageBitmapGeneration` 为门（`m_availGeneration`），只在页集合变化时派生，并用
+  `uploadUintsRanges(renderer, ranges)` 显式 ranged 上传三个区间 `[m_uAvail, +n)`、
+  `[m_uGroupResident, +groups)`、`[m_uArenaBase, +n)`。实测空闲时该缓冲的 `queue.writeBuffer`
+  696,900 B/帧 → 0，整帧写流量 735,752 → 38,852 B/帧。
+- **帧中 HZB**（非同址模式）仍是独立缓冲、按自身来源尺寸重建（没有"活动 < 容量"状态）。
+  重建键 = 光栅缓冲身份 + **它的**尺寸（`source.width × source.height` = 可见性缓冲 = 绘制
+  缓冲，FSR 改比例时不变）+ 场景深度的纹理编号；不在键里的只有**场景深度纹理的尺寸**——它走
+  `uPostSceneW / uPostSceneH`，FSR 跨 1.0 只换这两个 uniform，不重编帧中 HZB
+  （`setPostHzbSource` / `postSceneInput`）。`m_lastRasterContext` 只是诊断 / 单测读取
+  （断言"活动视图落在容量内"），生产路径无消费方。
+- **容量化后的测试口径**：页内 `forgeMainPyramid`
+  （`flywave-examples/src/nanite-test/hzb-kernel-tests.ts`）把整份容量填成常量、只校验活动区间
+  `[容量表长, activeFloatCount)`；CPU 参照仍按级表索引格子，检查没有变弱。
+- **UE 参照**：`SHADER_PARAMETER(FVector2f, HZBSize)`（NaniteCullRaster.cpp:534）与
+  `TexelSize = (1 / HZBSize) * exp2(MipLevel)`（NaniteHZBCull.ush:138-139）——extent 是逐帧
+  uniform，布局是数据。设计与不变量证明见 `/tmp/nanite-hzb/DESIGN.md`。
+
+### HZB 端到端复验（2026-12-14）
+
+口径：2560×1440、默认页配置、干净机、3 次取中位数。
+
+- 空闲 30.06 fps / GPU p50 24.6 ms（全部修复前 30.0 fps / 27.7 ms）；yaw 12°/s 58.0 fps /
+  18.7 ms（全部修复前 35.7 / 30.4）；yaw 60°/s 58.3 fps / 17.99 ms（全部修复前 38.3 fps）。
+- 8 s 滚轮缩小：rAF 间隔 >80 ms 的帧 = 1（103.5 ms，割管线分块创建那一帧），其后 0
+  （全部修复前 6 次停顿 273–475 ms，p99 446 ms）。队列延迟 p50 3.7–5.1 ms。
+- **结果不变**：HZB 改动前后割集逐位一致（默认机位 21,852 簇 / 1,712,626 三角形；静态 vs
+  动态、端到端遮挡 bench 逐位一致；GPU suite 11/4/9，同样四个失败）。
+- **开销**：容量派发 vs 活动尺寸派发的成对 A/B（比例 0.5）差 −1.24 / +2.02 / +1.22 ms，符号
+  不一致——没有确立材料性开销。
+
+### 新坑（2026-12-14 实查）
+
+- **storage 属性的 `addUpdateRange + needsUpdate` 是否到 GPU，取决于该绑定组这一帧是否刷新**：
+  three r187 的 `Bindings.updateForCompute` 只在 `nodes.updateGroup(binding)` 为真时轮询 storage
+  属性。实测两条对照：HZB 级表的绑定组在静态机位下不刷新（改表后 2.4 s GPU 上仍是旧表，
+  改用显式 ranged `renderer.backend.updateAttribute` 修复）；页可用性缓冲每个非缓存帧都刷新
+  （它与割内核同组，`prepareViews` 每次触碰 `instanceTableAttr.needsUpdate`），所以旧路径
+  没有变陈旧。规则：绑定组可能保持安静的 storage 属性不要依赖隐式轮询，显式 ranged 上传
+  （`updateAttribute` 自己清 ranges、不动 version；无 backend 时退回 `needsUpdate`）。见
+  `NaniteCutPipeline.writeLevelTable` / `uploadUintsRanges`。
+- **TSL `If(cond, callback)` 的 callback 在树构建时才执行**，门控值是 uniform 也一样：闭包
+  捕获的循环变量读到的是**循环结束后**的值（实机 `grid[3][0] undefined`）。每轮要把当轮的
+  值钉成常量（`const levelGrid = grid` 之类）再进闭包。
+- **`@ts-nocheck` 文件不在 tsc 的视野里**：`NaniteRenderer.ts`、`NaniteSoftwareRaster.ts`、
+  `NaniteCutPipeline.ts`、`ViewRenderManager.ts` 顶部都是 `// @ts-nocheck`，`tsc -b` 对它们
+  **不报任何错**（实例：`NaniteRenderer.update()` 里重复声明 `const view` 一路通过 tsc，最后
+  只有 dev-server 的 webpack 覆盖层抓出 `Module parse failed: Identifier 'view' has already
+  been declared`）。这四个文件的验收门 = dev-server 编译状态 + 运行时检查，不能拿 tsc 静默
+  当通过。
+
+### 已知遗留（2026-12-14，均未修）
+
+- **天空/背景球速度 ~0.3 NDC（~390 px）**：three 的 `Background` 用
+  `SphereGeometry(1,32,32)` + `w=0` 视空间位置画天空（`Background.js:104-133`），
+  `positionLocal` 是单位球上的点 ⇒ 共享速度节点把它当 1 m 处的世界点，平移项被放大
+  （实测 depth=0 像素 0.16–0.39 NDC，中位 0.336；正确的天空速度≈纯旋转项）。只在背景
+  像素上（pickId=0、depth=0），与 Nanite 无关；修它要碰 three 私有的背景网格材质
+  （`renderer._background.get(scene).backgroundMesh.material` 的 `mrtNode`），未做。
+- **第 257 个同资产实例触发割管线分块**：`m_maxInstances = 256`（`NaniteRenderer.getPipeline`
+  按 `floor(slot / m_maxInstances)` 追加 `GpuCutPipeline`），出现时恰好一帧：130.3 ms 主线程
+  停顿、81 次 `createBuffer` / 17.9 MB、28 个 compute pipeline + 3 个材质程序重建
+  （2026-12-14 复验；修复设计正在起草）。
+- **空闲仍 30 fps**：页面自己的 tick 调度隔帧渲染（见本文「本引擎的派发陷阱」的 `nanite-test`
+  tick 条），且空闲 GPU p50 24.6 ms 仍高于 16.7 ms 预算；未进一步调查。
+- **剔除包围体是簇自身几何球的外接立方体**（`NaniteCutPipeline.cullBounds`，`half = vec3(radius)`）：
+  UE 用逐簇精确盒（`Cluster.BoxBounds` / `NaniteCullingCommon.ush`）；且 C++ 构建的资产的
+  `clusterSphere` 并不包含全部顶点（hornbeam 479/697 簇，最远 ~2 m，`sphBad=479/1.995`，
+  `/tmp/nanite-audit-data/table.txt`）。这是与 UE 的保真差，不是黑树冠的成因（后者已由视图
+  尺寸修复解决）。
+- **帧中 HZB 在场景 pass 小于绘制缓冲时没有场景深度**（`NaniteRenderer.buildPostHzb` 只在
+  深度图尺寸 == 目标尺寸时并入 `sceneDepth`）：预先存在的限制，视图尺寸修复后仍如此。
+- **HZB mip 0 没按 UE 向上取到 2 的幂**：UE 是 `RoundUpToPowerOfTwo(ViewRect.Width())`
+  （SceneTextureReductions.cpp:132-139），本仓逐级 ceil 减半——预先存在的布局偏差，刻意不动
+  （改了会动遮挡结果）。

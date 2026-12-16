@@ -571,8 +571,12 @@ describe("HlodSystem", () => {
         glb.resolve(1);
         await flush();
         update(system, cameraAtRootDistance(300));
-        assert.equal(system.tiles[1].opacity, 2 / 3);
-        assert.equal(adapter.lastSource("veg-l0-0-0")!.visible, true);
+        // Each leaf fades by its OWN box distance: tiles[1]'s box ends at x=200
+        // (500m away, past the band) and tiles[2]'s at x=400 (300m, 2/3).
+        assert.equal(system.tiles[1].opacity, 1);
+        // tiles[1] is past its own fade band at this distance, so its proxy
+        // covers the leaf completely and the source stays hidden.
+        assert.equal(adapter.lastSource("veg-l0-0-0")!.visible, false);
 
         // Coarse band: the L1 proxy loads, the L0 tiles stay visible.
         update(system, cameraAtRootDistance(1000));
@@ -675,7 +679,9 @@ describe("HlodSystem", () => {
         await flush();
         update(system, cameraAtRootDistance(300));
         assert.equal(system.tiles[0].opacity, 0);
-        assert.closeTo(system.tiles[1].opacity, 2 / 3, 1e-6);
+        // Per-node bounds: the far leaf is past its fade band, the near one is
+        // still at 2/3 of L0's band (UE SceneVisibility.cpp:6288-6292).
+        assert.closeTo(system.tiles[1].opacity, 1, 1e-6);
         assert.closeTo(system.tiles[2].opacity, 2 / 3, 1e-6);
         assert.isTrue(system.tiles[1].mounted);
     });

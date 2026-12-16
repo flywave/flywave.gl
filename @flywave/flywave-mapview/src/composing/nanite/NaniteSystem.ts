@@ -21,12 +21,18 @@ import {
 
 import { detectNaniteCapabilities, type NaniteCapabilities } from "./NaniteCapabilities";
 import { mirrorClusterDecision, type MirrorView } from "./NaniteCullingRules";
+import {
+    NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS,
+    type NaniteViewMeshLodBias
+} from "./NaniteViewMeshLodBias";
 import { NaniteSoftwareRaster } from "./NaniteSoftwareRaster";
+import { sumNaniteStreamingStats } from "./NaniteStreamingStats";
 import type { DirectionalLight } from "three/webgpu";
 import type { GpuCutPipeline, OcclusionSource } from "./NaniteCutPipeline";
 import type { NaniteMesh } from "./NaniteMesh";
 import type { NaniteAsset } from "./NaniteLoader";
 import { nanitePerf } from "./NaniteResource";
+import type { NaniteViewSize } from "./NaniteViewSize";
 import type { NaniteWpoDefinition } from "./NaniteWorldPositionOffset";
 
 export interface NaniteFrameState {
@@ -34,12 +40,62 @@ export interface NaniteFrameState {
     scene: Object3D;
     camera: Camera;
     frustum: Frustum;
+    /**
+     * 场景 pass 渲染目标的像素尺寸——Nanite 视图的光栅分辨率（UE
+     * `FPackedView.ViewSizeAndInvSize`：视图是光栅上下文里的子矩形，割集的 LOD 比例
+     * 由它推导）。省略 = 绘制缓冲。FSR 把场景 pass 降到显示分辨率以下时必须传入，
+     * 见 `NaniteViewSize.ts`。
+     */
+    scenePassSize?: Readonly<NaniteViewSize>;
+    /**
+     * UE `PrimaryScreenPercentageMethod == TemporalUpscale`：主视图由时域上采样器
+     * 重建（本引擎 = `aa=fsr`），割的屏幕误差目标要按 UE `r.Nanite.ViewMeshLODBias`
+     * 收窄。与 `scenePassSize` 必须成对提供（乘子比较两个网格的宽度）；省略 =
+     * false = 乘子恰为 1。见 `NaniteViewMeshLodBias.ts`。
+     */
+    temporalUpscale?: boolean;
+}
+
+/**
+ * 速度 MRT 的逐像素提供者（`ViewRenderManager` 结构上满足，见其
+ * `buildPerPixelVelocityNode`）：把任意 RTE 世界点变成 NDC 速度
+ * （current − previous，unjittered VP 对 + cameraDelta）。
+ *
+ * 为什么需要它：Nanite 软光栅的 resolve 材质是全屏三角形，`positionNode` 是
+ * 「相机射线上常数 NDC 深度 z0 平面上的点」。那是**着色**近似（fog/IBL 距离），
+ * 拿去做速度会把平移项按平面深度放大——z0 被 `Math.max(0.02, …)` 钳到 25 m
+ * （实测 near=0.5 的页面），108 m 树冠的平移项实测偏 4.1×、499 m 偏 19×。
+ * resolve 早已为零延迟阴影算出了逐像素真实世界点（VisBuffer 深度/三角形插值），
+ * 速度必须用同一个点。UE 同样逐像素从 SvPosition+Depth 重建
+ * （NaniteVertexDeformation.ush:348、NaniteDepthExport.usf:185）。
+ */
+export interface NaniteVelocityProvider {
+    /**
+     * 可选：未实现时 resolve 保持旧行为（不注入材质级 velocity 覆盖）。
+     * 返回 null = 当前没有时域消费者 ⇒ 调用方不装覆盖（否则无 MRT 的 pass 会丢颜色输出）。
+     */
+    buildPerPixelVelocityNode?(worldPos: any): any;
 }
 
 /** Rasterization backend (hardware or software) driven by the system. */
 export interface NaniteRenderBackend {
     update(instances: NaniteMesh[], frame: NaniteFrameState): void;
+    /**
+     * Called once when the last instance leaves the scene: hide every
+     * Nanite-owned object and drop the per-frame instance state. Later empty
+     * frames do not call {@link update} at all (nothing to draw, no work); the
+     * next `update` with instances re-activates the backend.
+     */
+    deactivate?(): void;
     setOcclusionSource?(source: OcclusionSource | null): void;
+    /**
+     * Velocity-MRT provider (the ViewRenderManager). The software-raster
+     * resolve material is a fullscreen triangle whose `positionNode` sits on a
+     * constant-depth shading plane; its velocity must instead use the
+     * per-pixel world point it already resolves for shadows (see
+     * {@link NaniteVelocityProvider}).
+     */
+    setVelocityProvider?(provider: NaniteVelocityProvider | null): void;
     /** 光栅化路径：hardware = 每实例每材质间接绘制；software = 软光栅 + resolve */
     rasterizer?: "hardware" | "software";
     /** 全局风（UE WindDirectionalSource）：作用范围 = 显式声明 mesh.windSway 的资产 */
@@ -54,6 +110,12 @@ export interface NaniteRenderBackend {
     errorTargetPx?: number;
     /** r.Shadow.NaniteLODBias（默认 1.0）：阴影视图的目标屏幕误差 = 主视图目标 × 2^bias */
     shadowLodBias?: number;
+    /**
+     * r.Nanite.ViewMeshLODBias.{Enable,Offset,Min}（UE 默认 enable=1/offset=0/min=-2）：
+     * 时域上采样主视图的误差目标补偿。只作用于主视图——阴影视图有自己的
+     * `2^-r.Shadow.NaniteLODBias`（ShadowSceneRenderer.cpp:142），不吃这个补偿。
+     */
+    viewMeshLodBias?: NaniteViewMeshLodBias;
     /**
      * 阴影视图提供者（多视图合批，UE FMultiViewDim）：返回本帧全部 CSM 级联灯；null = 旧版
      * 逐视图路径。接线点 = 持有 CSM 的组合层（引擎大气系统 / 示例页）。
@@ -79,7 +141,11 @@ export class NaniteSystem {
     readonly capabilities: NaniteCapabilities;
 
     private m_backend: NaniteRenderBackend | null = null;
+    /** True while the backend has seen a non-empty instance list (deactivate gate). */
+    private m_backendActive = false;
     private m_occlusion: OcclusionSource | null = null;
+    /** 速度 MRT 提供者（见 {@link NaniteVelocityProvider}）；换后端时补发。 */
+    private m_velocityProvider: NaniteVelocityProvider | null = null;
     /** Maximum vertex pages decoded per frame (across all instances). */
     private m_pageBudgetPerFrame = 2;
     /**
@@ -196,6 +262,27 @@ export class NaniteSystem {
         }
     }
 
+    /**
+     * r.Nanite.ViewMeshLODBias（转发给 backend；UE 默认 enable=1/offset=0/min=-2）。
+     * 全量赋值（主题 partial 由 MapView 合并）；主视图下一帧的割指纹自动失效。
+     */
+    get viewMeshLodBias(): NaniteViewMeshLodBias {
+        return this.m_viewMeshLodBias;
+    }
+    set viewMeshLodBias(value: Readonly<NaniteViewMeshLodBias>) {
+        const defaults = NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS;
+        this.m_viewMeshLodBias = {
+            enable: value.enable === true,
+            offset: Number.isFinite(value.offset) ? value.offset : defaults.offset,
+            min: Number.isFinite(value.min) ? value.min : defaults.min
+        };
+        if (this.m_backend) {
+            this.m_backend.viewMeshLodBias = this.m_viewMeshLodBias;
+        }
+    }
+
+    private m_viewMeshLodBias: NaniteViewMeshLodBias = { ...NANITE_VIEW_MESH_LOD_BIAS_DEFAULTS };
+
     /** 阴影视图提供者（多视图合批，转发给 backend；null = 旧版逐视图路径） */
     setShadowViewsProvider(provider: (() => readonly DirectionalLight[]) | null): void {
         this.m_backend?.setShadowViewsProvider?.(provider);
@@ -206,7 +293,22 @@ export class NaniteSystem {
             this.m_backend.dispose();
         }
         this.m_backend = backend;
+        // A fresh backend owns no visible objects yet.
+        this.m_backendActive = false;
         backend.setOcclusionSource?.(this.m_occlusion);
+        backend.setVelocityProvider?.(this.m_velocityProvider);
+        // theme.nanite.viewMeshLodBias 可能在系统创建前就已加载：挂上 backend 立即重放
+        // （只重放本字段——errorTargetPx / shadowLodBias 的既有语义不变）。
+        backend.viewMeshLodBias = this.m_viewMeshLodBias;
+    }
+
+    /**
+     * 速度 MRT 的逐像素提供者（`MapView.updateNaniteInstances` 每帧传 viewRenderManager）。
+     * 只对软光栅 resolve 材质生效；硬件段的速度本就是真实顶点世界点。
+     */
+    setVelocityProvider(provider: NaniteVelocityProvider | null): void {
+        this.m_velocityProvider = provider;
+        this.m_backend?.setVelocityProvider?.(provider);
     }
 
     /**
@@ -257,8 +359,18 @@ export class NaniteSystem {
         }
         this.evictIfNeeded(instances);
         if (instances.length > 0) {
+            this.m_backendActive = true;
             this.schedulePages(instances, frame);
             this.m_backend?.update(instances, frame);
+        } else if (this.m_backendActive) {
+            // Last instance left the scene. The backend's update() is the only
+            // place that hides resolve meshes / segment roots / shadow depth
+            // meshes, so without this one-shot call they keep drawing the last
+            // visibility buffer (a frozen forest). Empty frames after this do
+            // no backend work at all; re-adding an instance calls update()
+            // again, which re-shows what the new frame needs.
+            this.m_backendActive = false;
+            this.m_backend?.deactivate?.();
         }
         this.stats.decodeMs = nanitePerf.decodeMs;
         this.stats.decodePages = nanitePerf.decodePages;
@@ -270,11 +382,6 @@ export class NaniteSystem {
         }
     }
 
-    /** Bytes of live (decoded) vertex data for one asset. */
-    private liveBytes(asset: NaniteAsset): number {
-        return asset.resource.arenaStats().usedVertices * byteStride(asset);
-    }
-
     /**
      * UE StreamingManager-style budget eviction, whole-asset granularity:
      * when live vertex bytes exceed {@link pageByteBudget}, assets OUTSIDE the
@@ -284,42 +391,40 @@ export class NaniteSystem {
      */
     private evictIfNeeded(instances: NaniteMesh[]): void {
         const budget = this.m_pageByteBudget;
+        // Assets retained from earlier budgeted frames. No budget = no evictor
+        // state; the recency map is only refreshed in the budgeted path (see
+        // below), so eviction order is unchanged.
+        const seenAssets =
+            budget > 0 ? [...this.m_lastSeenFrame.entries()].filter(([, seen]) => seen > 0) : [];
+        // Statistics are budget-independent (and asset-de-duplicated by the
+        // helper): an unbudgeted scene still streams pages, so the HUD must not
+        // read `页 0/0` (the old early return skipped the accounting).
+        const accounted = sumNaniteStreamingStats(
+            instances,
+            seenAssets.map(([asset]) => asset),
+            liveBytesOf
+        );
+        const record = this.stats;
+        record.liveBytes = accounted.liveBytes;
+        record.budget = budget;
+        record.loadedPages = accounted.loadedPages;
+        record.totalPages = accounted.totalPages;
         if (budget <= 0) {
+            record.overBudget = false;
+            this.m_budgetBreached = false;
             return;
         }
-        // Refresh visibility recency.
+
+        // Refresh visibility recency (eviction input, budgeted path only).
         for (const mesh of instances) {
             this.m_lastSeenFrame.set(mesh.asset, this.m_frameIndex);
         }
-
-        // 字节账按【asset 去重】累加：同 asset 的全部实例共享一份解码数据，
-        // 按 mesh 累加会把总量乘上实例数（500 实例 = 500 倍虚高，预算判定全歪）
+        // Per-asset view for the page-level LRU below (instances share assets).
         const activeAssets = new Set<NaniteAsset>();
         for (const mesh of instances) {
             activeAssets.add(mesh.asset);
         }
-        let total = 0;
-        let loadedPages = 0;
-        let totalPages = 0;
-        for (const asset of activeAssets) {
-            total += this.liveBytes(asset);
-            loadedPages += asset.loadedPages;
-            totalPages += asset.totalPages;
-        }
-        const seenAssets = [...this.m_lastSeenFrame.entries()].filter(([, seen]) => seen > 0);
-        for (const [asset] of seenAssets) {
-            if (!activeAssets.has(asset)) {
-                total += this.liveBytes(asset);
-                loadedPages += asset.loadedPages;
-                totalPages += asset.totalPages;
-            }
-        }
-        // 观测口径先于早退结账：预算未配置/未超限的帧也要刷新（HUD 读数）
-        const record = this.stats;
-        record.liveBytes = total;
-        record.budget = budget;
-        record.loadedPages = loadedPages;
-        record.totalPages = totalPages;
+        let total = accounted.liveBytes;
         if (total <= budget) {
             // 回到界内：复位告警边沿
             record.overBudget = false;
@@ -338,7 +443,7 @@ export class NaniteSystem {
             if (total <= budget) {
                 break;
             }
-            const bytes = this.liveBytes(asset);
+            const bytes = liveBytesOf(asset);
             if (bytes === 0) {
                 continue;
             }
@@ -755,10 +860,16 @@ export class NaniteSystem {
         this.m_disposed = true;
         this.m_backend?.dispose();
         this.m_backend = null;
+        this.m_backendActive = false;
     }
 }
 
 /** 每顶点字节数（position+normal 各 3 float，uv 2 float，WebGPU 4 字节/float）。 */
 function byteStride(asset: NaniteAsset): number {
     return asset.resource.meta.hasUVs ? 32 : 24;
+}
+
+/** Decoded vertex bytes of one asset (the accounting's per-asset byte count). */
+function liveBytesOf(asset: NaniteAsset): number {
+    return asset.resource.arenaStats().usedVertices * byteStride(asset);
 }

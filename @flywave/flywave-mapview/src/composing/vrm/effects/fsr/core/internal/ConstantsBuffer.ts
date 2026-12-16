@@ -96,6 +96,20 @@ export class ConstantsBuffer {
         this._u32[22] = value;
     }
 
+    /**
+     * Motion validity clamp (UE TSR's `r.TSR.Velocity.WeightClamping*`): the
+     * history's blend weight is capped at
+     * `1 - amplitude * clamp(pixelVelocity * invPixelSpeed, 0, 1)` under
+     * motion, so a reprojected history cannot be averaged into a low-pass.
+     * `amplitude = 0` disables the term entirely; `invPixelSpeed` is the CPU
+     * side's `1 / pixelSpeed` (a large finite value when pixelSpeed ~ 0, so
+     * `velocity * inv` stays finite).
+     */
+    setHistoryWeightClamp(amplitude: number, invPixelSpeed: number): void {
+        this._f32[24] = amplitude;
+        this._f32[25] = invPixelSpeed;
+    }
+
     /** Uploads the staged values to the GPU. Call once per frame before dispatch. */
     upload(): void {
         this._device.queue.writeBuffer(this.buffer, 0, this._data);

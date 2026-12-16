@@ -107,7 +107,8 @@ export { SkyEnvironmentNode, skyEnvironment } from "./atmosphere/SkyEnvironmentN
 export {
     AerialPerspectiveNode,
     aerialPerspective,
-    aerialPerspectiveBackdrop
+    aerialPerspectiveBackdrop,
+    overCloudOverlay
 } from "./atmosphere/AerialPerspectiveNode";
 export { HeightFogNode, heightFog } from "./atmosphere/HeightFogTsl";
 export {

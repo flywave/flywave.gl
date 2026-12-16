@@ -154,7 +154,13 @@ describe("cloud temporal resolve shader", () => {
                     ? "keeps the clipped history as it is (no temporal blend)"
                     : "blends both attachments toward the current sample with the temporal weight",
                 function () {
-                    // `mix( history, current, 0.1 )` once per attachment.
+                    // Reference cloudsResolve.frag: `temporalUpscale` outputs the
+                    // clipped history unchanged on the block's non-current pixels
+                    // (0 blends); only the full-resolution `temporalAntialiasing`
+                    // path mixes with `temporalAlpha` (once per attachment). A
+                    // blend on the block path folds part of the block's ONE
+                    // current texel — sampled up to a block diagonal away from
+                    // the pixel it lands in — into the other pixels every frame.
                     const blends = (wgsl.match(/, 0\.1 \)/g) || []).length;
                     expect(blends).to.equal(block > 1 ? 0 : 2);
                 }

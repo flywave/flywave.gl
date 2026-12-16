@@ -51,7 +51,10 @@ const WORKSPACE_ALIASES = (() => {
 // 根 test/ 的 ImportTest/LicenseHeaderTest/performance/rendering 走各自链路，不入 karma。
 // 可用 KARMA_SCOPE=utils(包名片段)临时缩小收集范围,二分定位问题测试
 const SCOPE = process.env.KARMA_SCOPE;
-const scopeGlob = `@flywave/*${SCOPE ?? ""}*/`;
+// SCOPE 未设置时必须保持单星：拼成 `@flywave/**/` 会让资源 glob 连同各包
+// node_modules 的 pnpm 符号链接成环递归（karma file-list 用 follow:true），
+// 整仓运行永远到不了 webpack 打包阶段。
+const scopeGlob = SCOPE ? `@flywave/*${SCOPE}*/` : "@flywave/*/";
 
 // 测试入口文件（编译进 bundle）
 const TEST_PATTERNS = SCOPE
@@ -65,6 +68,11 @@ const RESOURCE_PATTERNS = [
     { pattern: `${scopeGlob}resources/**`, included: false, served: true, watched: false },
     { pattern: `${scopeGlob}theme.schema.json`, included: false, served: true, watched: false }
 ];
+
+// examples 的 resources/ 是 1.7 GB 的 Nanite/HLOD 演示资产，没有任何 test/
+// 用例经 loadTestResource 加载它；karma 会对每个 served 资源做 readFile +
+// isBinaryFile + sha1，整仓服务它既慢又占内存，故显式排除（test/resources 不受影响）。
+const RESOURCE_EXCLUDE_PATTERNS = ["@flywave/flywave-examples/resources/**"];
 
 // 已知无法在 karma（ChromeHeadless）环境运行的测试。逐条注明原因；
 // 修复后直接删除对应行，让测试回到套件。
@@ -132,7 +140,7 @@ module.exports = {
                 ...TEST_PATTERNS.map(pattern => ({ pattern, watched: false, included: true })),
                 ...RESOURCE_PATTERNS
             ],
-            exclude: EXCLUDE_PATTERNS,
+            exclude: [...EXCLUDE_PATTERNS, ...RESOURCE_EXCLUDE_PATTERNS],
             preprocessors: TEST_PATTERNS.reduce((acc, pattern) => {
                 acc[pattern] = ["webpack"];
                 return acc;

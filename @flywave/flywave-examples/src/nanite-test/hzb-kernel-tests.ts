@@ -354,6 +354,12 @@ function compareWithCpu(
 /**
  * 把主视图"上一帧金字塔"的全部格子写成常量并让割重跑（skipHzb：主视图的金字塔每帧由上一帧场景深度重建，
  * 关掉重建后伪造内容一直有效）。
+ *
+ * 存储按容量分配（UE FPackedViewParams::RasterContextSize）：`shared.levelCount` 是容量级数，
+ * 级表长 = 容量级数 × 3，格子一直填到缓冲末尾（整份容量）。活动视图只是容量的子矩形，所以只
+ * 校验活动布局内的格子（`activeFloatCount`）：容量尾部在活动视图变小后本来就不会被建塔内核写，
+ * 伪造值留在那里不代表任何割读到的内容。CPU 参照仍按级表索引（表里写的是活动 base），校验范围
+ * 变化不削弱对账。
  */
 async function forgeMainPyramid(
     renderer: WebGPURenderer,
@@ -372,8 +378,12 @@ async function forgeMainPyramid(
     for (const pipeline of pipelines) pipeline.invalidateCut();
     await waitFrames(3);
     const pyramid = new Float32Array(await renderer.getArrayBufferAsync(shared.hzbAttr));
-    for (let i = levels * 3; i < pyramid.length; i++) {
-        if (pyramid[i] !== value) throw new Error(`the forged pyramid was rebuilt (cell ${i} = ${pyramid[i]})`);
+    const activeFloats: number = shared.activeFloatCount;
+    const activeEnd = pyramid.length < activeFloats ? pyramid.length : activeFloats;
+    for (let i = levels * 3; i < activeEnd; i++) {
+        if (pyramid[i] !== value) {
+            throw new Error(`the forged pyramid was rebuilt (cell ${i} = ${pyramid[i]})`);
+        }
     }
     return pyramid;
 }

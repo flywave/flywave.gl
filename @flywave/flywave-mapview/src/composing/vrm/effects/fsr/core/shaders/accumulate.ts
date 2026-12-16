@@ -19,7 +19,11 @@ import { assembleShader } from './wgsl';
  * 3. Rein in stale history: clip it to the YCoCg variance AABB of the
  *    current neighborhood, and cut its weight by the disocclusion mask.
  * 4. Blend, tracking the accumulated sample count in the alpha channel so
- *    fresh regions converge fast while stable ones stay smooth.
+ *    fresh regions converge fast while stable ones stay smooth. Under motion
+ *    the history's weight is additionally capped (UE TSR's motion validity
+ *    clamp, `historyWeightAmplitude`/`invHistoryPixelSpeed` uniforms) so a
+ *    reprojected history cannot be averaged into a low-pass; the cap is a
+ *    floor on the current-frame weight `alpha`, it is exactly 0 at rest.
  *
  * Accumulation happens in invertible-tonemap space (see `WGSL_TONEMAP`) so
  * HDR fireflies cannot dominate the running average.
@@ -390,6 +394,47 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let newCount = min(sampleCount + 1.0, C.maxAccumulation);
     let baseAlpha = clamp(confidence / newCount, 1.0 / C.maxAccumulation, 1.0);
     var alpha = max(baseAlpha * (1.0 - LOCK_HISTORY_BOOST * lockLife), 1.0 / (C.maxAccumulation * 2.0));
+    //* History-Weight Clamping (UE TSR's motion validity clamp)
+    // TSRUpdateHistory.usf:1259-1282:
+    //   MaxValidity = 1 - WeightClampingPixelSpeedAmplitude
+    //                     * saturate(OutputPixelVelocity * InvWeightClampingPixelSpeed);
+    //   MaxValidity = max(MaxValidity, |FilteredLuma - PrevHistoryLuma|
+    //                                  / max(FilteredLuma, PrevHistoryLuma));
+    //   PrevWeight  = min(PrevWeight, MaxValidity);
+    // PrevWeight is the history's normalized blend weight, which is (1 - alpha)
+    // here, so the cap arrives as a floor on alpha. At zero motion the floor is
+    // exactly 0 and the pass stays bit-identical; amplitude 0 disables the term.
+    // Applied AFTER the lock boost (the luma floor below is what keeps a locked
+    // thin feature's history under motion) and BEFORE the reactive mix.
+    if (C.historyWeightAmplitude > 0.0) {
+        // OutputPixelVelocity = length(ReprojectionVector * HistoryInfo_ViewportSize)
+        // (TSRUpdateHistory.usf:837). ReprojectionVector is an NDC delta — the
+        // viewport spans 2 NDC units — and the history buffer is the display
+        // grid (TSRCommon.ush:190; ScreenPass.h:228 "viewport size in pixels"),
+        // so the unit is "NDC x display px" = 2x a display pixel per frame.
+        // motion is a UV delta, so *2 restores the NDC span and *displaySize
+        // the pixel scale; renderSize would tie the threshold to the upscale
+        // ratio (UE divides InvWeightClampingPixelSpeed by
+        // OutputToHistoryResolutionFraction to prevent exactly that).
+        let pixelVelocity = length(motion * (2.0 * C.displaySize));
+        var maxValidity = 1.0 - C.historyWeightAmplitude *
+            clamp(pixelVelocity * C.invHistoryPixelSpeed, 0.0, 1.0);
+        // Stability floor: a high-contrast edge keeps its history instead of
+        // flickering (TSRUpdateHistory.usf:1269-1274). UE compares Luma4 of the
+        // LINEAR filtered input against the LINEAR clamped history
+        // (TSRColorSpace.ush:167-190); ours are conditioned, so undo the
+        // invertible tonemap on both sides. Luma4's *4 cancels in the ratio.
+        let curLuma = luma4(tonemapInvert(current));
+        let histLuma = luma4(tonemapInvert(rectifiedHistory));
+        let lumaMax = max(curLuma, histLuma);
+        // 0/0 guard (a black texel pair): UE lets this through, but a NaN here
+        // would poison alpha and, through it, the stored history. Deliberate
+        // deviation from UE, asserted by the FsrHistoryWeightClamp tests.
+        if (lumaMax > 1.0e-5) {
+            maxValidity = max(maxValidity, abs(curLuma - histLuma) / lumaMax);
+        }
+        alpha = max(alpha, 1.0 - maxValidity);
+    }
     // Snap reactive pixels toward the current frame regardless of accumulation.
     alpha = mix(alpha, 1.0, REACTIVE_STRENGTH * reactivity);
     let result = mix(rectifiedHistory, current, alpha);

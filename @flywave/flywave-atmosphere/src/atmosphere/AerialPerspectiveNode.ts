@@ -23,11 +23,7 @@ import { type NodeBuilder, type Texture, type TextureNode } from "three/webgpu";
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { rayEllipsoidIntersection } from "../tsl/math";
 import { TempNode, type Node } from "../tsl/node";
-import {
-    depthToViewZ,
-    scenePassLoad,
-    screenToPositionView
-} from "../tsl/transformations";
+import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
 import { hashValues, isWebGPU } from "../tsl/utils";
 import { getAtmosphereContext } from "./AtmosphereContext";
 import { getIndirectLuminanceToPoint, getSplitIlluminance } from "./runtime";
@@ -36,6 +32,25 @@ const CAMERA = "CAMERA";
 const BACKDROP = "BACKDROP";
 
 type AerialPerspectiveNodeScope = typeof CAMERA | typeof BACKDROP;
+
+/**
+ * The cloud overlay composited over a scene colour — the expression
+ * `AerialPerspectiveNode` ends with (simple alpha blend, matching the original
+ * `cloudsEffect.frag`, which has no depth edge masking). `overlay` is the
+ * cloud colour with its coverage in alpha.
+ *
+ * Exported for the graph that evaluates the aerial perspective inside a
+ * temporal upscaler: there the overlay is applied after the upscaler, at
+ * display resolution, through the same expression.
+ *
+ * @param colorNode - The scene colour under the clouds.
+ * @param overlayNode - The cloud overlay (rgb = color, a = coverage).
+ * @return The composited color.
+ */
+export const overCloudOverlay = (
+    colorNode: Node<"vec3">,
+    overlayNode: Node<"vec4">
+): Node<"vec3"> => colorNode.mul(overlayNode.a.oneMinus()).add(overlayNode.rgb);
 
 export class AerialPerspectiveNode extends TempNode {
     static override get type(): string {
@@ -66,16 +81,56 @@ export class AerialPerspectiveNode extends TempNode {
     // AerialPerspective composites clouds at the end (matches reference overlay).
     cloudOverlayTexture: Texture | null = null;
 
+    /**
+     * Whether `setup` composites the cloud overlay over the result (default).
+     * The FSR graph clears it on the aerial instance that feeds the upscaler
+     * and composites the overlay after the upscaler instead, through
+     * `overCloudOverlay` at display resolution. Read in `setup`: set it before
+     * the node enters a graph.
+     */
+    compositeCloudOverlay = true;
+
+    // The nodes that sample the two cloud buffers. CloudRenderNode ping-pongs
+    // its output between two buffers, so a different texture object has to
+    // reach the shader every frame. That is a binding update — assign the
+    // texture to a node that stays in the graph (`TextureNode.value`, which
+    // three's sampled-texture binding picks up every frame) — not a graph
+    // change. Raising `needsUpdate` on every swap bumped `version` twice a
+    // frame without re-running `setup` (three r187, measured: 0 setups in 120
+    // frames), so the shader kept the buffer bound at the first build and the
+    // clouds refreshed every other frame: they moved in two-frame steps
+    // whenever the camera moved.
+    private m_cloudShadowLengthTextureNode: TextureNode | null = null;
+    private m_cloudOverlayTextureNode: TextureNode | null = null;
+
     setCloudShadowLength(tex: Texture | null): void {
-        if (this.cloudShadowLengthTexture !== tex) {
-            this.cloudShadowLengthTexture = tex;
+        if (this.cloudShadowLengthTexture === tex) {
+            return;
+        }
+        // Only the presence of the input changes the graph.
+        const structural = (this.cloudShadowLengthTexture == null) !== (tex == null);
+        this.cloudShadowLengthTexture = tex;
+        if (tex != null) {
+            this.m_cloudShadowLengthTextureNode ??= texture(tex);
+            this.m_cloudShadowLengthTextureNode.value = tex;
+        }
+        if (structural) {
             this.needsUpdate = true;
         }
     }
 
     setCloudOverlay(tex: Texture | null): void {
-        if (this.cloudOverlayTexture !== tex) {
-            this.cloudOverlayTexture = tex;
+        if (this.cloudOverlayTexture === tex) {
+            return;
+        }
+        // Only the presence of the input changes the graph.
+        const structural = (this.cloudOverlayTexture == null) !== (tex == null);
+        this.cloudOverlayTexture = tex;
+        if (tex != null) {
+            this.m_cloudOverlayTextureNode ??= texture(tex);
+            this.m_cloudOverlayTextureNode.value = tex;
+        }
+        if (structural) {
             this.needsUpdate = true;
         }
     }
@@ -166,7 +221,9 @@ export class AerialPerspectiveNode extends TempNode {
         // AerialPerspective reads cloud shadowLengthBuffer after clouds render.
         let effectiveShadowLengthNode = shadowLengthNode;
         if (this.cloudShadowLengthTexture != null) {
-            const cloudShadowLen = texture(this.cloudShadowLengthTexture).sample(viewportUV).r;
+            this.m_cloudShadowLengthTextureNode ??= texture(this.cloudShadowLengthTexture);
+            this.m_cloudShadowLengthTextureNode.value = this.cloudShadowLengthTexture;
+            const cloudShadowLen = this.m_cloudShadowLengthTextureNode.sample(viewportUV).r;
             const cloudShadowLenVec2 = vec2(cloudShadowLen, float(0));
             effectiveShadowLengthNode =
                 shadowLengthNode != null
@@ -390,9 +447,11 @@ export class AerialPerspectiveNode extends TempNode {
 
             // Composite clouds (simple alpha blend, matching the original
             // cloudsEffect.frag which does NOT have depth edge masking).
-            if (this.cloudOverlayTexture != null) {
-                const overlay = texture(this.cloudOverlayTexture).sample(viewportUV);
-                luminance.rgb.assign(luminance.rgb.mul(overlay.a.oneMinus()).add(overlay.rgb));
+            if (this.cloudOverlayTexture != null && this.compositeCloudOverlay) {
+                this.m_cloudOverlayTextureNode ??= texture(this.cloudOverlayTexture);
+                this.m_cloudOverlayTextureNode.value = this.cloudOverlayTexture;
+                const overlay = this.m_cloudOverlayTextureNode.sample(viewportUV);
+                luminance.rgb.assign(overCloudOverlay(luminance.rgb, overlay));
             }
 
             return luminance;

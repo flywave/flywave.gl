@@ -84,13 +84,14 @@ const clamp = (v: number, lo: number, hi: number): number => Math.min(hi, Math.m
  * queries, shadow map rendering. This assumption means it may drop
  * ResolutionFraction lower than needed, or be slower to increase resolution.
  *
- * What is measured differs from UE in one way, on purpose: a browser page
- * has no reliable GPU-busy timer, so the caller feeds the END-TO-END frame
- * interval instead of `TotalFrameGPUBusyTimeMs`. That is the conservative
- * choice — whatever the bottleneck, the picture gets cheaper when frames run
- * long — and it is why this port has no counterpart of
- * `r.DynamicRes.UseCPUTimeLogic` (UE's legacy game / render thread bound
- * checks, off by default there too).
+ * What is measured, and how, is the caller's job: `ViewRenderManager` feeds
+ * the frame's GPU busy time — the render and compute passes drained from
+ * three's timestamp query pools plus the FSR core's own timer (its compute
+ * runs outside three's backend) — as `TotalFrameGPUBusyTimeMs` stands in UE.
+ * Frame intervals are not usable as a load measure: under vsync they equal the
+ * refresh period whether the GPU is idle or saturated. There is accordingly no
+ * counterpart of `r.DynamicRes.UseCPUTimeLogic` (UE's legacy game / render
+ * thread bound checks, off by default there too).
  */
 export class DynamicResolutionHeuristic {
     private readonly m_settings: IDynamicResolutionSettings;

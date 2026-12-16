@@ -26,6 +26,11 @@ import {
     type HlodTileHost,
     type HlodTileLoadRequest
 } from "./HlodTile";
+import { HlodTemporalLodState } from "./HlodTemporalLod";
+import {
+    calculateHlodFovDistanceScale,
+    type HlodViewDistanceScaleConfig
+} from "./HlodViewDistanceScale";
 
 /** Events emitted by {@link HlodSystem}. */
 export enum HlodSystemEventNames {
@@ -65,6 +70,13 @@ export interface HlodFrameState {
     /** Camera position in world coordinates, i.e. the frame of `tile.anchor`. */
     cameraPosition: Vector3Like;
     /**
+     * Render time in seconds. Required for the UE temporal LOD transition;
+     * without it the distance-band fade is used (see `temporalLodTransition`).
+     */
+    timeSeconds?: number;
+    /** Vertical field of view in degrees, for FOV-scaled draw distances. */
+    fieldOfViewDegrees?: number;
+    /**
      * Optional world-space frustum (same frame as {@link cameraPosition}).
      * Tiles outside it keep their load state but are not drawn.
      */
@@ -99,6 +111,18 @@ export interface HlodSystemOptions {
     onNeedsUpdate?: () => void;
     /** Extra switch-back hysteresis in metres (default 0; `fadeRange` always applies). */
     hysteresisDistance?: number;
+    /**
+     * Use the UE `FTemporalLODState` dithered hand-over instead of the
+     * distance-band fade: level selection is instantaneous, the two levels
+     * cross-fade over `lod.TemporalLag` (0.5 s). Requires `timeSeconds` on every
+     * frame. Mirrors UE's `lod.TemporalLag` / `bDisableDistanceBasedFadeTransitions`.
+     */
+    temporalLodTransition?: boolean;
+    /**
+     * UE scalability values for FOV-scaled HLOD draw distances. When omitted,
+     * the scale is 1 (UE `r.ViewDistanceScale.FieldOfViewAffectsHLOD = 0`).
+     */
+    viewDistanceScale?: HlodViewDistanceScaleConfig;
     /**
      * Maximum number of proxy loads in flight (default unlimited). Loading a
      * level synchronously parses large GLB/Nanite structures; a finite value
@@ -141,6 +165,12 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
     private readonly m_sceneRoot: Object3D;
     private readonly m_onNeedsUpdate?: () => void;
     private readonly m_hysteresisDistance: number;
+    private readonly m_temporalLodTransition: boolean;
+    private readonly m_viewDistanceScale?: HlodViewDistanceScaleConfig;
+    private m_temporalActive = false;
+    private readonly m_temporalLod = new HlodTemporalLodState();
+    /** Active dithered hand-over per root (UE: nodes currently fading). */
+    private readonly m_rootFades = new Map<string, { from: number; to: number }>();
     private readonly m_loadConcurrency: number;
     private m_activeLoads = 0;
     private readonly m_loadQueue: Array<{
@@ -168,6 +198,8 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         this.m_hasSource = typeof options.sceneAdapter?.setSourceState === "function";
         this.m_onNeedsUpdate = options.onNeedsUpdate;
         this.m_hysteresisDistance = Math.max(0, options.hysteresisDistance ?? 0);
+        this.m_temporalLodTransition = options.temporalLodTransition ?? false;
+        this.m_viewDistanceScale = options.viewDistanceScale;
         const concurrency = options.proxyLoadConcurrency ?? Number.POSITIVE_INFINITY;
         if (!(concurrency > 0)) {
             throw new Error("[hlod] proxyLoadConcurrency must be > 0");
@@ -337,6 +369,7 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         this.m_roots = roots;
         this.m_children = children;
         this.m_rootLevelIndices.clear();
+        this.m_rootFades.clear();
         this.m_manifest = manifest;
         this.m_baseUrl = baseUrl;
 
@@ -359,6 +392,24 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         if (this.m_disposed || !this.m_manifest) {
             return false;
         }
+        const time = state.timeSeconds;
+        const temporal =
+            this.m_temporalLodTransition && typeof time === "number" && Number.isFinite(time);
+        this.m_temporalActive = temporal;
+        const sampleBefore = temporal ? this.m_temporalLod.sampleTime : 0;
+        if (temporal) {
+            const camera = state.cameraPosition;
+            this.m_temporalLod.update(time!, [camera.x, camera.y, camera.z]);
+        }
+        // UE's dither window ends when the next camera sample is taken: after
+        // that, T belongs to the following pair of samples, not to this fade.
+        const sampled = temporal && this.m_temporalLod.sampleTime !== sampleBefore;
+        const blend = temporal ? this.m_temporalLod.transition(time!) : 0;
+        const config = this.m_viewDistanceScale;
+        const fovScale =
+            config && config.fieldOfViewAffectsHlod && Number.isFinite(state.fieldOfViewDegrees)
+                ? calculateHlodFovDistanceScale(state.fieldOfViewDegrees!, config)
+                : 1;
         let changed = false;
         for (const root of this.m_roots) {
             const distance = distanceToBox(state.cameraPosition, root.worldBounds);
@@ -366,11 +417,30 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
             // The hysteresis state follows the distance-selected level; the
             // rendered level may fall back to a coarser ready proxy while the
             // selected one is still loading (no blank region during a teleport).
-            const desiredIndex = this.selectLevel(distance, previous);
+            const desiredIndex = this.selectLevel(distance, previous, fovScale);
             this.m_rootLevelIndices.set(root.id, desiredIndex);
+            let fade: { from: number; to: number; weight: number } | undefined;
+            if (temporal) {
+                if (desiredIndex !== previous) {
+                    if (previous >= 0) {
+                        this.m_rootFades.set(root.id, { from: previous, to: desiredIndex });
+                    } else {
+                        this.m_rootFades.delete(root.id);
+                    }
+                } else if (sampled) {
+                    this.m_rootFades.delete(root.id);
+                }
+                const active = this.m_rootFades.get(root.id);
+                if (active) {
+                    if (blend >= 1) {
+                        this.m_rootFades.delete(root.id);
+                    } else {
+                        fade = { ...active, weight: blend };
+                    }
+                }
+            }
             const effectiveIndex = this.effectiveLevelIndex(root, desiredIndex, state);
-            changed =
-                this.evaluate(root, 1, desiredIndex, effectiveIndex, distance, state) || changed;
+            changed = this.evaluate(root, 1, desiredIndex, effectiveIndex, state, fade) || changed;
         }
         for (const tile of this.m_tiles) {
             tile.syncFrame(state.cameraPosition);
@@ -385,6 +455,7 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         this.m_disposed = true;
         this.pumpLoads();
         this.disposeTiles();
+        this.m_rootFades.clear();
         this.m_levels = [];
         this.m_manifest = undefined;
         this.removeAllEventListeners();
@@ -499,7 +570,7 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
      * retained down to `minVisibleDistance - max(fadeRange, hysteresis)` so the
      * selection cannot flap around a threshold.
      */
-    private selectLevel(distance: number, currentIndex: number): number {
+    private selectLevel(distance: number, currentIndex: number, fovScale: number = 1): number {
         for (let index = this.m_levels.length - 1; index >= 0; index--) {
             const level = this.m_levels[index];
             const threshold =
@@ -508,7 +579,9 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
                           Math.max(level.fadeRange, this.m_hysteresisDistance)
                       )
                     : level.minVisibleDistance;
-            if (distance >= threshold) {
+            // UE scales both draw-distance bounds by FOVDistanceScaleSq; the
+            // squared CVar reduces to multiplying the scalar threshold by scale.
+            if (distance >= threshold * fovScale) {
                 return index;
             }
         }
@@ -529,6 +602,11 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
      * while the desired level is not ready: a ready coarser level then covers
      * the region instead of leaving a hole.
      *
+     * The level selection is rooted at the coarse cell, but every node's fade
+     * weight uses its own bounds distance (UE `SceneVisibility.cpp:6288-6292`):
+     * two children of the same root can be hundreds of metres apart and must
+     * not inherit the root's dither coverage.
+     *
      * The tile covers the selected level's fade weight (finer levels cover
      * whatever a coarser level leaves over, which cross-fades the levels); the
      * leftover is handed to the children and, on a leaf tile, to the source
@@ -545,8 +623,8 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         remaining: number,
         desiredIndex: number,
         activeIndex: number,
-        distance: number,
-        state: HlodFrameState
+        state: HlodFrameState,
+        fade?: { from: number; to: number; weight: number }
     ): boolean {
         tile.setDistance(distanceToBox(state.cameraPosition, tile.worldBounds));
         const inFrustum = !state.frustum || state.frustum.intersectsBox(tile.worldBounds);
@@ -563,7 +641,7 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
                 // hand-over has something to hand over to.
                 if (
                     tile.level.fadeRange > 0 &&
-                    distance < tile.level.minVisibleDistance + tile.level.fadeRange
+                    tile.distance < tile.level.minVisibleDistance + tile.level.fadeRange
                 ) {
                     for (const child of children) {
                         child.requestProxy();
@@ -581,7 +659,21 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
                 tile.requestProxy();
             }
         }
-        if (tile.status === "ready" && inFrustum && tile.level.index <= activeIndex) {
+        if (fade && tile.status === "ready" && inFrustum) {
+            // UE dithered hand-over: the fading-out level keeps (1 - T) of the
+            // pixels and the fading-in level takes T. Unequal levels stay dark
+            // for this root; the leftover is passed to its finer children.
+            let weight = 0;
+            if (tile.level.index === fade.to) {
+                const finerReady = children.every(child => child.status === "ready");
+                weight = finerReady ? fade.weight : 0;
+            } else if (tile.level.index === fade.from) {
+                weight = 1 - fade.weight;
+            }
+            // The two sides are complementary shares of the root region, so
+            // they are not multiplied by `remaining` again.
+            cover = weight;
+        } else if (tile.status === "ready" && inFrustum && tile.level.index <= activeIndex) {
             if (isActive) {
                 if (desiredIndex !== activeIndex) {
                     // Coarser fallback while the desired level is not ready:
@@ -594,10 +686,13 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
                     // source band the finest level never fades against the host's
                     // source data, so it always covers its full share.
                     const finerReady = children.every(child => child.status === "ready");
+                    // Without a temporal hand-over the distance band is the
+                    // fade driver; with one, the active level is fully opaque
+                    // except while a fade is in progress.
                     const weight =
-                        !this.m_hasSource && tile.level.index === 0
+                        this.m_temporalActive || (!this.m_hasSource && tile.level.index === 0)
                             ? 1
-                            : tile.level.proxyWeightAt(distance);
+                            : tile.level.proxyWeightAt(tile.distance);
                     cover = (finerReady ? weight : 1) * remaining;
                 }
             } else {
@@ -615,8 +710,7 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         }
         for (const child of children) {
             changed =
-                this.evaluate(child, leftover, desiredIndex, activeIndex, distance, state) ||
-                changed;
+                this.evaluate(child, leftover, desiredIndex, activeIndex, state, fade) || changed;
         }
         return changed;
     }

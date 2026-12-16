@@ -91,6 +91,7 @@ import {
     mat4,
     max,
     min,
+    mrt,
     nodeObject,
     normalize,
     positionGeometry,
@@ -119,6 +120,8 @@ import {
     getResolveViz,
     type GpuCutPipeline
 } from "./NaniteCutPipeline";
+import type { NaniteVelocityProvider } from "./NaniteSystem";
+import { resolvePlaneNdcZ } from "./NaniteVelocityMath";
 import { NANITE_CULLING_FLAG, VISIBLE_CLUSTER_DWORDS } from "./NaniteVisibleCluster";
 import type { NaniteWpoBinding } from "./NaniteWorldPositionOffset";
 import {
@@ -143,6 +146,11 @@ import type { VisibilityWriteMode } from "./NaniteCapabilities";
 
 type StorageNode = ReturnType<typeof storage>;
 
+/**
+ * three 的 `mrtNode` 只在 `NodeMaterial` 上声明（Material 基类没有）。resolve 材质恒为
+ * 节点材质（克隆自工厂材质，`clone()` 保留 mrtNode 槽位），这里只借用该槽位。
+ */
+type MrtMaterial = Material & { mrtNode: unknown };
 
 /**
  * 由可见簇记录 + 簇内三角形号解码出的一个三角形（UE ClusterRasterize 的
@@ -848,6 +856,19 @@ export class NaniteSoftwareRaster {
     /** resolve 材质的 screen-door 节点（每个材质一份，逐帧改覆盖率） */
     private readonly m_resolveDithers = new WeakMap<Material, ScreenDoorFade>();
     /**
+     * 速度 MRT 提供者（`ViewRenderManager`，见 `NaniteVelocityProvider`）。resolve 材质是
+     * 全屏三角形，`positionNode` 是相机射线上常数 z0 平面上的点——只能用于着色；速度必须
+     * 用 resolve 已经算出的**逐像素真实世界点**（阴影查找同款）。null = 不注入覆盖。
+     */
+    private m_velocityProvider: NaniteVelocityProvider | null = null;
+    /**
+     * 逐像素速度节点构造器（provider 的绑定副本；provider 未实现该方法时为 null）。
+     * 绑定一次，构建期与后补 provider 时共用。
+     */
+    private m_velocityBuild: ((worldPos: any) => any) | null = null;
+    /** resolve 材质的逐像素 RTE 世界点（与材质一对一；供 provider 晚到/更换时重建 mrtNode） */
+    private readonly m_resolveVelocityWorldPos = new WeakMap<Material, any>();
+    /**
      * 资产的 WPO 材质图（UE MaterialShader.EvaluateWorldPositionOffset 的本仓对应）；null = 资产没有
      * WPO，内核与 resolve 不生成任何 WPO 代码。
      */
@@ -1072,7 +1093,7 @@ export class NaniteSoftwareRaster {
             }
         }
         this.m_uResolveDepth.value =
-            depthCount > 0 ? Math.min(0.98, Math.max(0.02, depthSum / depthCount)) : 0.5;
+            depthCount > 0 ? resolvePlaneNdcZ(depthSum / depthCount) : 0.5;
         const host = this.m_resolveMeshes[0];
         if (host) {
             this.m_uInvModel.value.copy(host.matrixWorld).invert();
@@ -1157,6 +1178,38 @@ export class NaniteSoftwareRaster {
 
     get resolveMeshes(): Mesh[] {
         return this.m_resolveMeshes;
+    }
+
+    /**
+     * 速度 MRT 提供者（`ViewRenderManager`）。resolve 材质的 `positionNode` 是相机射线在
+     * 常数 NDC 深度 z0 平面上的点（`buildResolveMeshes` 的着色近似），用它算速度会把
+     * 平移项按 z0 放大：z0 被 `Math.max(0.02, …)` 钳到 25 m（near=0.5），实测 108 m 树冠
+     * 偏 4.1×、499 m 偏 19×。这里给每个 resolve 材质挂**材质级 velocity MRT 覆盖**，用
+     * resolve 已算好的逐像素真实世界点（与阴影查找同一个点）。
+     *
+     * provider 晚到/更换时对已建材质原地重建（`needsUpdate`）；正常时序下
+     * `MapView.updateNaniteInstances` 在第一次 Nanite 帧之前注入，构建期即可生效。
+     */
+    setVelocityProvider(provider: NaniteVelocityProvider | null): void {
+        // Bind at extraction: an unbound method reference is flagged by lint and
+        // would lose the manager's `this`.
+        const build = provider?.buildPerPixelVelocityNode?.bind(provider) ?? null;
+        this.m_velocityProvider = build != null ? provider : null;
+        this.m_velocityBuild = build;
+        this.applyResolveVelocityMrt();
+    }
+
+    /** 给已建的 resolve 材质重设（或清除）velocity 的材质级 MRT 覆盖。 */
+    private applyResolveVelocityMrt(): void {
+        for (const mesh of this.m_resolveMeshes) {
+            const material = mesh.material as Material | null;
+            if (material == null) continue;
+            const worldPos = this.m_resolveVelocityWorldPos.get(material);
+            const build = this.m_velocityBuild;
+            const velocity = build != null && worldPos != null ? build(worldPos) : null;
+            (material as MrtMaterial).mrtNode = velocity != null ? mrt({ velocity }) : null;
+            material.needsUpdate = true;
+        }
     }
 
     /**
@@ -1381,7 +1434,9 @@ export class NaniteSoftwareRaster {
         const viewport = this.m_uViewport;
         // 当前写入半区基址（可见性缓冲 = parity 乒乓；深度专用 = 0）
         const curBase = vis.curBase().toVar();
-        const viewportX = uint(viewport.x).toVar();
+        // 行跨距 = 可见性缓冲（光栅上下文）的宽度：视图是缓冲的子矩形（UE ViewRect /
+        // RasterContextSize），FSR 缩放下 m_uViewport 小于缓冲，像素位置仍按视图换算
+        const stride = uint(this.m_vis.width).toVar();
         // UE PackVisPixelX（NaniteDataDecode.ush:890-893）：((可见簇下标 + 1) << 8) | 三角形号；
         // 高 6 位 = 本光栅器的 pipelineId（可见簇下标 < 2^17，+1 后再移 8 位不越 26 位）
         const payload = uint(this.pipelineId)
@@ -1437,7 +1492,7 @@ export class NaniteSoftwareRaster {
                 // FVisBufferPixel::EarlyDepthTest / Write（NaniteWritePixel.ush:48-95）：
                 // Depth = saturate( Depth ); DepthInt = asuint( Depth );
                 const depthInt = floatBitsToUint(clamp(deviceZ, 0.0, 1.0)).toVar();
-                const pixelIndex = curBase.add(y.mul(viewportX)).add(x).toVar();
+                const pixelIndex = curBase.add(y.mul(stride)).add(x).toVar();
                 const passed = uint(1).toVar();
                 if (pass === "payload") {
                     // 本仓两遍回退的载荷遍（UE 无此遍：64 位图像原子单遍写 value+depth）：
@@ -1796,13 +1851,15 @@ export class NaniteSoftwareRaster {
 
     // ---------------- resolve ----------------
 
-    /** 像素下标（depthNode / colorNode 共用表达式） */
+    /**
+     * 像素下标（depthNode / colorNode 共用表达式）。片元坐标是场景 pass 渲染目标的
+     * 像素（three `screenCoordinate`）= Nanite 视图的像素；行跨距取可见性缓冲的宽度
+     * （视图是缓冲的子矩形），与光栅内核的写入下标同一式。
+     */
     private pixelIndex(): Node {
         const x = int(floor(screenCoordinate.x));
         const y = int(floor(screenCoordinate.y));
-        return uint(y)
-            .mul(uint(this.m_uViewport.x))
-            .add(uint(x));
+        return uint(y).mul(uint(this.m_vis.width)).add(uint(x));
     }
 
     private buildResolveMeshes(): void {
@@ -2048,12 +2105,29 @@ export class NaniteSoftwareRaster {
             // 正确、距离按 z0 平面近似）——拿它去查阴影图位置不对：软件路径因此既收不到真实
             // 阴影、也不出现斜面自遮挡，与硬件段（真实位置）的受影不一致（实机：同一张阴影图，
             // 变暗像素 7.7% vs 46%）。UE 的 compute 材质 pass 用 VisBuffer 重建的 PixelPosition。
-            material.receivedShadowPositionNode = perspSample(
-                shifted.c,
-                worldPos0,
-                worldPos1,
-                worldPos2
-            ).toVar();
+            const worldPosPx = perspSample(shifted.c, worldPos0, worldPos1, worldPos2).toVar();
+            material.receivedShadowPositionNode = worldPosPx;
+            // 速度 MRT 覆盖（材质级 mrtNode）：同一个逐像素世界点必须同时喂给速度。
+            // 不然 three 会用 positionNode 的 z0 平面假点——那是着色近似（fog/IBL 距离），
+            // 平移项会按 z0 放大（z0 = clamp(均值原点 NDC z, [0.02, 0.98])，near=0.5 时下限
+            // 25 m；实测 108 m 树冠偏 4.1×、499 m 偏 19×）。UE 的 Nanite 速度同样是逐像素
+            // 从 SvPosition + VisBuffer 深度重建（NaniteVertexDeformation.ush:348、
+            // NaniteDepthExport.usf:185），与本点等价（深度 = 三顶点 clip z 的透视插值）。
+            //
+            // 与 UE 的有意偏离（WPO）：NaniteExportGBuffer.usf:125 原文
+            //   "Don't output velocity here for WPO clusters, as their velocity must be
+            //    calculated in the base pass."
+            // ——UE 的 depth-export 给 WPO 簇写 0，随后 base pass 的逐顶点
+            // LocalToWorld/PrevLocalToWorld 会覆盖它。flywave 的 resolve 就是最终着色，
+            // 没有后续 base pass；写 0 会让风摆像素在相机运动时完全不重投影，比现状更差。
+            // 因此这里保留相机项（WPO 位移按当前帧求值，风摆运动本身仍不进速度）。
+            this.m_resolveVelocityWorldPos.set(material, worldPosPx);
+            if (this.m_velocityBuild != null) {
+                const velocity = this.m_velocityBuild(worldPosPx);
+                if (velocity != null) {
+                    (material as MrtMaterial).mrtNode = mrt({ velocity });
+                }
+            }
 
             // UV 导数（UV 单位）
             const ddxUv = perspSample(shifted.x, uv0Var, uv1Var, uv2Var)

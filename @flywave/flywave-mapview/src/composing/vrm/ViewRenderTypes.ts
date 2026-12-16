@@ -480,6 +480,18 @@ export interface IViewRenderManager {
      */
     updateCameraTranslation(cameraWorldPosition: THREE.Vector3): void;
     /**
+     * NDC velocity (current − previous) for an arbitrary RTE world point, for
+     * consumers that know the point per FRAGMENT (fullscreen resolve
+     * materials). Uses the same unjittered view-projection pair and camera
+     * delta as the scene pass's velocity MRT. Optional: managers without a
+     * temporal consumer need not implement it.
+     *
+     * @param worldPos - RTE world position node (vec3)
+     * @returns the velocity node, or null when no temporal consumer exists (the
+     *   caller must then leave its material MRT untouched)
+     */
+    buildPerPixelVelocityNode?(worldPos: unknown): unknown;
+    /**
      * Counts a rendered frame for the dynamic resolution heuristic's GPU cost
      * probe. Called after every rendered frame; a no-op while the FSR
      * antialiasing or its dynamic resolution is off.
@@ -492,6 +504,30 @@ export interface IViewRenderManager {
     resetDynamicResolution(): void;
     /** Resolution fraction the dynamic resolution heuristic renders at (1 = display); NaN while it is off. */
     readonly dynamicResolutionFraction: number;
+    /**
+     * UE `EPrimaryScreenPercentageMethod::TemporalUpscale`: the primary view is
+     * rendered below the output resolution and reconstructed by a temporal
+     * upscaler (FSR here — the only mode that also scales the scene pass, see
+     * `getScenePassSize`). Only this method gets the Nanite
+     * `r.Nanite.ViewMeshLODBias` compensation: UE drops to `SpatialUpscale`
+     * unless the AA method is temporal-accumulation based
+     * (SceneRendering.cpp:3658-3668), so spatial-only modes keep the
+     * scene-pass pixel target as is.
+     */
+    readonly isTemporalUpscaling: boolean;
+    /**
+     * Decides the scene pass resolution for the frame in progress (the dynamic
+     * resolution heuristic), idempotent within a frame. Call it before
+     * `getScenePassSize` when a consumer must share the scene pass's pixel grid.
+     */
+    prepareScenePassResolution(): void;
+    /**
+     * Pixel size of the scene pass render target for the frame in progress:
+     * floor(drawing buffer × the pass's resolution scale). Consumers that
+     * address the scene pass in texels (the Nanite view) use this size, not
+     * the drawing buffer — with FSR the two differ.
+     */
+    getScenePassSize(target: THREE.Vector2): THREE.Vector2;
     /**
      * Measured GPU cost of one frame in ms under the FSR path: three's render
      * passes plus the FSR core's compute passes. 0 until the first readback

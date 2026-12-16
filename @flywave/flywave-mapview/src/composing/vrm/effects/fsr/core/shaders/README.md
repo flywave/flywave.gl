@@ -533,15 +533,33 @@ compute-pass sum, not fetch count alone.
 
 #### Accumulation model (`accumulate.ts`)
 
-- **Current status:** Custom replacement.
+- **Current status:** Custom replacement; **motion-dependent history weight parity adopted
+  (2026-12-14)**. The blend weight now carries UE TSR's motion validity clamp
+  (`TemporalSuperResolution/TSRUpdateHistory.usf:1259-1282`,
+  `r.TSR.Velocity.WeightClamping*`): under motion the history's share is capped at
+  `1 - amplitude * clamp(pixelVelocity * invPixelSpeed, 0, 1)` (raised by a luma-stability
+  floor on LINEAR Luma4 of current vs rectified history), arriving as a floor on `alpha`
+  after the lock boost and before the reactive mix. Defaults 0.75 / 1.0 are UE 5.9's
+  derived values (`1 - 4 / History.SampleCount(16)`, `WeightClampingPixelSpeed 1.0`); the
+  5.8-era C++ is not in the local checkout. The pixel velocity is
+  `length(motion * 2 * displaySize)` — UE's `OutputPixelVelocity` unit is an NDC delta
+  times the history viewport in pixels, i.e. twice a display pixel per frame. CPU
+  reference: `core/historyWeightClamp.ts`; tests: `test/FsrHistoryWeightClampTest.ts`.
 - **Local implementation:** Stores a capped display-resolution sample counter in history
   alpha and derives blending around that counter.
 - **FSR 3.1.5 behavior:** Uses render-resolution-informed, motion-dependent history/current
   weights and stores lock lifetime in history alpha.
-- **Why it differs / evidence confidence — Unclear:** The local state and weights are
-  internally coupled, but no verified rationale explains replacing the source model.
-  Since this began as a direct port, the replacement should not be treated as accepted
-  solely because it exists.
+- **Why it differs / evidence confidence — Understood (documented deviations):** the local
+  state and weights are internally coupled, so the clamp is applied to the blend weight
+  rather than re-deriving the source's histeresis/refining model. Known deviations:
+  (1) the stored age (`history.a`, `newCount / maxAccumulation`) is NOT reduced by the
+  clamp — UE stores `OutputValidity = CurrentWeight + PrevWeight` in its metadata, but
+  lowering the stored age would shrink the still-scene clamp-box relax for ~20 frames
+  after each stop (the `stillRelax` regression) for a second-order convergence effect;
+  (2) consequently `DebugView.AccumulationAge` shows the UNCLAMPED age: while moving it
+  stays saturated even though the effective history weight is now amplitude-bounded, so
+  the age view is no longer a proxy for the effective history weight;
+  (3) the 0/0 luma guard (UE lets `0/0` through).
 
 **Keep the local path**
 

@@ -236,16 +236,26 @@ describe("CloudRenderNode（云资源 URL 只解析一次）", function () {
         fetch?: typeof globalThis.fetch;
     };
     let savedWindow: { FLYWAVE_BASE_URL?: string } | undefined;
-    let savedWindowWasSet = false;
+    let createdWindow = false;
+    let savedBaseUrl: string | undefined;
     let savedLoadAsync: TextureLoader["loadAsync"];
     let savedFetch: typeof globalThis.fetch;
 
     beforeEach(function () {
+        // Environment-agnostic stubbing: in the karma browser window is
+        // getter-only (it cannot be replaced or removed wholesale), so only its
+        // FLYWAVE_BASE_URL property is manipulated; under node (the atmosphere
+        // package test chain) window is undefined and can be created temporarily.
         savedWindow = GLOBAL.window;
-        savedWindowWasSet = GLOBAL.window != null;
+        createdWindow = savedWindow == null;
+        if (savedWindow == null) {
+            savedWindow = {};
+            GLOBAL.window = savedWindow;
+        }
+        savedBaseUrl = savedWindow.FLYWAVE_BASE_URL;
         // A sub-path base is what breaks when the base is applied twice:
         // "/vendor/" + "resources/..." resolved again yields "/vendor/vendor/...".
-        GLOBAL.window = { FLYWAVE_BASE_URL: "/vendor/" };
+        savedWindow.FLYWAVE_BASE_URL = "/vendor/";
         savedLoadAsync = TextureLoader.prototype.loadAsync;
         savedFetch = GLOBAL.fetch;
     });
@@ -253,8 +263,12 @@ describe("CloudRenderNode（云资源 URL 只解析一次）", function () {
     afterEach(function () {
         TextureLoader.prototype.loadAsync = savedLoadAsync;
         GLOBAL.fetch = savedFetch;
-        if (savedWindowWasSet) GLOBAL.window = savedWindow;
-        else delete GLOBAL.window;
+        if (createdWindow) {
+            delete GLOBAL.window;
+        } else if (savedWindow != null) {
+            if (savedBaseUrl === undefined) delete savedWindow.FLYWAVE_BASE_URL;
+            else savedWindow.FLYWAVE_BASE_URL = savedBaseUrl;
+        }
     });
 
     it("ensureCloudInit 以同一个基址请求四个纹理，不出现 /vendor/vendor", async function () {

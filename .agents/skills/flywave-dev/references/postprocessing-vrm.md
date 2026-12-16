@@ -622,6 +622,32 @@ bug）。修法：上一帧位置 = 本帧位置 + 相机帧间地理位移
 另：逐帧变化的 uniform **必须** `onUpdate(() => value, NodeUpdateType.FRAME)`——无回调的
 uniform `updateType` 为 NONE，three 只上传一次。
 
+**逐像素消费者**（`buildPerPixelVelocityNode(worldPos)`，2026-12-14 加）：材质自己知道
+逐像素世界点时必须走这个入口，不要用 `positionNode` 的近似点。它用同一对 unjittered VP
+与同一个 `cameraDelta`，但**不做 `toVertexStage()`**（结果必须在片元阶段求值）；材质侧
+装成**材质级 `mrtNode` 的 `velocity` 覆盖**（three 的 `mrt.merge(materialMRT)` 按名合并，
+材质级胜出；只替换 velocity，output/pickDepth/normal/ssrData 不动）。当前唯一消费者是
+Nanite 软光栅 resolve 材质（全屏三角形的 `positionNode` 是常数深度 z0 平面；拿它算速度
+平移项会偏 4–19×，见 `nanite-software-raster.md` 的「速度 MRT」）。注意 three 在
+「有 renderTarget 但 renderer MRT 为 null」的 pass（阴影/pick）里会把材质级 `mrtNode`
+当成唯一片元输出——所以只给只进场景 pass 的材质装。
+
+**运动期历史权重钳制**（2026-12-14，UE TSR 移植，`fsr/core/shaders/accumulate.ts`）：FSR
+时域累积原先的运动无关权重（`alpha = confidence/newCount`）会把运动中的历史平均成低通、
+停手后按 1/A 逐帧替换（实测恢复 t95 2–3.3 s）。现按 UE TSR
+`r.TSR.Velocity.WeightClamping*`（`TSRUpdateHistory.usf:1259-1282`）在 lock 加成之后、
+reactive 之前给 alpha 一个下限：`alpha = max(alpha, 1 - maxValidity)`，
+`maxValidity = 1 - historyWeightAmplitude·clamp(pixelVelocity·invPixelSpeed, 0, 1)`，
+其上再 max 一个 luma 稳定下限（两侧 `tonemapInvert` 回线性后取 `Luma4 = r+2g+b` 的相对差，
+0/0 有守卫）。**单位坑**：`pixelVelocity = length(motion * 2 * displaySize)` —— UE 的
+`OutputPixelVelocity` 是 NDC 增量×显示像素 = 每帧实际像素位移的 **2 倍**，默认
+`pixelSpeed = 1.0` 即 0.5 显示像素/帧满钳；阈值与渲染分辨率/ratio 无关（用 displaySize）。
+默认 `amplitude = 0.75`（UE 5.9 `1 - 4/16`）；`amplitude = 0` 整块不执行、静止相机逐位不变。
+**已知偏离**：`history.a` 的 age 不被钳制压低（UE 存 `OutputValidity`），所以
+`DebugView.AccumulationAge` 在运动期显示未钳 age、不等于有效历史权重；详见
+`effects/fsr/core/shaders/README.md` 的 Accumulation model 条目与
+`effects/fsr/core/historyWeightClamp.ts`（CPU 参考 + `test/FsrHistoryWeightClampTest.ts`）。
+
 **低分辨率场景 pass 的深度读取**：所有按屏幕像素取场景 pass 深度的地方必须用
 `scenePassLoad(node, webgl)`（atmosphere `tsl/transformations.ts`）——
 `node.load(screenCoordinate)` 用消费者像素坐标取低分辨率纹素，越界返回 0 =
@@ -676,10 +702,53 @@ VRM 的探针 `m_gpuFrameCost`：最多一个回读在飞、异步、按帧数�
 启发式——与 UE 相同的"量上一帧、定下一帧"；`frameGpuMs` 是同一口径的人类读数
 （最近 16 个原始窗口值的**中位数**；不要做尖峰过滤——同一负载的单帧可因窗口覆盖
 到哪些 RTT pass 而在 5~18ms 间波动，过滤高值会让读数比真实喂入值低一半）。
-分辨率变化只是 `passNode.setResolutionScale(fraction)`，不重建图、不重编译。
+分辨率变化只是 `passNode.setResolutionScale(fraction)` + FSR 节点
+`Upscaler.setRenderSize()`，不重建图、不重编译、**不清历史**。
 UE 已核对：`ResetInternal()` 把 fraction 设为 **1.0** 起步，范围
 `[0.5, 1.0]`（`kDefaultMin/MaxResolutionFraction`），`r.ScreenPercentage` 在动态
 开启时不参与——所以 `ratio` 只在关闭动态时有效，这是 UE 语义，不是缺陷。
+
+**变档必须"只换尺寸、不重初始化"（2026-12-13 修）**：旧实现里
+`FsrTemporalUpscaleNode.syncResolution()` 一见输入尺寸变化就 `configure()`，而 core
+的 `configure()` 无条件 `_allocateTextures() + resetHistory()`，并按新 ratio 重建抖动
+相位序列（8/12/18/32 相位之间跳）。后果实测：释放预算后 0.75 秒内爬 6 档
+（893×478→976×522→1069×573→1344×719→1546×828→1600×857），**每档一对
+configure+resetHistory、间隔正好 8 帧冷却 × 60fps = 150ms**，24 帧累积永远填不满
+→ 细线/围栏每 150ms 闪一次。现在的契约：
+- core 在 `configure()` 时按 `capacityRenderWidth/Height`（动态分辨率下 = 显示尺寸）
+  分配渲染尺寸相关纹理；`setRenderSize()` 只改 `_renderWidth/_renderHeight` 与每帧
+  uniform（`C.renderSize`/dispatch 范围/抖动单位），容量内不重分配。
+- 抖动相位数固定为 `8 × jitterPhaseRatio²`（动态分辨率下 = `1/minResolutionFraction`
+  = 2 → 32 相位），变档不换相位序列。
+- 变档后前几帧用旧尺寸写下的 guide（dilated depth、重建深度、阴影记忆）重投影 →
+  depth clip 当遮挡失效拒掉 → 历史重新收敛；这是变档应有的瞬态，不是 bug。
+- 显示尺寸变化（窗口 resize）仍走 `configure()`（并重指 `textureNode.value`）。
+- 单测：`test/FsrResolutionChangeTest.ts` 锁死"render-only 变化不得 reconfigure"
+  的分类（mutation：把 render 判成 display 即红）。
+
+**细线几何的固有沸腾（2026-12-13 实测量法）**：同一静止机位、同一画面隔 40 帧两帧
+做差，轨道/围栏区域 luma 差 >8/255 的像素占比：**FSR ratio 1.5 = 2.14%（约占轨道
+像素 39%，单像素最大 191 级）**；FSR ratio 1.0、SMAA、无 AA 全部 **0%**（max 5~21
+级）。debug 视图显示静止时累积年龄满值、锁在轨道上亮 → 不是历史被拒，而是 1.5× 下
+亚像素细线的重建结果随抖动相位摆动（算法固有）。FSR2 的缓解手段是反应性掩码 +
+lock；当前 VRM 不喂 reactive（全 0 dummy），细杆件/镂空/半透明若要更稳需要补（P1）。
+仓库内复现页 = `examples/src/fsr-rail-stability/`（同一数据、同一机位，含 AA/动态分辨率切换与 HUD）。结论按"比例"读，不按"开关"读：960×903 同机位 20 张连拍实测 >8 级占比 —— ratio 2.0 ≈ 1.06~1.30%，ratio 1.5 ≈ 0.51~0.85%，ratio 1.0 ≈ 0.03~0.85%（受相位数/累积窗口影响，见下），SMAA = 0%。动态分辨率开在 GPU 受限页会**贴下限 0.5 = ratio 2.0**，所以看起来"一开就抖"——差异全部来自它选的比例；同比例/同相位下 动态开 vs 定比 的抖动差在噪声内（240 帧窗口 configure=0/resetHistory=0，历史保留生效）。两条实操：①细线场景把 `dynamicResolution.minResolutionFraction` 提到 0.67（最大 1.5×）或直接关动态定比 1.5；②相位数固定为 worst-case（动态下 = 1/min，默认 32）时，`maxAccumulation` 必须 ≥ 相位数，否则累积窗口转不完一圈序列、重建持续滑相位（已改为 max(24, jitterPhaseCount)）。注意测量本身会抬高 GPU 时间：截图/回读密集时启发式会把页面当重负载压到下限，裸跑时的 fraction 可能更高——判读必须先看图再信数。
+
+**云的"跟不上相机"/颤动（2026-12-13 二次定位；首轮结论作废）**：首轮把根因记成"抖动账本 + sample-and-hold"，并据此改了 `CloudRenderNode`（上一帧改存 `jitteredProj`、块解析路径加 0.1 混合）——**两处都改错了**。上游 `CloudsMaterial.copyCameraSettings` 明写 "Jitter the previous projection matrix with the current jitter"，就是本仓库原来的写法：每帧的低分辨率采样落在"显示它的那个像素"中心，历史因此按未抖动位置存放；重投影时加**当帧**抖动恰好与当帧渲染抖动在 `currentUv − previousUv` 里抵消，速度 = 世界点真实位移。首轮"修正"让历史取回每帧偏 `(Jc_prev − Jc_cur)`，最多一个块对角线（scale 4 = 3 px）；0.1 混合把块内**唯一**的当前纹素（离被混入的像素最远一个块对角线）的 10% 折进其余 15 个像素。两处均已回退到参考实现：`jitterReprojectionMatrix`（`clouds/viewReprojection.ts`）钉死公式，`viewReprojection.test.ts` 用 three 的真实投影逐相位验证"采样落在显示它的像素中心"与"历史取回落在上一帧同一世界点的位置"，并带反例。真正的根因是下面两条（逐帧取证：`fx-atmosphere-sky` 2K，关掉数据源只留云，每帧读回画布 900×460 原分辨率裁剪，亮度掩码块匹配）：
+①**云叠加隔帧才刷新（与 AA 无关，fsr/none/smaa 都有）**：云 resolve 是双缓冲，`AerialPerspectiveNode.setCloudOverlay/setCloudShadowLength` 每次 swap 置 `needsUpdate = true`。three r187 下这只让 `version` 每帧 +2，`setup` 一次都不重跑（实测 120 帧 0 次），着色器一直采样建图时绑定的那个缓冲 → 云每两帧更新一次。平移时云逐帧位移 = `−8, 0, −8, 0 …`，而地面每帧都动。修法：节点持有持久的 `TextureNode`，swap 时只改 `.value`（three 的 `SampledTexture.update()` 每帧比对 `textureNode.value` 并重建 bind group），只有"输入有无"才算图变化；`CloudRenderNode.overlayTexture/shadowLengthTexture` 改为返回**刚写完**的缓冲（swap 之后的 `historyRT`；原先返回下一帧才写的 `resolveRT`，只适合晚一帧重绑的消费者，而并没有这样的消费者）。
+②**FSR 路径云慢一帧**（首轮把航空透视前移到 FSR 之前时引入）：aerial RTT 里合成了云叠加，但云节点不在它的输入链里，`updateBefore` 在 RTT 画完之后才跑（钩子序列 `beginFrame → aerialRtt → fsr.dispatch → cloud.updateBefore`）→ 进 FSR 的是上一帧的云。平移起步帧云只有 0.32 倍速度（地面 0.95），相机停下那一帧云还在动。修法：建图时先建云节点并作为该 aerial pass 的颜色输入（`ViewRenderManager.attachCloudNode`，节点是 pass-through，three 会在画这个 pass 之前跑完它输入链上的 `updateBefore`）；云**叠加**不再在 FSR 之前合成，改为 FSR 之后按显示分辨率用 `overCloudOverlay`（与 aerial 末尾同一表达式）合成，aerial 那份只保留云影长度（god rays）。
+**修后实测**（同脚本同机位）：云逐帧位移 `−4.02, −4.00, −4.01 …`（三种 AA 一致）；运动中逐帧变化 >12 级的云像素 FSR 路径 8.4% → 3.5%（= 无 FSR 路径的水平；剩下的是 4×4 时域放大每帧刷新 1/16 像素的固有量）；停帧云速度 0.81 → 0.00；全场景（云叠在地形上）起步帧 云/地面 速度比 0.32/0.95 → 1.01/1.02，逐帧位移恒定；真实鼠标左键拖拽 99 个有相机位移的帧里"云图与上一帧完全相同"的帧 16 → 0（修前用 `bind:'fixed'` 运行时仿真）。运行时切换云开关 / AA / 云分辨率的 10 个状态全部正常出图、0 GPU 错误。单测：`clouds/cloudOutputBinding.test.ts`（重绑语义、访问器）、`CloudResolveNodes.test.ts`（块路径 0 混合 / 全分辨率 2 混合）、`viewReprojection.test.ts`；变异验证（三处修复分别改回去）5 条新断言全红。
+
+**地平线/远地形轮廓的抖动（2026-12-13 定位并修复）**：现象是带地形+大气的页面看远处时，地平线下方一条 1~2 px 细带（远地形轮廓，沿 x 约 48 px 周期的小台阶）逐帧闪。实测（`terrain-local-tiles`，LAN 影像+DEM，tilt 88.5 / 1.8 km，1600×1000，地平线带 ±20 行，10 帧窗口）：修前 FSR@1.5 定比 1.13%、FSR@1.5 动态 2.24%、FSR@1.0 0.86%，SMAA/无 AA 0%，关大气 0%；把 core 的 `_jitterEnabled` 关掉仍在 0.74% → 不是相机相位本身。根因：aerial perspective 在 FSR **之后**（显示分辨率）用 `scenePassLoad` 读**低分辨率、被抖动的场景深度**；轮廓处深度在"远景↔天空"跳变 → depth clip 拒绝历史 → 该细带每帧直出，雾把"有无表面"映射成大色差 → 可见闪烁。
+**修法（对齐 UE 的 base-pass 模型）**：UE 默认 `r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque=1`，在 base pass 里按渲染分辨率把雾算进不透明像素（`BasePassPixelShader.usf` 的 `GetAerialPerspectiveLuminanceTransmittanceWithFogOver`），时域上采样在其之后 → 雾在累积器内部。我们把 aerial 改为在**场景 pass 分辨率**渲染进一张 RTT，作为 FSR 的颜色输入：`ViewRenderManager` 在 FSR 建立前调用 `aerialPerspective()`，用 `rtt()` 包成 pass 尺寸 RTT（`setResolutionScale` 与场景 pass 同步，动态分辨率变档时一起改）；每帧在 render() 里置脏；`FsrTemporalUpscaleNode.preColorNode` 在 dispatch 前显式渲染它（图求值顺序不保证）。**坑**：`convertToTexture()` 对大气节点无效——它是 TSL proxy，`isTextureNode` 恒真，函数会原样返回节点、根本不建 RTT（症状：`renderTarget` 为空、纹理仍是显示尺寸、FSR ratio 退化成 1）。用 `rtt()`。 **云在这条路径上的走法**：云节点作为该 aerial pass 的颜色输入（pass-through）先完成更新；云影长度（god rays）在 pass 内采样；云叠加不在这里合成，而是在 FSR 之后按显示分辨率合成（见下条②）。
+**修复后实测**：FSR@1.5 定比 **1.13% → 0.005%**（最差单对 2.93% → 0.033%）；SMAA/无 AA 仍 0%；动态开且贴 0.5 下限（2×）仍 2.2% —— 那是 2× 下远轮廓的固有沸腾（与细线同族，雾已不在其中），建议 `minResolutionFraction ≥ 0.67`。非 FSR 模式仍走原来的下游 aerial（链路未变）。
+
+逐帧取证的两个坑：WebGPU 画布只在**该帧 render 调用返回之后、同一个 rAF 回调里** `drawImage` 读得到内容，其它时机全黑（读回值约为真值的 0.56 倍，阈值按读回值定）；本机无头 Chrome 连续重载多页后 timestamp query set 会分配失败（`Cannot allocate sample buffer`，之后 compute pass 全部 invalid、画面变黑）——取证前重启私有浏览器，并断言取证窗口内 0 条 GPU 错误。在帧回调里抛异常会让 `MapView` 的 rAF 句柄失效、页面永久冻结（`renderGuarded` 的 `finally` 只复位了 `m_drawing`，`m_animationFrameHandle` 仍留着已触发的旧句柄，`update()` 因而不重启循环）。
+量法（可复用）：私有无头 Chrome + 裸 CDP（内置浏览器标签页被遮挡时 rAF 全死、定时器
+节流到 1Hz，任何逐帧数据不可信；每轮先 `Page.setWebLifecycleState active` + focus
+模拟）；`mv.lookAt` 驱动确定机位（勿直写相机四元数，会把整屏搞成灰底）；差分阈值用
+luma（三通道和会把 1 级抖动算成 86%）；场景太阳/大气会自漂移，基线噪声 1.4~2.9 级，
+需同轮对照（none/SMAA）扣底。
 
 实测（lab 页，1280×720，2026-12-12）：GPU 13.3ms → 保持 100%；预算调到 5ms →
 降到下限 50%（场景 pass 640×360，GPU 10.1ms）；调回 16.7ms → 回升 100%。
@@ -694,6 +763,24 @@ UE 已核对：`ResetInternal()` 把 fraction 设为 **1.0** 起步，范围
 远高于收益（约为 UE 的 30 倍），问题多且卡顿。完整实现连同当轮修复存档在分支
 `feature/tsr-experimental`（提交 `4bd29ba0`）。主线无 `effects/tsr*`、无 `"tsr"` AA 模式、
 无 `ITSRConfig`/`ITSREffect`。
+
+### 场景 pass 分辨率的公开契约（2026-12-14）
+
+- **`ViewRenderManager.prepareScenePassResolution()`**：定下本帧场景 pass 的分辨率——
+  把已渲染帧的 GPU 成本喂给动态分辨率启发式，并把 pass 移到它选的比例（只
+  `PassNode.setResolutionScale` + aerial RTT 同步，不重建图）。**每帧幂等**
+  （`m_scenePassResolutionPrepared` 守卫）：宿主先调一次，`render()` 渲染前再调一次是
+  no-op。任何必须与场景 pass 共享像素网格的消费者（Nanite 视图：
+  `MapView.updateNaniteInstances`）都必须在**读尺寸之前**调它，否则比例正在变的帧会拿到
+  上一帧的尺寸。
+- **`getScenePassSize(target: Vector2): Vector2`**：本帧场景 pass 渲染目标的像素尺寸 =
+  `floor(绘制缓冲 × pass 比例)`（three `PassNode.setSize` 的取整；FSR 关 = 1，否则 = 定比
+  `1/ratio` 或动态分辨率当前 fraction）。按 texel 寻址场景 pass 的消费者必须用它，**不能
+  用绘制缓冲**：FSR 下两者不同（Nanite 视图 = UE `FPackedView.ViewSizeAndInvSize`，见
+  `references/nanite-software-raster.md`）。
+- 两个方法都在 `IViewRenderManager`（`ViewRenderTypes.ts`）声明为公开契约；Nanite 侧的
+  裁决在 `NaniteViewSize.resolveNaniteViewSize`（`max(1, floor())`、缺失回退绘制缓冲、
+  视图不超过缓冲）。
 
 ## 坑清单（全部源码实证）
 
@@ -725,6 +812,7 @@ UE 已核对：`ResetInternal()` 把 fraction 设为 **1.0** 起步，范围
 |---|---|
 | `examples/src/post-processing-effects/` | bloom 全家桶 + 选择性 bloom 对象 + inspector 的 PostProcessingGUI 调参面板 |
 | `examples/src/color-grading-lut/` | LUT 调色：10 预设热切换 + opacity；`?lut=off`/`?lut=neutral` 调试参数 |
+| `examples/src/fsr-rail-stability/` | **细轨 AA 稳定性实验台**：货场孪生 `railway-track` 的同一份 OSM 股道 + 同一 260m/45° 机位（道砟/轨枕/亚像素钢轨），none/taa/smaa/fsr + 固定比例/动态分辨率同屏切换，HUD 读场景 pass/GPU；`__railLab.mapView` 钩子。实测同一 240 帧窗口 >8 级像素占比：动态开(ratio 2.0)=0.76%、定比 1.5=0.17%、ratio 1.0=0.03%、SMAA=0 |
 | `examples/src/fx-post-effects-lab/` | 全部 postEffects 联调台：SSR/SSAO/AA（none/taa/smaa/**fsr** + 动态分辨率）/锐化/AE/**Local Exposure**（网格局部曝光）逐项开关 + `__postLabDebug.mapView` 自动化钩子 |
 | `examples/src/cloud-mapview/` | AA 运行时切换、太阳时刻滑杆、toneMapping 时序处理（"VRM 可能还没建"） |
 | `examples/src/cloud-render/` | 脱离 MapView 的独立云渲染预览（验证云节点本身） |

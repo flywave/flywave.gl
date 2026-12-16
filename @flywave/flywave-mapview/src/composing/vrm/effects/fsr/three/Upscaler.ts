@@ -5,6 +5,7 @@ import type { StorageTexture, Texture, WebGPURenderer } from 'three/webgpu';
 
 import { notReadyError } from '../core/initializationError';
 import { getJitterPhaseCount } from '../core/math/jitter';
+import { DEFAULT_RUNTIME_SETTINGS } from "../core/settings";
 import {
     UpscalerCore,
     type UpscalerCoreInternalOptions,
@@ -92,16 +93,10 @@ export class Upscaler {
     //* Public State
 
     /** Runtime tuning knobs — mutate freely between frames. */
-    readonly settings: RuntimeSettings = {
-        sharpness: 0.8,
-        rcasDenoise: false,
-        maxAccumulation: 24,
-        exposure: 1.0,
-        autoExposure: true,
-        lockThinFeatures: true,
-        detectShadingChanges: true,
-        debugView: DebugView.None,
-    };
+    // A per-instance shallow copy: `settings` is mutated in place by callers
+    // (applySettings, the engine's configureCore), which must not leak into the
+    // shared module default another instance would start from.
+    readonly settings: RuntimeSettings = { ...DEFAULT_RUNTIME_SETTINGS };
 
     /**
      * Jitter-free projection matrix for the current frame. Pass to the
@@ -189,6 +184,22 @@ export class Upscaler {
      */
     configure(config: UpscalerConfig): void {
         this._ensureCore().configure(config);
+    }
+
+    /**
+     * Sets the render (input) size for the next dispatch without reconfiguring
+     * — the dynamic resolution path. The working set stays allocated for the
+     * capacity captured at {@link configure} (the larger of the render and
+     * display sizes), so the temporal history, locks and guide buffers survive
+     * the change; only the render size the shaders and dispatches use moves.
+     *
+     * @param width - New render width in pixels
+     * @param height - New render height in pixels
+     * @returns false when the size exceeds the allocated capacity — the caller
+     * must {@link configure} again (that call reallocates and resets history)
+     */
+    setRenderSize(width: number, height: number): boolean {
+        return this._core ? this._core.setRenderSize(width, height) : false;
     }
 
     //* Accessors

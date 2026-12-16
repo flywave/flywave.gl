@@ -27,7 +27,8 @@
   },
   "license": "Apache-2.0",
   "devDependencies": {
-    "@flywave/flywave-webpack-utils": "workspace:*",
+    "@flywave/flywave-mapview": "workspace:*",
+"@flywave/flywave-webpack-utils": "workspace:*",
     "@types/copy-webpack-plugin": "catalog:",
     "@types/dat.gui": "catalog:",
     "@types/glob": "catalog:",

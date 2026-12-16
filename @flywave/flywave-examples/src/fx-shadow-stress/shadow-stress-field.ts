@@ -168,6 +168,29 @@ export class StressField {
         this.m_treeTemplate = await this.loadTreeTemplate();
     }
 
+    /** Debug: one bright ${size} m cube at the field center (shadow alignment test). */
+    addDebugCube(size = 40): THREE.Mesh | null {
+        if (this.m_ground === undefined) return null;
+        const geometry = new THREE.BoxGeometry(1, 1, 1);
+        geometry.rotateX(Math.PI / 2);
+        geometry.translate(0, 0, 0.5);
+        const material = new THREE.MeshLambertNodeMaterial({ color: 0xff2020 });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.castShadow = true;
+        mesh.receiveShadow = true;
+        mesh.frustumCulled = false;
+        const up = this.getUpAxis();
+        const position = new THREE.Vector3()
+            .addScaledVector(this.m_east, size * 0.5)
+            .addScaledVector(this.m_north, size * 0.5)
+            .addScaledVector(up, this.groundHeight(size * 0.5, size * 0.5) - this.m_centerHeight + size * 0.5);
+        mesh.position.copy(position);
+        mesh.scale.set(size, size, size);
+        this.m_cityGroup.add(mesh);
+        this.m_mapView.update();
+        return mesh;
+    }
+
     /** Rebuild city + models for the requested counts. */
     build(buildingCount: number, treeCount: number): void {
         this.m_ground = this.buildGroundGrid();

@@ -31,3 +31,37 @@ export function computeCloudReprojectionMatrices(
     outPrevViewProjection.multiplyMatrices(previousProjectionMatrix, previousViewMatrix);
     outViewReprojection.multiplyMatrices(outPrevViewProjection, currentCameraWorldMatrix);
 }
+
+/**
+ * The projection the reprojection of one frame starts from, as the reference
+ * builds it (`CloudsMaterial.copyCameraSettings`: "Jitter the previous
+ * projection matrix with the current jitter").
+ *
+ * `previousProjectionMatrix` is what the previous frame stored
+ * (`copyReprojectionMatrix`: its camera projection WITHOUT the upscale
+ * jitter — the jitter only ever lives in that frame's inverse projection).
+ * Each frame's low-res samples sit on the centre of the pixel that displays
+ * them, so the history holds every world point at its un-jittered position.
+ * Adding the CURRENT jitter here cancels the current frame's render jitter in
+ * `currentUv - previousUv`: the velocity is the true motion of the point and
+ * the history fetch lands on the same world point. Reprojecting with the
+ * PREVIOUS jitter instead offsets every fetch by (previous jitter - current
+ * jitter) — up to a block diagonal at scale 4, different every frame.
+ *
+ * @param out - Receives the jittered copy.
+ * @param previousProjectionMatrix - The previous frame's camera projection.
+ * @param jitterX - The current frame's upscale jitter (`elements[8] += 2j`).
+ * @param jitterY - The current frame's upscale jitter (`elements[9] += 2j`).
+ * @returns `out`.
+ */
+export function jitterReprojectionMatrix(
+    out: Matrix4,
+    previousProjectionMatrix: Matrix4,
+    jitterX: number,
+    jitterY: number
+): Matrix4 {
+    out.copy(previousProjectionMatrix);
+    out.elements[8] += jitterX * 2;
+    out.elements[9] += jitterY * 2;
+    return out;
+}

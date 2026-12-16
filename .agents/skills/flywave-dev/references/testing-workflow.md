@@ -130,7 +130,7 @@ canvas.toDataURL(...)))`，只读、不动页面状态。自己复现时要让�
   只跑部分文件：临时配置 `require("./karma.options")` 后覆盖 `files`/
   `preprocessors`（glob 换成 `@flywave/<pkg>/test/Hlod*Test.ts`），并让
   `customLaunchers` 带 `--user-data-dir=/tmp/karma-profile` 避免和用户已开的
-  Chrome 抢默认 profile。实测：HLOD 三个套件 84 用例全绿（约 30s，含 webpack；含三级链、teleport 粗层兜底、粗层失败请求子层、336 tile 大 manifest、`HlodScreenDoorFadeTest` 的离线 WGSL 编译断言）。C++ `hlod_unit`/`hlod_volume`/`hlod_fixture`/`hlod_mesh_simplify` 覆盖清单校验、tile 划分、GLB 合并与简化、nanite 输出、mesh-instancing（每物种模板 + 实例 payload）、以及 coverage-card/mesh-approximate/非 Nanite GLB 实例的显式拒绝。
+  Chrome 抢默认 profile。实测：HLOD 套件 134 用例全绿（约 30s，含 webpack；含三级链、teleport 粗层兜底、粗层失败请求子层、336 tile 大 manifest、`HlodScreenDoorFadeTest` 的离线 WGSL 编译断言，以及 `HlodRenderingSemanticsTest.ts` 的 24 条 UE 语义表驱动用例——逐节点 AABB 淡入、淡入带预载子级、`distanceToBox`/`HlodLevel` 权重表、严格递增距离带与子 bounds 包含校验；另有 `HlodTemporalLodTest`（UE `FTemporalLODState` 两样本状态机）、`HlodViewDistanceScaleTest`（FOV 距离缩放）与 `HlodShadowFlagsTest`（代理阴影标志 OR））。逐节点淡入对应 UE `SceneVisibility.cpp:6288-6292`；时间淡入对应 `SceneManagement.cpp:93-127`（`HlodSystemOptions.temporalLodTransition`，MapView 默认开启并逐帧传 `timeSeconds`）；FOV 缩放需显式提供 `viewDistanceScale`（本地稀疏 UE 检出没有那几个 CVar 的注册默认值）；UE 本地稀疏检出没有 HLOD 专项自动化单测（该测试目录只有 3 个头文件）。C++ `hlod_unit`/`hlod_volume`/`hlod_fixture`/`hlod_mesh_simplify` 覆盖清单校验、tile 划分、GLB 合并与简化、nanite 输出、mesh-instancing（每物种模板 + 实例 payload）、以及 coverage-card/mesh-approximate/非 Nanite GLB 实例的显式拒绝。
   C++ HLOD 构建器的 fixture 用例需要仓库内 v1 nanite 构建器
   （`tools/flywave-nanite-tools/build/flywave-nanite`），CMake 存在时自动传入；
   PATH 上的 legacy TS CLI 写容器 v4，运行时会拒绝。
@@ -139,6 +139,27 @@ canvas.toDataURL(...)))`，只读、不动页面状态。自己复现时要让�
   node 测试一律用 `process.cwd()` 定位仓库根；`test/HlodArchitectureTest.ts`
   （HLOD 架构守卫，可单独跑：`npx ts-mocha --no-timeouts ./test/HlodArchitectureTest.ts`）
   即按此写。
+- **坑 6（2026-12-14 修）：整仓运行永远到不了 webpack 打包**——`KARMA_SCOPE`
+  未设置时 `scopeGlob` 被拼成 `@flywave/**/`（模板 `` `@flywave/*${SCOPE ?? ""}*/` ``
+  的两个 `*`），资源 pattern 随之变成递归的 `@flywave/**/resources/**`；
+  karma file-list 用 `follow: true` 做 glob，会沿各包 `node_modules` 的 pnpm
+  符号链接成环递归（实测单次 glob 22 秒仍未结束、CPU 98%），日志只停在两条
+  配置 warning。修法：无 scope 时固定 `@flywave/*/`。同时把
+  `@flywave/flywave-examples/resources/**`（1.7 GB Nanite/HLOD 演示资产，
+  没有任何 test 加载）加入 `exclude`——karma 对每个 served 资源都会
+  readFile + isBinaryFile + sha1，全量服务它既慢又占内存。
+  **全量套件基线（2026-12-14）：2951 收集 / 2946 执行且全绿 / 0 失败 /
+  5 skipped（用例执行 48.0s，整轮约 60s；webpack 编译约 10s，编译仅
+  typescript.js "Critical dependency" 1 条 warning）**；旧的 2026-11-13 基线
+  （2143 收集 / 1 已知红 TextElementsRenderer）已失效（该用例现在也绿）。
+- **坑 7（2026-12-14 修）：atmosphere 的 window shim 在 karma 浏览器里必红**——
+  `CloudRenderNode.test.ts` 的 beforeEach/afterEach 直接给 `globalThis.window`
+  赋值。node 测试链里 window 未定义、赋值即创建；karma 浏览器里 `window` 是
+  只读 getter，抛 `TypeError: Cannot set property window of #<Window> which has
+  only a getter`。beforeEach 在保存 `loadAsync`/`fetch` 之前就抛出，afterEach
+  又把两者置回 undefined，单 bundle 时会连锁污染后续用例。已改为环境无关
+  （有 window 时只改 `FLYWAVE_BASE_URL` 并还原，无 window 才临时创建再删除）：
+  `KARMA_SCOPE=atmosphere` 326/326 全绿。
 - 剩余红色用例（数值断言类，约 30 个）见下方「已知失败」节，属
   "实现变化后断言待人工裁决"，勿为凑绿改断言。
 

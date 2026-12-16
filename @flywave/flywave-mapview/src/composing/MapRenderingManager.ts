@@ -1,42 +1,49 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 import {
+    type IAutoExposureEffect,
     type IBloomEffect,
     type IBrightnessContrastEffect,
     type IColorGradingLUTEffect,
     type IDecalEffect,
     type IFogLightEffect,
     type IHueSaturationEffect,
+    type ILocalExposureEffect,
     type IOutlineEffect,
-    type ISepiaEffect,
     type IScreenSpaceShadowEffect,
+    type ISepiaEffect,
+    type ISharpenEffect,
     type ISSAOEffect,
     type ISSREffect,
-    type ISharpenEffect,
     type ITranslucentLayerConfig,
-    type IVignetteEffect,
-    type IAutoExposureEffect,
-    type ILocalExposureEffect
+    type IVignetteEffect
 } from "@flywave/flywave-datasource-protocol";
 import { diffuseColor, mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
-import { SRGBColorSpace, TextureLoader, type Renderer } from "three/webgpu";
 import type * as THREE from "three/webgpu";
+import { type Renderer, SRGBColorSpace, TextureLoader } from "three/webgpu";
 
 import { type IPassManager } from "./IPassManager";
 import {
     type AntialiasingMode,
-    decalCapacityFor,
     type IDecalDef,
     type IDecalWorldFrame,
     type IFogLightDef,
     type IFSRConfig,
     type IScreenSpaceShadowConfig,
     type ISharpenConfig,
-    type IViewRenderManager
+    type IViewRenderManager,
+    decalCapacityFor
 } from "./vrm";
-import { packOctahedralNormal } from "./vrm/effects/ssr";
 import { DYNAMIC_RESOLUTION_DEFAULTS } from "./vrm/effects/fsr/DynamicResolution";
+import { packOctahedralNormal } from "./vrm/effects/ssr";
 import { OUTLINE_LAYER_BIT, TranslucentLayerEffect } from "./vrm/TranslucentLayerEffect";
+import {
+    type IVirtualShadowMapViewOptions,
+    type IVirtualShadowMapViewRenderer,
+    VirtualShadowMapView
+} from "./vsm/VirtualShadowMapView";
+import { VsmDepthPrepass } from "./vsm/VsmDepthPrepass";
+import type { IVsmDepthSource } from "./vsm/VsmDepthSource";
 
 /**
  * Per-surface reflection parameters stored on `mat.userData.__ssrParams` and
@@ -80,6 +87,13 @@ type BloomMrtMaterial = THREE.Material & {
     mrtNode: THREE.Node | null;
     userData?: Record<string, unknown>;
 };
+
+/**
+ * The VSM pre-pass field lives on the concrete `ViewRenderManager`. It is not part of
+ * `IViewRenderManager` on purpose: the field is an internal opt-in hook, not part of
+ * the public VRM contract (and the VRM type file is owned by another change set).
+ */
+type VsmDepthPrepassHost = IViewRenderManager & { vsmDepthPrepass?: VsmDepthPrepass };
 
 /** Defaults for {@link addReflectiveObject} — "polished floor" territory. */
 const DEFAULT_REFLECTIVE_PARAMS: IReflectiveParams = {
@@ -180,10 +194,7 @@ export interface IMapRenderingManager extends IPassManager {
     addDecal(def: IDecalDef, world: IDecalWorldFrame): void;
     removeDecal(def: IDecalDef): void;
     /** Per-frame uniform refresh (world → camera-relative view space). */
-    updateDecals(
-        cameraWorldPosition: THREE.Vector3,
-        cameraWorldMatrixInverse: THREE.Matrix4
-    ): void;
+    updateDecals(cameraWorldPosition: THREE.Vector3, cameraWorldMatrixInverse: THREE.Matrix4): void;
     /**
      * Per-frame camera displacement for the velocity MRT (the relative-to-eye
      * render camera's matrices carry no translation). Same call site as
@@ -229,6 +240,37 @@ export interface IMapRenderingManager extends IPassManager {
     readDepth(ndc: THREE.Vector2 | THREE.Vector3): number | null;
 
     syncPostEffectsToVRM(): void;
+
+    /**
+     * Opt-in VSM main-view depth pre-pass (T2a). Default off: no extra pass, no node
+     * graph change, zero additional work. Effective from the next rendered frame
+     * (callers must schedule one, e.g. `MapView.update()`).
+     */
+    setVirtualShadowMapDepthPrepass(enabled: boolean): void;
+    /**
+     * Depth hand-off for the VSM page-marking step. Undefined until VSM is enabled and
+     * a frame has been submitted; the object is stable across frames (tier switches
+     * mutate it in place).
+     */
+    getVirtualShadowMapDepthSource(): IVsmDepthSource | undefined;
+
+    /**
+     * Opt-in Virtual Shadow Maps (T2b-2). Enabling implies the T2a depth pre-pass; the VSM
+     * system object is created on the next rendered frame and runs once per frame right after
+     * the pre-pass published this frame's depth. Disabling releases every VSM GPU resource.
+     * Default off: no allocation, no renderer call.
+     */
+    setVirtualShadowMaps(enabled: boolean): void;
+    /** The live VSM system of the current VRM; undefined while disabled / before a frame. */
+    getVirtualShadowMapSystem(): VirtualShadowMapView | undefined;
+    /**
+     * VSM overrides (pool size, clipmap range, cvars). Set before `setVirtualShadowMaps(true)`.
+     * Mirrors the concrete manager's property so MapView consumers can size the pool.
+     */
+    virtualShadowMapOptions?: Omit<
+        import("./vsm/VirtualShadowMapView").IVirtualShadowMapViewOptions,
+        "renderer"
+    >;
 
     setTranslucentRenderer(
         renderer: import("three/webgpu").Renderer,
@@ -398,6 +440,7 @@ export class MapRenderingManager implements IMapRenderingManager {
         castingIntensity: 1,
         debug: 0
     };
+
     /** Auto exposure (eye adaptation) state; synced to the VRM (all live). */
     autoExposure: IAutoExposureEffect = {
         enabled: false,
@@ -411,6 +454,7 @@ export class MapRenderingManager implements IMapRenderingManager {
         histogramLogMin: -8,
         histogramLogMax: 4
     };
+
     /**
      * Local exposure (UE Lens → Local Exposure, bilateral-grid method).
      * Copied into `vrm.config.localExposure` by
@@ -470,18 +514,41 @@ export class MapRenderingManager implements IMapRenderingManager {
     private m_pendingFogLights: Array<{ def: IFogLightDef; world: THREE.Vector3 }> = [];
     private m_pendingDecals: Array<{ def: IDecalDef; world: IDecalWorldFrame }> = [];
     /** Decal textures that resolved before the VRM existed, by def. */
-    private m_decalTextures: Map<IDecalDef, THREE.Texture> = new Map();
-    private m_decalLoader: TextureLoader = new TextureLoader();
+    private readonly m_decalTextures = new Map<IDecalDef, THREE.Texture>();
+    private readonly m_decalLoader: TextureLoader = new TextureLoader();
     private m_gpuPicking: boolean = false;
 
     private _viewRenderManager?: IViewRenderManager;
+    /** VSM depth pre-pass opt-in (T2a); false keeps the render path untouched. */
+    private m_vsmDepthPrepassEnabled = false;
+    private m_vsmDepthPrepass?: VsmDepthPrepass;
+    /** Last seen canvas drawing-buffer size, for the static-frame resize invalidation. */
+    private m_vsmStaticCanvasWidth = 0;
+    private m_vsmStaticCanvasHeight = 0;
+    /** VSM system opt-in (T2b-2); implies the depth pre-pass. */
+    private m_virtualShadowMapsEnabled = false;
+    private m_virtualShadowMapView?: VirtualShadowMapView;
+    /**
+     * VSM configuration used when the system object is created (scalability preset, CVar
+     * overrides, pool size). Set before `setVirtualShadowMaps(true)`.
+     */
+    virtualShadowMapOptions?: Omit<IVirtualShadowMapViewOptions, "renderer">;
     get viewRenderManager(): IViewRenderManager | undefined {
         return this._viewRenderManager;
     }
 
     set viewRenderManager(vrm: IViewRenderManager | undefined) {
+        const changed = vrm !== this._viewRenderManager;
         this._viewRenderManager = vrm;
         if (vrm) vrm.gpuPicking = this.m_gpuPicking;
+        if (changed) {
+            // The pre-pass is bound to the renderer used by the VRM; a VRM
+            // replacement creates a fresh one on the next rendered frame. The
+            // VSM system owns GPU buffers, so it is released with it.
+            this.m_vsmDepthPrepass?.dispose();
+            this.m_vsmDepthPrepass = undefined;
+            this.detachVirtualShadowMapView();
+        }
     }
 
     set gpuPicking(value: boolean) {
@@ -689,12 +756,169 @@ export class MapRenderingManager implements IMapRenderingManager {
         }
     }
 
+    setVirtualShadowMapDepthPrepass(enabled: boolean): void {
+        this.m_vsmDepthPrepassEnabled = enabled;
+        if (!enabled) {
+            this.detachVirtualShadowMapDepthPrepass();
+        }
+    }
+
+    getVirtualShadowMapDepthSource(): IVsmDepthSource | undefined {
+        return this.m_vsmDepthPrepass?.depthSource;
+    }
+
+    setVirtualShadowMaps(enabled: boolean): void {
+        this.m_virtualShadowMapsEnabled = enabled;
+        if (enabled) {
+            // VSM marking consumes the current frame's pre-pass depth: enabling VSM
+            // implies the T2a pre-pass.
+            this.m_vsmDepthPrepassEnabled = true;
+        } else {
+            // VSM's only depth producer is the pre-pass; disabling VSM disables it too
+            // (re-enable it explicitly to keep the pre-pass without VSM).
+            this.m_vsmDepthPrepassEnabled = false;
+            this.detachVirtualShadowMapDepthPrepass();
+        }
+    }
+
+    getVirtualShadowMapSystem(): VirtualShadowMapView | undefined {
+        return this.m_virtualShadowMapView;
+    }
+
+    /**
+     * Creates/attaches or tears down the pre-pass. When disabled (default), this
+     * method does one boolean check and returns — no allocation, no renderer call.
+     */
+    private syncVirtualShadowMapDepthPrepass(renderer: Renderer): void {
+        const vrm = this.viewRenderManager;
+        if (!this.m_vsmDepthPrepassEnabled || vrm == null) {
+            if (this.m_vsmDepthPrepass !== undefined) {
+                this.detachVirtualShadowMapDepthPrepass();
+            }
+            this.syncVirtualShadowMapView(renderer);
+            return;
+        }
+
+        if (this.m_vsmDepthPrepass === undefined) {
+            this.m_vsmDepthPrepass = new VsmDepthPrepass(renderer);
+        }
+
+        const host = vrm as VsmDepthPrepassHost;
+        if (host.vsmDepthPrepass !== this.m_vsmDepthPrepass) {
+            host.vsmDepthPrepass = this.m_vsmDepthPrepass;
+        }
+        this.syncVirtualShadowMapView(renderer);
+    }
+
+    /**
+     * T2b-2: creates/attaches or tears down the VSM system. The system runs from the
+     * pre-pass completion callback, i.e. after the frame's depth is published and inside
+     * the same frame, on both pre-pass execution timings.
+     */
+    private syncVirtualShadowMapView(renderer: Renderer): void {
+        if (!this.m_virtualShadowMapsEnabled || this.m_vsmDepthPrepass === undefined) {
+            this.detachVirtualShadowMapView();
+            return;
+        }
+        const prepass = this.m_vsmDepthPrepass;
+        if (this.m_virtualShadowMapView === undefined) {
+            const userOptions = this.virtualShadowMapOptions;
+            // An explicit user budget always wins: the CVar override and the array option are
+            // two spellings of the same knob (the fx-shadow-stress example asks for 2048 via
+            // `cvarOverrides["r.Shadow.Virtual.MaxPhysicalPages"]`), so a CVar-only request must
+            // not be silently clamped to the 512 default below.
+            const userMaxPhysicalPages =
+                userOptions?.arrayOptions?.maxPhysicalPages ??
+                (userOptions?.cvarOverrides?.["r.Shadow.Virtual.MaxPhysicalPages"] as
+                    | number
+                    | undefined);
+            this.m_virtualShadowMapView = new VirtualShadowMapView({
+                ...userOptions,
+                // Flywave-facing default: UE Scalability ShadowQuality@1 tier (512 pages +
+                // SMRT 4 rays x 2 samples, VirtualShadowMapSettings.ts ShadowQualityPresets).
+                // The ported CVar table itself keeps UE's base defaults (2048 pages, SMRT
+                // 7 rays x 8 samples = 56 samples/pixel). The base SMRT default measured
+                // 15.9 ms/frame at 2560x1234 (vs +2.5 ms total VSM overhead over CSM at the
+                // @1 tier); flywave's full-scene SMRT runs in the material fragment shader
+                // (no wave-adaptive ray early exits, which WGSL restricts to subgroup-uniform
+                // control flow), so the @1 sample count is the practical default. Tier still
+                // overridable via virtualShadowMapOptions.scalability or SMRT CVar overrides.
+                scalability: userOptions?.scalability ?? "ShadowQuality_1",
+                // Flywave-facing pool default: UE Scalability ShadowQuality@0/@1 tier (512
+                // pages, VirtualShadowMapSettings.ts ShadowQualityPresets). The ported CVar
+                // table itself keeps UE's 2048. Measured: the 2048-page tier allocates
+                // 134-268 MB and two 2560x1440 contexts hit Metal/WebGPU device loss; 512
+                // pages saves ~4x. Higher tiers stay opt-in via virtualShadowMapOptions or a
+                // MaxPhysicalPages CVar override.
+                arrayOptions: {
+                    maxPhysicalPages: userMaxPhysicalPages ?? 512,
+                    ...userOptions?.arrayOptions
+                },
+                renderer: renderer as unknown as IVirtualShadowMapViewRenderer,
+                webgpuRenderer:
+                    (renderer as { isWebGPURenderer?: boolean }).isWebGPURenderer === true
+                        ? renderer
+                        : undefined,
+                depthMaterialDeriver: (source: unknown) =>
+                    prepass.getDepthMaterialFor(source as never),
+                // A late allocation readback that moved the mirror must get one more frame
+                // even though the camera already stopped (otherwise the broken state freezes).
+                onDeferredAllocations: () => {
+                    this.viewRenderManager?.onNeedsRender?.();
+                }
+            });
+        }
+        const view = this.m_virtualShadowMapView;
+        prepass.setFrameCompleteListener((scene, camera) => {
+            view.renderFrame(scene, camera, prepass.depthSource);
+        });
+        prepass.setSkipFramePredicate((scene, camera, width, height) => {
+            // The static key must not hash the FSR-scaled depth size (dynamic-resolution
+            // steps would rebuild every few frames), so a real CANVAS resize is detected
+            // here instead: the drawing buffer size changes only on genuine resizes, and
+            // page marking built for the old pixel grid must not be reused across one.
+            const canvas = (renderer as { canvas?: HTMLCanvasElement }).canvas;
+            if (canvas !== undefined) {
+                if (
+                    canvas.width !== this.m_vsmStaticCanvasWidth ||
+                    canvas.height !== this.m_vsmStaticCanvasHeight
+                ) {
+                    this.m_vsmStaticCanvasWidth = canvas.width;
+                    this.m_vsmStaticCanvasHeight = canvas.height;
+                    view.invalidateStaticFrame();
+                }
+            }
+            return view.trySkipStaticFrame(scene, camera, width, height);
+        });
+    }
+
+    private detachVirtualShadowMapView(): void {
+        this.m_vsmDepthPrepass?.setFrameCompleteListener(undefined);
+        this.m_vsmDepthPrepass?.setSkipFramePredicate(undefined);
+        this.m_virtualShadowMapView?.dispose();
+        this.m_virtualShadowMapView = undefined;
+    }
+
+    private detachVirtualShadowMapDepthPrepass(): void {
+        this.detachVirtualShadowMapView();
+        this.m_vsmDepthPrepass?.dispose();
+        this.m_vsmDepthPrepass = undefined;
+
+        const host = this.viewRenderManager as VsmDepthPrepassHost | undefined;
+        if (host !== undefined && host.vsmDepthPrepass !== undefined) {
+            host.vsmDepthPrepass = undefined;
+        }
+    }
+
     render(
         renderer: Renderer,
         scene: THREE.Scene,
         camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
         isStaticFrame: boolean
     ): void {
+        this.syncVirtualShadowMapDepthPrepass(renderer);
+        // Test/diagnostics only: the mutation suite substitutes this jitter-free projection.
+        this.m_virtualShadowMapView?.captureUnjitteredProjection(camera);
         if (this.viewRenderManager != null) {
             this.viewRenderManager.render(scene, camera);
         } else {
@@ -786,8 +1010,7 @@ export class MapRenderingManager implements IMapRenderingManager {
         // enable toggle's rebuild).
         if (
             vrm.config.decals.enabled &&
-            decalCapacityFor(vrm.decals.size) >
-                decalCapacityFor(Math.max(vrm.decals.size - 1, 1))
+            decalCapacityFor(vrm.decals.size) > decalCapacityFor(Math.max(vrm.decals.size - 1, 1))
         ) {
             vrm.needsUpdate = true;
             vrm.onNeedsRender?.();

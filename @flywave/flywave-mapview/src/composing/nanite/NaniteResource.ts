@@ -176,9 +176,14 @@ function decodeClusterVertices(
             uvs[(uvStart + v) * 2 + 1] = uvMin[1] + (packedUv >>> 16) * uvScale[1];
         }
         if (winds) {
-            // Wind record follows the base record (+UV); layout mirrors the
-            // build-side pool: [weight, branchPacked, anchor xyz, leafScale, growPacked, ripplePacked].
-            const windRecord = record + (hasUVs ? VERTEX_UV_BYTES : 0);
+            // Wind record follows the whole base record (+UV), not just the UV
+            // pair: the generator writes position codes + packed normal (12 B),
+            // then UV (4 B when present), then the 24 B wind record
+            // (quantize.cpp EncodeClusterVertices: `byte += kVertexRecordBytes`,
+            // then `byte += kVertexUvBytes`, then the wind fields).
+            // Layout mirrors the build-side pool: [weight, branchPacked, anchor xyz,
+            // leafScale, growPacked, ripplePacked].
+            const windRecord = record + VERTEX_RECORD_BYTES + (hasUVs ? VERTEX_UV_BYTES : 0);
             const windOffset = g * 8;
             winds[windOffset] = data.getUint8(windRecord) / 255;
             winds[windOffset + 1] = data.getFloat32(windRecord + 12, true);
@@ -509,13 +514,22 @@ export class NaniteResource {
      * be marked/unmarked in any order; eviction clears its bit.
      */
     private readonly m_pageBitmap: Uint32Array;
+    /**
+     * Monotonic number of availability changes. Consumers that upload the
+     * bitmap to the GPU gate their upload on it: comparing bitmap snapshots
+     * misses an evict + re-decode inside one frame (the words are identical
+     * again while `clusterArenaBase` changed).
+     */
+    private m_pageGeneration = 0;
 
     markPageLoaded(pageIndex: number): void {
         this.m_pageBitmap[pageIndex >>> 5] |= 1 << (pageIndex & 31);
+        this.m_pageGeneration++;
     }
 
     unmarkPageLoaded(pageIndex: number): void {
         this.m_pageBitmap[pageIndex >>> 5] &= ~(1 << (pageIndex & 31)) >>> 0;
+        this.m_pageGeneration++;
     }
 
     isPageLoaded(pageIndex: number): boolean {
@@ -525,6 +539,11 @@ export class NaniteResource {
     /** Raw bitmap words for upload to the GPU cut's availability gate. */
     get pageBitmap(): Uint32Array {
         return this.m_pageBitmap;
+    }
+
+    /** Bumped on every {@link markPageLoaded} / {@link unmarkPageLoaded} (see above). */
+    get pageBitmapGeneration(): number {
+        return this.m_pageGeneration;
     }
 
     clusterSphere(cluster: number): ArrayLike<number> {

@@ -31,6 +31,18 @@
  * are still compiling (async) the raw scene color passes through, exactly
  * like the vendored UpscalePass's readyUniform pattern.
  *
+ * DYNAMIC RESOLUTION. The scene pass moves between frames (the UE heuristic
+ * in `DynamicResolution.ts` drives it). A display-size change reconfigures
+ * the core; a render-only change does not — `syncResolution` calls
+ * `Upscaler.setRenderSize`, which keeps every texture and the temporal state
+ * (history, locks, guide buffers) and only moves the render size the shaders
+ * dispatch with. The frames right after a step reproject across guides written
+ * at the old size; the depth clip reads that as disocclusion and the history
+ * re-converges. That transient is the intended cost of a step — a full
+ * reconfigure (`configure()`) would also reallocate, reset the history, rebuild
+ * the jitter sequence and change its phase count, which showed up as the
+ * "breathing" pulse on thin geometry every time the heuristic moved a step.
+ *
  * The depth input must be a `depth32float` texture — the core reads depth
  * with `textureLoad`. That is already the scene pass's format here: the
  * engine renders with a reversed depth buffer, under which three's
@@ -55,6 +67,68 @@ export interface IFsrNodeConfig {
     ratio: number;
     /** RCAS sharpness (0..1, FSR default 0.8). */
     sharpness: number;
+    /**
+     * Ratio whose jitter phase count the sequence uses. Defaults to
+     * {@link ratio}. Dynamic resolution passes the worst case
+     * (`1 / minResolutionFraction`) here, so the phase count is fixed for the
+     * session and a scale step does not change the jitter pattern.
+     */
+    jitterPhaseRatio?: number;
+    /**
+     * True when the scene pass size can move between frames (dynamic
+     * resolution). The core then allocates its render-sized textures for the
+     * display size up front, so every step is a pure render-size move
+     * (`Upscaler.setRenderSize`) — no reallocation, no history reset.
+     * Defaults to false: a fixed render size keeps the exact-size allocation.
+     */
+    dynamicResolution?: boolean;
+}
+
+/** A scene-pass / display size pair, in pixels. */
+export interface IFsrResolutionSize {
+    displayWidth: number;
+    displayHeight: number;
+    renderWidth: number;
+    renderHeight: number;
+}
+
+/**
+ * What a change of sizes needs from the core's lifecycle:
+ *
+ *  - `display`: the output size changed (window resize, graph rebuild at a
+ *    new size). Every internal texture is reallocated and the history is
+ *    discarded — nothing transforms across an output resize.
+ *  - `render`: only the scene-pass size changed. This is what dynamic
+ *    resolution does every few frames; the core keeps every texture and its
+ *    temporal state (`UpscalerCore.setRenderSize`) — the first frames after
+ *    the step reproject across data written at the old size, the depth clip
+ *    reads that as disocclusion, and the history re-converges.
+ *  - `none`: nothing to do.
+ *
+ * Exported for the unit tests: this decision is the whole dynamic-resolution
+ * contract of the node (a render-only change must never reconfigure).
+ */
+export type FsrResolutionChange = "none" | "render" | "display";
+
+/** Classifies a size change; `previous === null` means nothing configured yet. */
+export function classifyFsrResolutionChange(
+    previous: IFsrResolutionSize | null,
+    next: IFsrResolutionSize
+): FsrResolutionChange {
+    if (previous == null) return "display";
+    if (
+        previous.displayWidth !== next.displayWidth ||
+        previous.displayHeight !== next.displayHeight
+    ) {
+        return "display";
+    }
+    if (
+        previous.renderWidth !== next.renderWidth ||
+        previous.renderHeight !== next.renderHeight
+    ) {
+        return "render";
+    }
+    return "none";
 }
 
 export class FsrTemporalUpscaleNode extends TempNode {
@@ -74,6 +148,8 @@ export class FsrTemporalUpscaleNode extends TempNode {
     /** The renderer, captured at setup/beginFrame for the size sync. */
     private rendererRef: any = null;
     private configured = false;
+    /** Sizes the core is currently configured for (see the classifier). */
+    private configuredSize: IFsrResolutionSize | null = null;
     private frameOpen = false;
     /** Frame identity advanced by endFrame; dedups multi-run updateBefore. */
     private frameIndex = 0;
@@ -86,6 +162,15 @@ export class FsrTemporalUpscaleNode extends TempNode {
      * a TextureNode (SSR samples the frame with arbitrary UVs via `.sample`).
      */
     public onDispatched?: () => void;
+    /**
+     * A node that must render after the scene pass but BEFORE the dispatch
+     * reads the color input — the scene-pass-resolution aerial-perspective
+     * RTT (UE applies aerial perspective on opaque in the base pass, i.e.
+     * ahead of the temporal upscaler). The graph may evaluate this node after
+     * the FSR node, so the node renders it explicitly at dispatch time. Null
+     * when the color input is the scene pass itself.
+     */
+    public preColorNode: { updateBefore(frame?: unknown): void } | null = null;
 
     constructor(colorNode: any, depthNode: any, velocityNode: any, camera: any) {
         super("vec4");
@@ -135,6 +220,17 @@ export class FsrTemporalUpscaleNode extends TempNode {
         if (this.upscaler == null || !this.upscaler.isReady) return false;
         if (this.lastDispatchedFrame === this.frameIndex) return false;
 
+        // The color input may be a pass-resolution RTT (aerial perspective)
+        // that has not been evaluated yet: render it now — the scene pass has
+        // run, and the dispatch is about to read its texture. It renders at
+        // most once per frame (the caller re-arms its dirty flag per frame).
+        if (this.preColorNode) {
+            try {
+                this.preColorNode.updateBefore({ renderer: this.rendererRef });
+            } catch {
+                // A skipped pre-pass frame is handled below (inputs missing).
+            }
+        }
         const color = this.textureOf(this.colorNode);
         const depth = this.textureOf(this.depthNode);
         const velocity = this.textureOf(this.velocityNode);
@@ -164,18 +260,24 @@ export class FsrTemporalUpscaleNode extends TempNode {
     }
 
     /**
-     * Reconfigures when the display or the scene-pass texture size moved, and
-     * keeps the sampled output handle in step. Returns false when the scene
-     * pass is not on the GPU yet (the frame is skipped, not guessed at).
+     * Reconciles the core's sizes with the current pass/display sizes.
+     *
+     * A display-size change reconfigures (which reallocates and resets the
+     * history). A render-only change — what dynamic resolution does — only
+     * moves the core's render size, keeping every texture and the temporal
+     * state: the history survives the step and re-converges over the frames
+     * after it (see `classifyFsrResolutionChange`). Returns false when the
+     * scene pass is not on the GPU yet (the frame is skipped, not guessed at).
      *
      * Both halves matter. The input size is read from the scene color's
      * GPUTexture — the authoritative size, through the same three-internals
-     * bridge the core uses (`getGPUTexture`). And `configure()` reallocates
-     * EVERY core texture, destroying the previous output: the `passTexture`
-     * sampling it must be re-pointed afterwards (the vendored UpscalerNode's
-     * `textureNode.value = outputTexture`). Sampling a destroyed texture shows
-     * stale video memory — which is exactly what a second, displaced earth
-     * behind a straight seam in the orbit view turned out to be.
+     * bridge the core uses (`getGPUTexture`). And a display-size configure
+     * reallocates EVERY core texture, destroying the previous output: the
+     * `passTexture` sampling it must be re-pointed afterwards (the vendored
+     * UpscalerNode's `textureNode.value = outputTexture`). Sampling a
+     * destroyed texture shows stale video memory — which is exactly what a
+     * second, displaced earth behind a straight seam in the orbit view turned
+     * out to be.
      */
     private syncResolution(): boolean {
         const renderer = this.rendererRef;
@@ -187,19 +289,37 @@ export class FsrTemporalUpscaleNode extends TempNode {
             return false; // pass textures not GPU-backed yet (async compile)
         }
         renderer.getDrawingBufferSize(sizeScratch);
-        const outputChanged =
-            Math.round(sizeScratch.x) !== this.upscaler.displayWidth ||
-            Math.round(sizeScratch.y) !== this.upscaler.displayHeight;
-        const inputChanged =
-            gpuColor.width !== this.upscaler.renderWidth ||
-            gpuColor.height !== this.upscaler.renderHeight;
-        if (outputChanged || inputChanged) {
-            this.configureCore(
-                Math.max(1, Math.round(sizeScratch.x)),
-                Math.max(1, Math.round(sizeScratch.y)),
-                gpuColor.width,
-                gpuColor.height
-            );
+        const next: IFsrResolutionSize = {
+            displayWidth: Math.max(1, Math.round(sizeScratch.x)),
+            displayHeight: Math.max(1, Math.round(sizeScratch.y)),
+            renderWidth: gpuColor.width,
+            renderHeight: gpuColor.height
+        };
+        switch (classifyFsrResolutionChange(this.configuredSize, next)) {
+            case "display":
+                this.configureCore(
+                    next.displayWidth,
+                    next.displayHeight,
+                    next.renderWidth,
+                    next.renderHeight
+                );
+                break;
+            case "render":
+                if (!this.upscaler.setRenderSize(next.renderWidth, next.renderHeight)) {
+                    // Outgrew the allocated capacity (only reachable if the
+                    // output shrank without the node seeing a rebuild): fall
+                    // back to the full reconfigure, which does reset.
+                    this.configureCore(
+                        next.displayWidth,
+                        next.displayHeight,
+                        next.renderWidth,
+                        next.renderHeight
+                    );
+                }
+                this.configuredSize = next;
+                break;
+            default:
+                break;
         }
         return true;
     }
@@ -211,6 +331,7 @@ export class FsrTemporalUpscaleNode extends TempNode {
         renderWidth: number,
         renderHeight: number
     ): void {
+        const dynamic = this.config.dynamicResolution === true;
         this.upscaler!.configure({
             displayWidth,
             displayHeight,
@@ -218,8 +339,27 @@ export class FsrTemporalUpscaleNode extends TempNode {
             renderHeight,
             path: "temporal",
             jitter: true,
+            jitterPhaseRatio: this.config.jitterPhaseRatio ?? this.config.ratio,
+            // Dynamic resolution moves the render size; allocate the working
+            // set for the largest size it can reach (the display size — the
+            // fraction never exceeds 1) so a step never reallocates.
+            ...(dynamic
+                ? { capacityRenderWidth: displayWidth, capacityRenderHeight: displayHeight }
+                : {})
         });
         this.configured = true;
+        this.configuredSize = { displayWidth, displayHeight, renderWidth, renderHeight };
+        // The accumulator must cover at least one full jitter cycle. The
+        // session's phase count is fixed at the worst-case ratio (dynamic
+        // resolution), so at lower ratios it can exceed the 24-frame default —
+        // a 32-phase sequence averaged over 24 frames never completes a cycle
+        // and the reconstruction keeps sliding through the phases (measured on
+        // the rail page: 32 phases/24 frames left ~40% more >8-level flicker
+        // than the same ratio with 18 phases and a full cycle).
+        this.upscaler!.settings.maxAccumulation = Math.max(
+            24,
+            this.upscaler!.jitterPhaseCount
+        );
         // configure() destroyed the texture the graph samples — hand it the new one.
         if (this.textureNode) this.textureNode.value = this.upscaler!.outputTexture;
     }
@@ -229,6 +369,8 @@ export class FsrTemporalUpscaleNode extends TempNode {
         const ratioChanged = config.ratio !== undefined && config.ratio !== this.config.ratio;
         if (config.ratio !== undefined) this.config.ratio = config.ratio;
         if (config.sharpness !== undefined) this.config.sharpness = config.sharpness;
+        if (config.jitterPhaseRatio !== undefined) this.config.jitterPhaseRatio = config.jitterPhaseRatio;
+        if (config.dynamicResolution !== undefined) this.config.dynamicResolution = config.dynamicResolution;
         if (this.upscaler != null) this.upscaler.settings.sharpness = this.config.sharpness;
         if (ratioChanged && this.upscaler != null) this.configured = false;
     }

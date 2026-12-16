@@ -19,3 +19,6 @@ export * from "./HlodManifest";
 export * from "./HlodProxyFactory";
 export * from "./HlodSystem";
 export * from "./HlodTile";
+export * from "./HlodTemporalLod";
+export * from "./HlodViewDistanceScale";
+export * from "./HlodShadowFlags";

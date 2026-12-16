@@ -46,7 +46,9 @@ struct FsrConstants {
     flags           : u32,    // offset 80 — FLAG_* bits
     frameIndex      : u32,    // offset 84
     debugMode       : u32,    // offset 88 — DebugView
-    _pad            : u32,    // offset 92
+    _pad            : u32,    // offset 92 — luminance pyramid's metering dim (32×32)
+    historyWeightAmplitude : f32, // offset 96 — UE TSR WeightClampingPixelSpeedAmplitude (0 disables)
+    invHistoryPixelSpeed   : f32, // offset 100 — UE TSR InvWeightClampingPixelSpeed (1 / pixelSpeed)
 }
 @group(0) @binding(0) var<uniform> C : FsrConstants;
 
@@ -85,6 +87,13 @@ fn yCoCgToRgb(c : vec3f) -> vec3f {
         c.x       + c.z,
         c.x - c.y - c.z,
     );
+}
+
+// UE TSR's Luma4 (TemporalSuperResolution/TSRColorSpace.ush:167-190): a cheap
+// luma with the green channel dominant and no tonemap, scaled by 4. The *4
+// cancels in the relative terms the history-weight clamp compares.
+fn luma4(c : vec3f) -> f32 {
+    return c.r + 2.0 * c.g + c.b;
 }
 `;
 

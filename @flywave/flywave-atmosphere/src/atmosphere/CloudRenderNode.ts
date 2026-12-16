@@ -68,7 +68,10 @@ import {
 import { ShapeDetailOverride } from "../clouds/ShapeDetailOverride";
 import { isGroundBounceActive } from "../clouds/sunPenumbra";
 import { cloudUpscaleJitter, snapUpscaleBlock, upscalePhaseCount } from "../clouds/temporalUpscale";
-import { computeCloudReprojectionMatrices } from "../clouds/viewReprojection";
+import {
+    computeCloudReprojectionMatrices,
+    jitterReprojectionMatrix
+} from "../clouds/viewReprojection";
 import { resolveResourceUrl } from "../resourceResolver";
 import { inverseProjectionMatrix } from "../tsl/accessors";
 import { TempNode, type Node } from "../tsl/node";
@@ -222,17 +225,16 @@ export const createCloudResolveNodes = (
                 );
 
                 if (block > 1) {
-                    // NOTE: deliberately NOT relaxing the history towards the
-                    // clip (tried: static grain did converge, but the persistent
-                    // bilinear-resampled history accumulates block-scale noise
-                    // into directional smear on the drifting clouds — worse than
-                    // the grain it removed). Persistent history only becomes
-                    // viable once the per-frame noise sources (march jitter
-                    // variance, BSM cascade noise at low presets) shrink.
+                    // Reference cloudsResolve.frag `temporalUpscale`: the
+                    // clipped history as it is. A blend toward `currentColor`
+                    // here folds part of the block's ONE current texel —
+                    // sampled up to a block diagonal away from the pixel it
+                    // lands in — into the other pixels every frame.
                     result.assign(clipped);
                     resultShadowLen.assign(shadowClipped.r);
                 } else {
-                    // Full-resolution render: light temporal accumulation.
+                    // Full-resolution render: every pixel is current, light
+                    // temporal accumulation (reference `temporalAntialiasing`).
                     const temporalAlpha = float(0.1);
                     result.assign(mix(clipped, currentColor, temporalAlpha));
                     resultShadowLen.assign(mix(shadowClipped.r, currentShadowLen, temporalAlpha));
@@ -416,8 +418,19 @@ export class CloudRenderNode extends TempNode {
         new Matrix4()
     ];
 
+    /**
+     * The cloud overlay of the most recently rendered frame (color + alpha).
+     *
+     * The resolve pass ping-pongs two buffers: after a pass, `historyRT` is
+     * the buffer it has just written (the next pass reads it as history) and
+     * `resolveRT` the one it will write next. Consumers re-bind the texture on
+     * every swap (see `onTexturesSwapped`) and must get the frame just
+     * rendered, so this is `historyRT`. (It used to return `resolveRT` — the
+     * buffer of the NEXT frame — which only suits a consumer that re-binds one
+     * frame late; none does.)
+     */
     get overlayTexture(): Texture {
-        return this.resolveRT.texture;
+        return this.historyRT.texture;
     }
 
     get shadowTextures(): Texture[] {
@@ -435,8 +448,9 @@ export class CloudRenderNode extends TempNode {
         return this.cloudUniforms.shadowIntervals.map(u => u.value as Vector2);
     }
 
+    /** Shadow length of the most recently rendered frame — see `overlayTexture`. */
     get shadowLengthTexture(): Texture {
-        return this.resolveRT.textures[1];
+        return this.historyRT.textures[1];
     }
 
     constructor(colorNode: Node<"vec4">, depthNode?: Node | null, renderer?: Renderer) {
@@ -1425,11 +1439,15 @@ export class CloudRenderNode extends TempNode {
         this.cloudUniforms.viewProjection.value.copy(curVP);
 
         if (this.hasPrevCamTransform) {
-            const reprojection = this._tmpReprojection.copy(this.prevProjectionMatrix);
-            if (this.m_temporalUpscale) {
-                reprojection.elements[8] += jitterDx * 2;
-                reprojection.elements[9] += jitterDy * 2;
-            }
+            // Reference `CloudsMaterial.copyCameraSettings`: "Jitter the previous
+            // projection matrix with the current jitter" (see
+            // `jitterReprojectionMatrix` for why it is the CURRENT one).
+            const reprojection = jitterReprojectionMatrix(
+                this._tmpReprojection,
+                this.prevProjectionMatrix,
+                this.m_temporalUpscale ? jitterDx : 0,
+                this.m_temporalUpscale ? jitterDy : 0
+            );
             computeCloudReprojectionMatrices(
                 reprojection,
                 this.prevViewMatrix,
@@ -1460,6 +1478,11 @@ export class CloudRenderNode extends TempNode {
             }
         }
 
+        // Store this frame's camera projection WITHOUT the upscale jitter for
+        // the next frame's reprojection (reference `copyReprojectionMatrix`,
+        // which copies `camera.projectionMatrix`): the next frame adds its own
+        // jitter. `jitteredProj` stays the projection of the current frame's
+        // low-res samples (`viewProjection`).
         this.prevProjectionMatrix.copy(jitterCamera.projectionMatrix);
         this.prevViewMatrix.copy(jitterCamera.matrixWorldInverse);
         this.hasPrevCamTransform = true;

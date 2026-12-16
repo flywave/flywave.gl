@@ -32,5 +32,6 @@ export * from "./NaniteRenderer";
 export * from "./NaniteResource";
 export * from "./NaniteSoftwareRaster";
 export * from "./NaniteSystem";
+export * from "./NaniteViewMeshLodBias";
 export * from "./NaniteVisibleCluster";
 export * from "./NaniteWorldPositionOffset";

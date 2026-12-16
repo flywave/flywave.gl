@@ -38,8 +38,17 @@ import {
     vec4
 } from 'three/tsl';
 import { effectiveMinPixelsPerEdgeHW } from "./NaniteCullingRules";
+import {
+    HZB_BASE_TILE,
+    hzbActiveEnd,
+    hzbFloatCount,
+    hzbLevelCount,
+    hzbLevels,
+    type HzbLevel
+} from "./NaniteHzbLayout";
 import type { NaniteInstanceWpo } from "./NaniteWorldPositionOffset";
 import type { NaniteResource } from "./NaniteResource";
+import type { NaniteViewSize } from "./NaniteViewSize";
 import {
     NANITE_CULLING_FLAG,
     VISIBLE_CLUSTER_COUNTER,
@@ -208,13 +217,28 @@ export interface PostHzbSource {
 }
 
 /**
+ * 帧中 HZB 的场景深度输入（UE `BuildHZBFurthest(SceneDepth, RasterizedDepth)` 的前一项）：
+ * 纹理对象 + 视距系数 + 有效范围（像素；0 = 不参与 = 全部像素按视图外 = 远）。
+ * 范围走 uniform（uPostSceneW/H），只有纹理对象进重建键。
+ */
+interface PostHzbScene {
+    texture: Texture;
+    depthA: number;
+    depthB: number;
+    ortho: boolean;
+    width: number;
+    height: number;
+}
+
+/**
  * HZB 最细一级的格子边长（像素）= UE 的 HZB mip 0 = 半分辨率："(x,y) in HZB mip 0 covers (2x+0, 2y+0),
  * (2x+1, 2y+0), (2x+0, 2y+1), (2x+1, 2y+1) in full resolution target"（NaniteHZBCull.ush:98-100，
  * GetScreenRect 的 `Rect.HZBTexels >> 1`）。之后每级 ×2，直到整幅视图归到 1×1。
  * 格子越粗，一格里越容易混进一个更远的像素（树冠缝隙里的地面 / 天空），furthest 金字塔就几乎判不了遮挡——
  * 实测 16px 格在正射林地上净剔除为 0。
+ * 级链 / 格子 / base 的几何在纯模块 NaniteHzbLayout（单元测试按闭式锁定），这里只留剔除足迹与派发粒度。
  */
-export const HZB_BASE_TILE = 2;
+export { HZB_BASE_TILE } from "./NaniteHzbLayout";
 /** HZB 足迹采样窗口的边长：GetScreenRect(…, DesiredFootprintPixels = 4)（NaniteCullingCommon.ush:596/:601/:638/:641） */
 export const HZB_FOOTPRINT = 4;
 /** 空像素（清屏值 0）的视轴距离：任何簇都在它前面 = 不遮挡 */
@@ -226,34 +250,9 @@ const HZB_EMPTY_FAR = 1e9;
  */
 const HZB_GROUP_SIDE = 4;
 
-/** HZB 一级的几何：格子边长、格子数、在 hzb 缓冲里的起始下标 */
-interface HzbLevel {
-    tile: number;
-    w: number;
-    h: number;
-    base: number;
-}
-
-/** 由视图尺寸推出各级几何（mip 链到顶）；缓冲开头"级数 × 3"个 float 是 (w, h, base) 表，供内核按级查 */
-function hzbLevels(width: number, height: number): HzbLevel[] {
-    const dims: Array<[number, number]> = [];
-    let w = Math.max(1, Math.ceil(width / HZB_BASE_TILE));
-    let h = Math.max(1, Math.ceil(height / HZB_BASE_TILE));
-    for (;;) {
-        dims.push([w, h]);
-        if (w <= 1 && h <= 1) break;
-        w = Math.max(1, Math.ceil(w / 2));
-        h = Math.max(1, Math.ceil(h / 2));
-    }
-    const levels: HzbLevel[] = [];
-    let tile = HZB_BASE_TILE;
-    let base = dims.length * 3;
-    for (const [lw, lh] of dims) {
-        levels.push({ tile, w: lw, h: lh, base });
-        base += lw * lh;
-        tile *= 2;
-    }
-    return levels;
+/** 像素尺寸取整（容量 / 活动尺寸的比较口径；视图与容量都是整数像素，非有限值退化为 1） */
+function wholeExtent(value: number): number {
+    return Number.isFinite(value) ? Math.max(1, Math.floor(value)) : 1;
 }
 
 /** 簇状态表取值（回读 / 验收用） */
@@ -618,8 +617,15 @@ interface HzbSlot {
     /** 光栅深度来源（阴影视图：UE PrevAtlasHZB = BuildHZBFurthest(RasterContext.DepthBuffer)） */
     raster: PostHzbSource | null;
     samples: number;
+    /** 活动视图的像素尺寸：级表 (w, h, base) 与深度来源取样边界都按它算 */
     width: number;
     height: number;
+    /**
+     * 分配容量（UE FPackedViewParams::RasterContextSize）：该槽金字塔的存储按它分配、只增不减。
+     * 视图（width/height）是容量的子矩形；缺省（未传 rasterContext）= 活动尺寸，与旧行为一致。
+     */
+    capWidth: number;
+    capHeight: number;
     ortho: boolean;
     /**
      * 光栅来源的槽最近一次建成金字塔时的深度约定（e[10]、e[14]、是否正交）。主遍读的就是那一座
@@ -643,6 +649,8 @@ function emptyHzbSlot(): HzbSlot {
         samples: 1,
         width: 1,
         height: 1,
+        capWidth: 1,
+        capHeight: 1,
         ortho: false,
         built: null,
         offset: 0,
@@ -670,6 +678,11 @@ export class NaniteSharedCutResources {
     hzb: StorageNode;
     /** 金字塔缓冲的原始属性（单元测试 / 诊断回读与改写用：每槽开头是 (w, h, base) 表，长度 = 级数 × 3） */
     hzbAttr: StorageBufferAttribute = new StorageBufferAttribute(new Float32Array(3), 1);
+    /**
+     * hzbAttr.array 的保留镜像：活动级表写在这里（再 addUpdateRange + needsUpdate），
+     * 尺寸变化只上传 `3 × 活动级数` 个 float（≤ 144 B），不再重建缓冲。
+     */
+    private m_hzbData = new Float32Array(0);
     /** HZB 诊断计数（跨 pipeline 聚合；单资产时与旧逐 pipeline 口径一致） */
     readonly hzbDebugAttr = new StorageBufferAttribute(
         new Uint32Array([0, 0, 0, 0x7f7fffff, 0, 0, 0, 0]) as unknown as number,
@@ -684,6 +697,15 @@ export class NaniteSharedCutResources {
     readonly uHzbOffset = uniform(0, 'uint');
     /** 激活槽的深度来源是否正交投影（设备深度 → 视轴距离的换算分支） */
     readonly uOrthoDepth = uniform(0);
+    /**
+     * 激活槽的活动视图级数（UE HZBSize 的级数类比）：建塔内核按容量派发，每级 body / 每格
+     * store 以 `first < uHzbLevels` / `first + j < uHzbLevels` 门控，表由 writeLevelTable 写成
+     * 活动尺寸。activateSlot 落值——dispatchHzb / dispatchPostHzb 之前必先激活所属槽。
+     */
+    readonly uHzbLevels = uniform(1, 'uint');
+    /** 激活槽活动视图的全分辨率像素尺寸（深度来源的取样边界；容量可以大于它） */
+    readonly uHzbViewW = uniform(1, 'uint');
+    readonly uHzbViewH = uniform(1, 'uint');
 
     /**
      * 帧中 HZB（两遍遮挡的后遍用，UE "Nanite.PreviousOccluderHZB"）：主遍光栅后由本帧深度起算的第二座
@@ -704,6 +726,14 @@ export class NaniteSharedCutResources {
     readonly uPostSceneA = uniform(0, 'float');
     readonly uPostSceneB = uniform(1, 'float');
     readonly uPostSceneOrtho = uniform(0, 'float');
+    /**
+     * 场景深度输入的有效范围（像素；0 = 不参与）。UE 的 `BuildHZBFurthest(SceneDepth,
+     * RasterizedDepth)` 两项都按同一个 ViewRect 建塔，范围外的像素没有场景深度 —— 它们按"远"
+     * 处理（不并入光栅深度），与旧实现"尺寸不一致就整张丢弃"逐像素一致。范围是 uniform，
+     * 所以 FSR 跨过 1.0 时不再重编帧中 HZB（旧键里带 sceneDepth 的 id/尺寸，跨界一次重建一次）。
+     */
+    readonly uPostSceneW = uniform(0, 'uint');
+    readonly uPostSceneH = uniform(0, 'uint');
     private m_postHzbKey = '';
     private readonly m_postHzbRebuildListeners: Array<() => void> = [];
 
@@ -731,7 +761,7 @@ export class NaniteSharedCutResources {
         // 深度来源就绪/变化时重建（setOcclusionSource → rebuildAll）
         this.m_slots.push(emptyHzbSlot());
         this.rebuildAll();
-        this.rebuildHzbPost(null, 1, 1);
+        this.rebuildHzbPost(null, 1, 1, null);
         this.hzbDebug = storage(this.hzbDebugAttr, 'uint', 8).toAtomic();
     }
 
@@ -750,10 +780,38 @@ export class NaniteSharedCutResources {
         return this.m_slots[this.m_activeSlot]?.offset ?? 0;
     }
 
-    /** 当前激活槽金字塔的级数（每槽开头级数 × 3 个 float 是 (w, h, base) 表；单元测试改写格子用） */
+    /**
+     * 当前激活槽金字塔的级数（每槽开头级数 × 3 个 float 是 (w, h, base) 表；单元测试改写格子用）。
+     * 存储按容量分配，所以表长 = 容量级数；活动视图的级数见 activeLevelCount（未传 rasterContext
+     * 时两者相同 = 旧行为）。
+     */
     get levelCount(): number {
         const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
-        return hzbLevels(slot.width, slot.height).length;
+        return hzbLevelCount(slot.capWidth, slot.capHeight);
+    }
+
+    /** 当前激活槽活动视图的级数（级表里真正有效的行数 = uHzbLevels） */
+    get activeLevelCount(): number {
+        const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
+        return hzbLevelCount(slot.width, slot.height);
+    }
+
+    /** 当前激活槽活动布局结束位置（浮点下标；[容量表长, 此值) 是它用到的格子） */
+    get activeFloatCount(): number {
+        const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
+        return hzbActiveEnd(hzbLevels(slot.width, slot.height));
+    }
+
+    /** 当前激活槽的分配容量（浮点数 = 级表 + 全部格子） */
+    get capacityFloatCount(): number {
+        const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
+        return hzbFloatCount(slot.capWidth, slot.capHeight);
+    }
+
+    /** 当前激活槽的分配容量（像素；只增不减） */
+    get capacityExtent(): { width: number; height: number } {
+        const slot = this.m_slots[this.m_activeSlot] ?? emptyHzbSlot();
+        return { width: slot.capWidth, height: slot.capHeight };
     }
 
     /**
@@ -818,37 +876,57 @@ export class NaniteSharedCutResources {
     /**
      * 设置 / 清除【主视图】（槽 0）遮挡剔除的深度来源并激活它：纹理、采样数或尺寸变化时重建金字塔与
      * 内核并广播 main 内核重建。返回是否启用遮挡剔除。
+     * `rasterContext` = UE FPackedViewParams::RasterContextSize（省略 = 容量就是活动尺寸 = 旧行为）。
      */
-    setOcclusionSource(renderer: ComputeRenderer, source: OcclusionSource | null): boolean {
-        this.setSlotSource(renderer, 0, source);
+    setOcclusionSource(
+        renderer: ComputeRenderer,
+        source: OcclusionSource | null,
+        rasterContext?: Readonly<NaniteViewSize> | null
+    ): boolean {
+        this.setSlotSource(renderer, 0, source, rasterContext);
         return this.activateSlot(0);
     }
 
     /**
-     * 登记 / 清除某个视图槽的【纹理】深度来源：纹理、采样数或尺寸（键）变化时重建该槽的金字塔内核；
-     * 槽集合的布局变化时重建合并缓冲并广播 main 内核重建（重绑共享缓冲）。不改变激活槽——由
-     * activateSlot 选槽。
+     * 登记 / 清除某个视图槽的【纹理】深度来源（UE 主视图 HZB = 上一帧场景深度的金字塔）：
+     *   - 纹理对象 / 采样数变化：只重建该槽的建塔内核（合并缓冲与别槽的内核都不动）；
+     *   - 活动尺寸在容量内变化（FSR 比例、窗口内缩放）：只把活动 (w, h, base) 表写进缓冲
+     *     （≤ 144 B 上传），容量、缓冲对象、内核全部保留；
+     *   - 容量或槽集合变化（窗口变大 / 首帧）：重建合并缓冲与全部槽的内核并广播。
+     * 不改变激活槽——由 activateSlot 选槽。
+     *
+     * `rasterContext` = UE `FPackedViewParams::RasterContextSize`（NaniteShared.cpp:291-297）：视图是
+     * 它里面的一个矩形，HZB 存储按它分配（只增不减），活动尺寸走 uniform / 级表。
      */
     setSlotSource(
         renderer: ComputeRenderer,
         slot: number,
-        source: (OcclusionSource & { ortho?: boolean }) | null
+        source: (OcclusionSource & { ortho?: boolean }) | null,
+        rasterContext?: Readonly<NaniteViewSize> | null
     ): void {
         while (this.m_slots.length <= slot) {
             this.m_slots.push(emptyHzbSlot());
         }
         const current = this.m_slots[slot];
         const tex = source?.depthTexture ?? null;
-        const image = tex?.image as { width: number; height: number } | undefined;
-        const width = image?.width ?? 0;
-        const height = image?.height ?? 0;
-        if (!source || !tex || width === 0 || height === 0) {
+        const image = tex?.image as { width?: number; height?: number } | undefined;
+        const rawWidth = image?.width ?? 0;
+        const rawHeight = image?.height ?? 0;
+        if (!source || !tex || !(rawWidth > 0) || !(rawHeight > 0)) {
             if (current.key !== 'none') {
                 this.m_slots[slot] = emptyHzbSlot();
                 this.rebuildAll();
             }
             return;
         }
+        const width = wholeExtent(rawWidth);
+        const height = wholeExtent(rawHeight);
+        // 容量 = max(活动尺寸, raster 上下文提示)：视图是 raster 上下文的子矩形
+        const capWidth = Math.max(width, rasterContext ? wholeExtent(rasterContext.width) : width);
+        const capHeight = Math.max(
+            height,
+            rasterContext ? wholeExtent(rasterContext.height) : height
+        );
         const backend = (renderer as unknown as {
             backend?: { utils?: { getTextureSampleData?(t: Texture): { primarySamples: number } } };
         }).backend;
@@ -868,26 +946,56 @@ export class NaniteSharedCutResources {
                 samples
             );
         }
-        const key = `${width}x${height}x${samples}#${(tex as { id?: number }).id ?? ''}`;
+        // 键 = 来源对象身份 + 采样数。尺寸不进键：UE 的 HZB 布局只依赖 HZBSize 这个 uniform
+        // （NaniteCullRaster.cpp:6788），而 FSR 每改一次比例就换一次场景 pass 尺寸——键里带尺寸
+        // 就是每步一次缓冲重建 + 全管线内核重建。
+        const key = `${samples}#${(tex as { id?: number }).id ?? ''}`;
         if (key === current.key) {
-            // 同一张纹理：只更新投影系数来源（相机每帧可变）
+            // 同一张纹理：投影系数来源（相机每帧可变）与容量 / 活动尺寸
             current.source = source;
+            if (capWidth > current.capWidth || capHeight > current.capHeight) {
+                // 窗口变大：容量增长，布局与全部槽的内核都要重建（只增不减，缩小保留旧容量）
+                current.capWidth = capWidth;
+                current.capHeight = capHeight;
+                current.width = width;
+                current.height = height;
+                this.rebuildAll();
+                return;
+            }
+            if (width !== current.width || height !== current.height) {
+                // 活动尺寸在容量内变化：级表是数据，内核按 uHzbLevels / 表读，缓冲不动
+                current.width = width;
+                current.height = height;
+                current.built = null;
+                this.writeLevelTable(renderer, current);
+            }
             return;
         }
-        this.m_slots[slot] = {
+        // 来源对象 / 采样数变化：槽的容量只增不减（存储不进重建），只重建该槽的建塔内核
+        const replacement: HzbSlot = {
             key,
             source,
             raster: null,
             samples,
             width,
             height,
+            capWidth: Math.max(current.capWidth, capWidth),
+            capHeight: Math.max(current.capHeight, capHeight),
             ortho: source.ortho === true,
             built: null,
-            offset: 0,
+            offset: current.offset,
             kernels: [],
             postKernels: []
         };
-        this.rebuildAll();
+        const grewCapacity =
+            replacement.capWidth > current.capWidth || replacement.capHeight > current.capHeight;
+        this.m_slots[slot] = replacement;
+        if (grewCapacity) {
+            this.rebuildAll();
+        } else {
+            this.writeLevelTable(renderer, replacement);
+            this.rebuildSlotKernels(slot);
+        }
     }
 
     /**
@@ -911,11 +1019,15 @@ export class NaniteSharedCutResources {
                     source: null,
                     raster: source,
                     samples: 1,
-                    width: source.width,
-                    height: source.height,
+                    width: wholeExtent(source.width),
+                    height: wholeExtent(source.height),
+                    // 阴影视图的尺寸就是 raster 上下文（阴影图集没有动态分辨率）：容量 = 精确尺寸，
+                    // 与旧的逐槽布局逐字节一致
+                    capWidth: wholeExtent(source.width),
+                    capHeight: wholeExtent(source.height),
                     ortho: source.ortho,
                     built: null,
-                    offset: 0,
+                    offset: current.offset,
                     kernels: [],
                     postKernels: []
                 }
@@ -943,6 +1055,11 @@ export class NaniteSharedCutResources {
             return false;
         }
         this.uHzbOffset.value = current.offset;
+        // 建塔内核按容量派发，级表按活动尺寸写：级数 / 取样边界在这里切到该槽（UE HZBSize
+        // 是逐帧 uniform，NaniteCullRaster.cpp:6788）
+        this.uHzbLevels.value = hzbLevelCount(current.width, current.height);
+        this.uHzbViewW.value = current.width;
+        this.uHzbViewH.value = current.height;
         this.uDepthA.value = coefficients.depthA;
         this.uDepthB.value = coefficients.depthB;
         this.uOrthoDepth.value = coefficients.ortho ? 1 : 0;
@@ -952,65 +1069,19 @@ export class NaniteSharedCutResources {
     }
 
     /**
-     * 按各槽深度来源的尺寸重建合并金字塔缓冲与各级归约内核；广播 main（同址模式连同后遍）内核重建。
-     * 每槽开头"级数 × 3"个 float 是该槽的 (w, h, base) 表（base 相对槽起点），之后是各级格子。
+     * 重建合并金字塔缓冲 + 全部槽的建塔内核并广播 main（同址模式连同后遍）内核重建。
+     * 只在"槽集合 / 容量变化"时跑（窗口缩放），深度尺寸变化走 writeLevelTable。
+     *
+     * 缓冲按每槽**容量**分配（hzbFloatCount(cap)），活动视图只是它的子矩形；每槽开头
+     * "容量级数 × 3"个 float 是容量布局的 (w, h, base) 表位，实际写入的是**活动**尺寸的行
+     * （writeLevelTable），更粗的容量行保持 0、内核按 uHzbLevels 不碰。
      * 金字塔的 mip 链到顶（UE HZB：最细一级之上逐级 ×2 直到 1×1）——UE MipLevelForRect 对任意大小的
      * 矩形都能选到能用 4×4 足迹盖住的一级。
      */
     private rebuildAll(): void {
-        const layouts = this.m_slots.map(slot => {
-            const levels = hzbLevels(slot.width, slot.height);
-            const top = levels[levels.length - 1];
-            return { levels, floats: top.base + top.w * top.h };
-        });
-        const floats: number[] = [];
+        this.rebuildBuffer();
         this.m_slots.forEach((slot, i) => {
-            const { levels, floats: count } = layouts[i];
-            slot.offset = floats.length;
-            slot.built = null;
-            for (const level of levels) {
-                floats.push(level.w, level.h, level.base);
-            }
-            for (let k = levels.length * 3; k < count; k++) floats.push(0);
-        });
-        this.hzbAttr = new StorageBufferAttribute(new Float32Array(floats), 1);
-        this.hzb = storage(this.hzbAttr, 'float', floats.length);
-        const cell: HzbCell = index => this.hzAt(index);
-        this.m_slots.forEach((slot, i) => {
-            slot.kernels = [];
-            slot.postKernels = [];
-            if (!slot.source && !slot.raster) return;
-            const { levels } = layouts[i];
-            if (slot.source) {
-                slot.kernels = this.buildHzbChain(
-                    levels,
-                    cell,
-                    this.textureCellLoader(
-                        slot.source.depthTexture,
-                        slot.width,
-                        slot.height,
-                        slot.samples,
-                        this.uDepthA,
-                        this.uDepthB,
-                        this.uOrthoDepth
-                    ),
-                    true
-                );
-            } else if (slot.raster && this.postInPlace) {
-                slot.postKernels = this.buildHzbChain(
-                    levels,
-                    cell,
-                    this.rasterCellLoader(
-                        slot.raster.depthWord,
-                        slot.width,
-                        slot.height,
-                        this.uPostDepthA,
-                        this.uPostDepthB,
-                        this.uPostOrtho
-                    ),
-                    false
-                );
-            }
+            this.rebuildSlotKernels(i);
         });
         for (const listener of this.m_hzbRebuildListeners) {
             listener();
@@ -1020,6 +1091,122 @@ export class NaniteSharedCutResources {
             for (const listener of this.m_postHzbRebuildListeners) {
                 listener();
             }
+        }
+    }
+
+    /**
+     * 按各槽容量重建合并缓冲的布局与存储对象（新属性 + 新节点），并把每槽的活动级表写进去；
+     * 不建内核、不广播。调用方负责随后的内核重建 / 广播（rebuildAll 或容量增长路径）。
+     */
+    private rebuildBuffer(): void {
+        const starts: number[] = [];
+        let total = 0;
+        this.m_slots.forEach(slot => {
+            starts.push(total);
+            // 容量布局：级链 + 各级格子（hzbActiveEnd 与 hzbFloatCount 同值，取已有级链）
+            total += hzbFloatCount(slot.capWidth, slot.capHeight);
+        });
+        const data = new Float32Array(total);
+        this.m_slots.forEach((slot, i) => {
+            slot.offset = starts[i];
+            slot.built = null;
+            this.writeLevelTableInto(data, slot);
+        });
+        this.m_hzbData = data;
+        this.hzbAttr = new StorageBufferAttribute(data, 1);
+        this.hzb = storage(this.hzbAttr, 'float', total);
+    }
+
+    /** 把某槽的活动 (w, h, base) 表写进 data（缓冲重建路径：新数组首帧整块上传） */
+    private writeLevelTableInto(data: Float32Array, slot: HzbSlot): void {
+        const levels = hzbLevels(slot.width, slot.height);
+        for (let l = 0; l < levels.length; l++) {
+            data[slot.offset + l * 3] = levels[l].w;
+            data[slot.offset + l * 3 + 1] = levels[l].h;
+            data[slot.offset + l * 3 + 2] = levels[l].base;
+        }
+    }
+
+    /**
+     * 把某槽的活动级表写进已上传的缓冲：≤ 3 × 12 个 float 的 update range，并立即 ranged 上传
+     * （≤ 144 B）。
+     *
+     * 为什么要显式上传：three r187 只在**绑定组刷新**时才轮询 StorageBufferAttribute 的
+     * updateRanges（`Bindings.updateForCompute` 的 `nodes.updateGroup(binding)` 门控），静态机位下
+     * 绑定组不刷新 → `needsUpdate` 永远不上传（实测：尺寸变化后 2.4 s GPU 上仍是旧表）。WebGPU 的
+     * 队列顺序保证这次 writeBuffer 先于随后的 compute submit，所以下一段割读到的就是新表。
+     * 没有 backend（WebGL / 测试替身）时退回 needsUpdate，由下一次绑定刷新整块上传。
+     */
+    private writeLevelTable(renderer: ComputeRenderer, slot: HzbSlot): void {
+        const data = this.m_hzbData;
+        if (data.length === 0) {
+            return;
+        }
+        this.writeLevelTableInto(data, slot);
+        const count = hzbLevelCount(slot.width, slot.height) * 3;
+        const backend = (renderer as unknown as {
+            backend?: {
+                get?(attribute: unknown): { buffer?: unknown } | undefined;
+                updateAttribute?(attribute: unknown): void;
+            };
+        }).backend;
+        this.hzbAttr.addUpdateRange(slot.offset, count);
+        if (backend?.updateAttribute && backend.get?.(this.hzbAttr)?.buffer) {
+            // updateAttribute 自己清 ranges、不动 version：不会再触发"绑定刷新时整块重传"
+            backend.updateAttribute(this.hzbAttr);
+        } else {
+            // 没有可用 backend（WebGL / 测试替身）：退回 needsUpdate，等下一次绑定刷新整块上传
+            this.hzbAttr.needsUpdate = true;
+        }
+    }
+
+    /**
+     * 重建单个槽的建塔内核（级链按该槽**容量**推出：派发尺寸随容量固定，不随活动尺寸变化）。
+     * 合并缓冲 / 偏移 / 别槽内核都不动，也不广播——调用方按需广播。
+     */
+    private rebuildSlotKernels(index: number): void {
+        const slot = this.m_slots[index];
+        if (!slot) {
+            return;
+        }
+        slot.kernels = [];
+        slot.postKernels = [];
+        if (!slot.source && !slot.raster) {
+            return;
+        }
+        const levels = hzbLevels(slot.capWidth, slot.capHeight);
+        const cell: HzbCell = i => this.hzAt(i);
+        if (slot.source) {
+            slot.kernels = this.buildHzbChain(
+                levels,
+                cell,
+                () =>
+                    this.textureCellLoader(
+                        slot.source!.depthTexture,
+                        slot.samples,
+                        this.uDepthA,
+                        this.uDepthB,
+                        this.uOrthoDepth
+                    ),
+                true,
+                this.uHzbLevels
+            );
+        } else if (slot.raster && this.postInPlace) {
+            slot.postKernels = this.buildHzbChain(
+                levels,
+                cell,
+                () =>
+                    this.rasterCellLoader(
+                        slot.raster!.depthWord,
+                        slot.width,
+                        slot.height,
+                        this.uPostDepthA,
+                        this.uPostDepthB,
+                        this.uPostOrtho
+                    ),
+                false,
+                this.uHzbLevels
+            );
         }
     }
 
@@ -1040,17 +1227,23 @@ export class NaniteSharedCutResources {
         if (!source) {
             if (this.m_postHzbKey !== 'none') {
                 this.m_postHzbKey = 'none';
-                this.rebuildHzbPost(null, 1, 1);
+                this.rebuildHzbPost(null, 1, 1, null);
             }
             return false;
         }
         this.uPostDepthA.value = source.depthA;
         this.uPostDepthB.value = source.depthB;
         this.uPostOrtho.value = source.ortho ? 1 : 0;
-        const scene = source.sceneDepth;
+        const scene = this.postSceneInput(source);
         this.uPostSceneA.value = scene?.depthA ?? 0;
         this.uPostSceneB.value = scene?.depthB ?? 1;
         this.uPostSceneOrtho.value = scene?.ortho ? 1 : 0;
+        this.uPostSceneW.value = scene?.width ?? 0;
+        this.uPostSceneH.value = scene?.height ?? 0;
+        // 键 = 光栅缓冲身份 + **它的**尺寸（`source.width × source.height` = 可见性缓冲 = 绘制缓冲，
+        // FSR 改比例时不变）+ 场景深度的纹理编号。不在键里的只有**场景深度纹理的尺寸**：它走
+        // uPostSceneW/H —— FSR 跨 1.0 时场景深度从"有效范围 0（整张按视图外 = 远）"变成"参与合并"
+        // 只是这两个 uniform 换值，内核不重编；旧键里有场景深度尺寸，每逢跨界重建一次帧中 HZB。
         const key = `${source.id}:${source.width}x${source.height}:s${
             scene ? ((scene.texture as { id?: number }).id ?? 't') : 'none'
         }`;
@@ -1058,12 +1251,57 @@ export class NaniteSharedCutResources {
             return true;
         }
         this.m_postHzbKey = key;
-        this.rebuildHzbPost(source, source.width, source.height);
+        this.rebuildHzbPost(source, source.width, source.height, scene);
         return true;
     }
 
+    /**
+     * 本帧帧中 HZB 的场景深度输入：调用方给的（场景 pass 与光栅缓冲同尺寸时才有）优先；
+     * 否则取主视图槽（槽 0）的上一帧场景深度纹理——内核与键保持稳定。只有**覆盖整个光栅
+     * 上下文**的场景深度才参与（有效范围 = 0 = 全部像素按视图外 = 远，与旧实现"整张丢弃"
+     * 逐像素一致；FSR 0.5 时场景 pass 是半尺寸，正落在这一档）。
+     */
+    private postSceneInput(source: PostHzbSource): PostHzbScene | null {
+        if (source.sceneDepth) {
+            const image = source.sceneDepth.texture.image as
+                | { width?: number; height?: number }
+                | undefined;
+            return {
+                texture: source.sceneDepth.texture,
+                depthA: source.sceneDepth.depthA,
+                depthB: source.sceneDepth.depthB,
+                ortho: source.sceneDepth.ortho,
+                width: wholeExtent(image?.width ?? 0),
+                height: wholeExtent(image?.height ?? 0)
+            };
+        }
+        const main = this.m_slots[0];
+        const tex = main?.source?.depthTexture;
+        if (!main?.source || !tex) {
+            return null;
+        }
+        const image = tex.image as { width?: number; height?: number } | undefined;
+        const width = wholeExtent(image?.width ?? 0);
+        const height = wholeExtent(image?.height ?? 0);
+        const e = main.source.projection.elements;
+        const covers = width >= wholeExtent(source.width) && height >= wholeExtent(source.height);
+        return {
+            texture: tex,
+            depthA: e?.[10] ?? 0,
+            depthB: e?.[14] ?? 1,
+            ortho: main.ortho,
+            width: covers ? width : 0,
+            height: covers ? height : 0
+        };
+    }
+
     /** 按深度来源尺寸重建帧中金字塔缓冲与各级内核（非同址模式）；广播后遍内核重建 */
-    private rebuildHzbPost(source: PostHzbSource | null, width: number, height: number): void {
+    private rebuildHzbPost(
+        source: PostHzbSource | null,
+        width: number,
+        height: number,
+        scene: PostHzbScene | null
+    ): void {
         const levels = hzbLevels(width, height);
         const top = levels[levels.length - 1];
         const floats = new Float32Array(top.base + top.w * top.h);
@@ -1078,23 +1316,28 @@ export class NaniteSharedCutResources {
             ? this.buildHzbChain(
                   levels,
                   cell,
-                  this.rasterCellLoader(
-                      source.depthWord,
-                      width,
-                      height,
-                      this.uPostDepthA,
-                      this.uPostDepthB,
-                      this.uPostOrtho,
-                      source.sceneDepth
-                          ? {
-                                texture: source.sceneDepth.texture,
-                                uA: this.uPostSceneA,
-                                uB: this.uPostSceneB,
-                                uOrtho: this.uPostSceneOrtho
-                            }
-                          : undefined
-                  ),
-                  false
+                  () =>
+                      this.rasterCellLoader(
+                          source.depthWord,
+                          width,
+                          height,
+                          this.uPostDepthA,
+                          this.uPostDepthB,
+                          this.uPostOrtho,
+                          scene
+                              ? {
+                                    texture: scene.texture,
+                                    uA: this.uPostSceneA,
+                                    uB: this.uPostSceneB,
+                                    uOrtho: this.uPostSceneOrtho,
+                                    uW: this.uPostSceneW,
+                                    uH: this.uPostSceneH
+                                }
+                              : undefined
+                      ),
+                  false,
+                  // 帧中 HZB 的缓冲随自身尺寸重建，没有"活动 < 容量"的状态：门控静态
+                  null
               )
             : [];
         for (const listener of this.m_postHzbRebuildListeners) {
@@ -1118,14 +1361,14 @@ export class NaniteSharedCutResources {
         for (const kernel of kernels) renderer.compute(kernel);
     }
 
-    /** 诊断：把激活槽的金字塔格子（表之后的数据区）整体写成常量 */
+    /** 诊断：把激活槽金字塔的**活动**格子区（容量级表之后、活动布局结束之前）整体写成常量 */
     private fillActive(renderer: ComputeRenderer, value: number): void {
         const slot = this.m_slots[this.m_activeSlot];
         if (!slot) return;
-        const levels = hzbLevels(slot.width, slot.height);
-        const tableFloats = levels.length * 3;
-        const top = levels[levels.length - 1];
-        const cells = top.base + top.w * top.h - tableFloats;
+        // 表长 = 容量级数 × 3（缓冲按容量分配）；活动格子从容量表之后开始
+        const tableFloats = hzbLevelCount(slot.capWidth, slot.capHeight) * 3;
+        const cells =
+            hzbActiveEnd(hzbLevels(slot.width, slot.height)) - tableFloats;
         if (cells <= 0) return;
         const fill = Fn(() => {
             this.hzAt(uint(tableFloats).add(instanceIndex)).assign(float(value));
@@ -1180,11 +1423,11 @@ export class NaniteSharedCutResources {
     /**
      * 最细一级一个格子的读取器（UE BuildHZBFurthest 的 base pass：每格 = 2×2 像素 × 全部采样点里最远表面的
      * 视轴距离）。x / y = 该级格子坐标，任意值：越界像素不参与 max（textureLoad 越界读回 0，用 select 屏蔽）。
+     * 取样边界 = 活动视图的全分辨率尺寸（uHzbViewW/H = UE HZBSize，逐帧 uniform）：容量大于视图时，
+     * 容量网格多出来的格子读到 0（furthest 取 max 时无害）。
      */
     private textureCellLoader(
         depthTexture: Texture,
-        width: number,
-        height: number,
         samples: number,
         uA: Node,
         uB: Node,
@@ -1205,7 +1448,7 @@ export class NaniteSharedCutResources {
                     far = max(
                         far,
                         select(
-                            px.lessThan(uint(width)).and(py.lessThan(uint(height))),
+                            px.lessThan(this.uHzbViewW).and(py.lessThan(this.uHzbViewH)),
                             farthestSample,
                             float(0.0)
                         )
@@ -1229,7 +1472,7 @@ export class NaniteSharedCutResources {
         uA: Node,
         uB: Node,
         uOrtho: Node,
-        scene?: { texture: Texture; uA: Node; uB: Node; uOrtho: Node }
+        scene?: { texture: Texture; uA: Node; uB: Node; uOrtho: Node; uW: Node; uH: Node }
     ): HzbCellLoader {
         return (x, y) => {
             let far = float(0.0);
@@ -1247,14 +1490,24 @@ export class NaniteSharedCutResources {
                         uOrtho
                     );
                     if (scene) {
+                        // 场景深度只在有效范围内参与（范围外 = 视图外 = 远 = 该像素不并入，与
+                        // 旧实现"整张丢弃"逐像素一致）。两张纹理同址（都从场景 pass 左上角起算），
+                        // 越界取样收敛到范围内最后一行 / 列，再由 select 丢弃。
+                        const sceneW = max(scene.uW, uint(1));
+                        const sceneH = max(scene.uH, uint(1));
+                        const inside = px.lessThan(scene.uW).and(py.lessThan(scene.uH));
                         const sceneDepth = textureLoad(
                             scene.texture,
-                            ivec2(int(min(px, uint(width - 1))), int(min(py, uint(height - 1)))),
+                            ivec2(int(min(px, sceneW.sub(uint(1)))), int(min(py, sceneH.sub(uint(1))))),
                             0
                         );
-                        distance = min(
-                            distance,
-                            this.viewDistanceOf(sceneDepth, scene.uA, scene.uB, scene.uOrtho)
+                        distance = select(
+                            inside,
+                            min(
+                                distance,
+                                this.viewDistanceOf(sceneDepth, scene.uA, scene.uB, scene.uOrtho)
+                            ),
+                            distance
                         );
                     }
                     far = max(
@@ -1271,13 +1524,25 @@ export class NaniteSharedCutResources {
         };
     }
 
-    /** 某一级一个格子的读取器——来自金字塔缓冲（更粗的一组从上一组写好的格子起算）；越界 = 0 */
-    private bufferCellLoader(read: HzbCell, level: HzbLevel): HzbCellLoader {
+    /**
+     * 某一级一个格子的读取器——来自金字塔缓冲（更粗的一组从上一组写好的格子起算）；越界 = 0。
+     * 级几何从**活动级表**读（readLevel 是编译期下标）：w / h / base 各读一次，块读共用；
+     * 活动表之外的容量行不写、这里也不会读到它们（外层 uHzbLevels 门控）。
+     */
+    private bufferCellLoader(read: HzbCell, readLevel: number): HzbCellLoader {
+        const entry = uint(readLevel * 3);
+        const w = int(read(entry)).toVar();
+        const h = int(read(entry.add(uint(1)))).toVar();
+        const base = int(read(entry.add(uint(2)))).toVar();
         return (x, y) => {
-            const index = uint(level.base)
-                .add(min(y, uint(level.h - 1)).mul(uint(level.w)))
-                .add(min(x, uint(level.w - 1)));
-            return select(x.lessThan(uint(level.w)).and(y.lessThan(uint(level.h))), read(index), float(0.0));
+            const index = uint(base)
+                .add(min(y, uint(h.sub(int(1)))).mul(uint(w)))
+                .add(min(x, uint(w.sub(int(1)))));
+            return select(
+                x.lessThan(uint(w)).and(y.lessThan(uint(h))),
+                read(index),
+                float(0.0)
+            );
         };
     }
 
@@ -1288,15 +1553,22 @@ export class NaniteSharedCutResources {
      *   first = 0：方块 = 最细一级 side×side 个格子（直接来自深度来源），写出第 0..log2(side) 级；
      *   first > 0：方块 = 上一组最后一级（first − 1）上 2·side × 2·side 个格子，先取 2×2 的 max 得到第 first 级
      *              side×side 个格子，再写出 first..first+log2(side) 级。
-     * 一座塔 = ceil(级数 / (log2(side)+1)) 次派发（HZB_GROUP_SIDE）。
+     * 派发尺寸与级链按**容量**推出（一次分配后不变）；活动视图的级数 / 每级几何是数据：
+     *   - body 以 `uHzbLevels > first` 门控（整组不在活动范围时连块读都不做——读取的行来自活动表，
+     *     不在范围内时它的 w/h 没有意义）；
+     *   - 每级 store 以 `uHzbLevels > level` 与表里的 (w, h) 门控，格子下标用表里的 base。
+     * gateLevels = null 表示这条链没有活动/容量之分（帧中 HZB：尺寸变化整座重建），此时门控是
+     * 静态真、内核与旧版逐格一致。容量 = 活动尺寸时主视图链亦与旧版逐格等价。
+     * 一座塔 = ceil(容量级数 / (log2(side)+1)) 次派发（HZB_GROUP_SIDE）。
      * debug = 主视图纹理来源的第 0 组：诊断出口 [0]=tile0 far [1]=中心 tile far [2]=含表面 tile 计数 [3]=全屏最小 far。
      */
     private buildHzbGroupKernel(
         levels: HzbLevel[],
         first: number,
         cell: HzbCell,
-        loadBlock: HzbCellLoader,
-        debug: boolean
+        loadBlock: () => HzbCellLoader,
+        debug: boolean,
+        gateLevels: Node | null
     ): ComputeNode {
         const perGroup = Math.log2(HZB_GROUP_SIDE) + 1;
         const count = Math.min(perGroup, levels.length - first);
@@ -1310,22 +1582,23 @@ export class NaniteSharedCutResources {
         const bx = t.mod(uint(blocksX));
         const by = t.div(uint(blocksX));
         const debugStore = this.hzbDebug;
-        const centerX = levels[0].w >> 1;
-        const centerY = levels[0].h >> 1;
-        return Fn(() => {
+        const body = (): void => {
+            // 诊断中心 = 活动第 0 级的中心格（读活动表；容量 = 活动时与旧值相同）
+            const centerX = debug ? int(this.hzAt(uint(0))).div(int(2)).toVar() : null;
+            const centerY = debug ? int(this.hzAt(uint(1))).div(int(2)).toVar() : null;
+            const load = loadBlock();
             const loaded: Node[][] = [];
             for (let cy = 0; cy < side; cy++) {
                 const row: Node[] = [];
                 for (let cx = 0; cx < side; cx++) {
                     row.push(
-                        loadBlock(bx.mul(uint(side)).add(uint(cx)), by.mul(uint(side)).add(uint(cy))).toVar()
+                        load(bx.mul(uint(side)).add(uint(cx)), by.mul(uint(side)).add(uint(cy))).toVar()
                     );
                 }
                 loaded.push(row);
             }
             let grid = loaded;
             for (let j = 0; j < count; j++) {
-                const level = levels[first + j];
                 if (j > 0 || !fromSource) {
                     // 每级 = 上一级 2×2 个格子的最大值
                     const next: Node[][] = [];
@@ -1344,32 +1617,65 @@ export class NaniteSharedCutResources {
                     }
                     grid = next;
                 }
+                const level = first + j;
+                const entry = uint(level * 3);
+                // 活动级表：本级格子数与起点（容量表里更粗的行保持 0；本级不在活动范围时这里
+                // 读到的值不会被用到——store 全在门控里）
+                const levelW = int(cell(entry)).toVar();
+                const levelH = int(cell(entry.add(uint(1)))).toVar();
+                const levelBase = int(cell(entry.add(uint(2)))).toVar();
                 const size = grid.length;
+                // `If(cond, store)` 的闭包在**建树时**才执行（门控值是 uniform）：把本级的 grid
+                // 钉成常量，否则闭包读到的会是循环结束后的最小 grid（实机：grid[3][0] undefined）。
+                const levelGrid = grid;
                 const originX = bx.mul(uint(size));
                 const originY = by.mul(uint(size));
-                for (let gy = 0; gy < size; gy++) {
-                    for (let gx = 0; gx < size; gx++) {
-                        const value = grid[gy][gx];
-                        const x = originX.add(uint(gx));
-                        const y = originY.add(uint(gy));
-                        const index = uint(level.base).add(y.mul(uint(level.w))).add(x);
-                        If(x.lessThan(uint(level.w)).and(y.lessThan(uint(level.h))), () => {
-                            cell(index).assign(value);
-                            if (debug && j === 0) {
-                                If(x.equal(uint(0)).and(y.equal(uint(0))), () => {
-                                    atomicStore(debugStore.element(uint(0)), bitcast(value, "uint"));
-                                });
-                                If(x.equal(uint(centerX)).and(y.equal(uint(centerY))), () => {
-                                    atomicStore(debugStore.element(uint(1)), bitcast(value, "uint"));
-                                });
-                                If(value.lessThan(float(1e6)), () => {
-                                    atomicAdd(debugStore.element(uint(2)), uint(1));
-                                });
-                                atomicMin(debugStore.element(uint(3)), bitcast(value, "uint"));
-                            }
-                        });
+                const store = (): void => {
+                    for (let gy = 0; gy < size; gy++) {
+                        for (let gx = 0; gx < size; gx++) {
+                            const value = levelGrid[gy][gx];
+                            const x = originX.add(uint(gx));
+                            const y = originY.add(uint(gy));
+                            const index = uint(levelBase).add(y.mul(uint(levelW))).add(x);
+                            If(x.lessThan(uint(levelW)).and(y.lessThan(uint(levelH))), () => {
+                                cell(index).assign(value);
+                                if (debug && j === 0) {
+                                    If(x.equal(uint(0)).and(y.equal(uint(0))), () => {
+                                        atomicStore(
+                                            debugStore.element(uint(0)),
+                                            bitcast(value, "uint")
+                                        );
+                                    });
+                                    If(x.equal(uint(centerX!)).and(y.equal(uint(centerY!))), () => {
+                                        atomicStore(
+                                            debugStore.element(uint(1)),
+                                            bitcast(value, "uint")
+                                        );
+                                    });
+                                    If(value.lessThan(float(1e6)), () => {
+                                        atomicAdd(debugStore.element(uint(2)), uint(1));
+                                    });
+                                    atomicMin(
+                                        debugStore.element(uint(3)),
+                                        bitcast(value, "uint")
+                                    );
+                                }
+                            });
+                        }
                     }
+                };
+                if (gateLevels) {
+                    If(gateLevels.greaterThan(uint(level)), store);
+                } else {
+                    store();
                 }
+            }
+        };
+        return Fn(() => {
+            if (gateLevels) {
+                If(gateLevels.greaterThan(uint(first)), body);
+            } else {
+                body();
             }
         })().compute(blocksX * blocksY);
     }
@@ -1377,14 +1683,16 @@ export class NaniteSharedCutResources {
     /**
      * 一座金字塔的建塔内核序列：第 0 组从深度来源起算，之后每 4 级一组从上一组写好的格子起算
      * （UE：BuildHZB 的 base pass + 每个 mip 一次 AddHZBMipmapPass，这里是同样的归约、每 4 级一次派发）。
+     * levels = 分配容量（主视图 / 阴影视图槽）或该缓冲自己的级链（帧中 HZB，gateLevels = null）。
      */
     private buildHzbChain(
         levels: HzbLevel[],
         cell: HzbCell,
-        loadFirst: HzbCellLoader,
-        debug: boolean
+        loadFirst: () => HzbCellLoader,
+        debug: boolean,
+        gateLevels: Node | null
     ): ComputeNode[] {
-        const kernels = [this.buildHzbGroupKernel(levels, 0, cell, loadFirst, debug)];
+        const kernels = [this.buildHzbGroupKernel(levels, 0, cell, loadFirst, debug, gateLevels)];
         const perGroup = Math.log2(HZB_GROUP_SIDE) + 1;
         for (let first = perGroup; first < levels.length; first += perGroup) {
             kernels.push(
@@ -1392,8 +1700,9 @@ export class NaniteSharedCutResources {
                     levels,
                     first,
                     cell,
-                    this.bufferCellLoader(cell, levels[first - 1]),
-                    false
+                    () => this.bufferCellLoader(cell, first - 1),
+                    false,
+                    gateLevels
                 )
             );
         }
@@ -1531,6 +1840,10 @@ export class GpuCutPipeline {
     /** 最近一次 prepare 的逐视图 ViewToPixels（preparedViewKs[视图号]；未准备的视图 = 0） */
     get preparedViewKs(): Float32Array {
         return this.m_preparedViewKs;
+    }
+    /** 最近一次 prepareViews 收到的 raster 上下文（省略 = null；HZB 容量在登记来源时按它分配） */
+    get lastRasterContext(): { width: number; height: number } | null {
+        return this.m_lastRasterContext;
     }
     /** 每实例 RTE 世界矩阵（列主序 16 floats）：软光栅在 compute 里变换簇顶点 */
     private readonly m_modelsData: Float32Array;
@@ -1712,6 +2025,8 @@ export class GpuCutPipeline {
      */
     private readonly m_prevUvpBySlot = new Map<number, WeakMap<Matrix4, Float32Array>>();
     private m_lastPrevUvpRows: Float32Array | null = null;
+    /** 最近一帧 prepareViews 收到的 raster 上下文（UE FPackedViewParams::RasterContextSize；诊断 / 单测读取，生产路径无消费方） */
+    private m_lastRasterContext: { width: number; height: number } | null = null;
     private m_hardwareRasterEdgePx = NANITE_MIN_PIXELS_PER_EDGE_HW;
 
     /**
@@ -1737,6 +2052,11 @@ export class GpuCutPipeline {
 
     /** 视图指纹（见 updateInstances 缓存注释）：一致时跳过整条割管线 */
     private m_viewKey = '';
+    /**
+     * 最近一次派生可用性缓冲时的 `resource.pageBitmapGeneration`（-1 = 还没派生过）。
+     * 相同 = 页集合没变：avail / groupResident / arenaBase 逐位不变，refreshAvailability 直接返回。
+     */
+    private m_availGeneration = -1;
     /**
      * 每帧强制重割（UE 原式：Nanite 阴影深度每帧对每个阴影视图无条件重跑剔除，无跨帧缓存）。
      * 阴影视图必须开启：其覆盖由 RTE 相机（平移钉死原点）推导，zoom/pan 下指纹在相对系里
@@ -1854,7 +2174,7 @@ export class GpuCutPipeline {
         this.m_uRoots = this.m_uGroupChildren + childTotal;
         this.m_uSrcIndexOff = this.m_uRoots + this.m_rootCount;
         // 每簇可用位（1=页已加载）+ 每组已加载簇计数：流式闸门逐页化。
-        // 每帧由 pageBitmap 派生（见 refreshAvailability），淘汰清位即自动生效。
+        // 由 pageBitmap 派生（见 refreshAvailability，按 pageBitmapGeneration 门控），淘汰清位即生效。
         this.m_uAvail = this.m_uSrcIndexOff + data.srcIndex.length;
         this.m_uGroupResident = this.m_uAvail + n;
         this.m_uGroupSpan = this.m_uGroupResident + groups;
@@ -2463,10 +2783,20 @@ export class GpuCutPipeline {
     }
 
     /**
-     * 从 resource.pageBitmap 派生每簇可用位与每组已加载簇计数，整缓冲重上传。
-     * 淘汰清位后下一帧自动生效；本缓冲每帧全量刷新，无增量记账。
+     * 从 resource.pageBitmap 派生每簇可用位与每组已加载簇计数（页集合变化时），并只把会变的
+     * 三个区间显式 ranged 上传：`[m_uAvail,+n)`、`[m_uGroupResident,+groups)`、`[m_uArenaBase,+n)`。
+     * consumer / pageOf / runOffset 等是静态布局，一次建好永不改；其余列（triStart 等）同理。
+     *
+     * 门控 = `resource.pageBitmapGeneration`：页加载 / 淘汰（以及同一帧内的淘汰再解码）都会递增，
+     * 位图内容不变时（静止机位、没有流式变化）本函数零 CPU 工作、零上传。旧实现每帧重传整份
+     * uints 缓冲（696,900 B/帧/pipeline），这条是 P2 的主要收益。
      */
-    private refreshAvailability(): void {
+    private refreshAvailability(renderer: ComputeRenderer): void {
+        const generation = this.m_resource.pageBitmapGeneration;
+        if (generation === this.m_availGeneration) {
+            return;
+        }
+        this.m_availGeneration = generation;
         const uints = this.m_uintsAttr.array as unknown as Uint32Array;
         const n = this.m_clusterCount;
         const groups = this.m_resource.groupCount;
@@ -2489,12 +2819,47 @@ export class GpuCutPipeline {
             }
             uints[this.m_uArenaBase + c] = this.m_resource.clusterArenaBase(c);
         }
-        // needsUpdate 单独对 storage 属性静默失效（首建后 GPU 内容不随 CPU
-        // 数组刷新——页解码时代的同族坑），必须显式声明更新区间。
-        this.m_uintsAttr.addUpdateRange(0, this.m_uintsAttr.array.length);
-        this.m_uintsAttr.needsUpdate = true;
+        this.uploadUintsRanges(renderer, [
+            [uAvail, n],
+            [uResident, groups],
+            [this.m_uArenaBase, n]
+        ]);
     }
 
+    /**
+     * 把 uints 缓冲的若干区间显式上传（每个区间一次 `queue.writeBuffer`）。
+     *
+     * 为什么必须显式：three r187 的 storage 属性只在**绑定组刷新**时才被轮询
+     * （`Bindings.updateForCompute` → `WebGPUAttributeUtils.updateAttribute`），`addUpdateRange +
+     * needsUpdate` 在"绑定组恰好没刷新"的帧不会上传。可用性缓冲与割内核同组，平时靠逐帧实例表
+     * 写入顺带刷新；显式上传让它不再依赖这层耦合（割不跑而页集合变化的帧也立即生效）。
+     * `updateAttribute` 会按 `updateRanges` 逐段写并自行清空（WebGPUAttributeUtils.updateAttribute：
+     * `for (i < updateRanges.length) … clearUpdateRanges()`）。没有 backend（WebGL / 测试替身）
+     * 时退回 needsUpdate，等下一次绑定刷新按同一组区间上传。
+     */
+    private uploadUintsRanges(
+        renderer: ComputeRenderer,
+        ranges: ReadonlyArray<readonly [number, number]>
+    ): void {
+        for (const [start, count] of ranges) {
+            if (count > 0) {
+                this.m_uintsAttr.addUpdateRange(start, count);
+            }
+        }
+        const backend = (
+            renderer as unknown as {
+                backend?: {
+                    get?(attribute: unknown): { buffer?: unknown } | undefined;
+                    updateAttribute?(attribute: unknown): void;
+                };
+            }
+        ).backend;
+        if (backend?.updateAttribute && backend?.get?.(this.m_uintsAttr)?.buffer) {
+            backend.updateAttribute(this.m_uintsAttr);
+        } else {
+            this.m_uintsAttr.needsUpdate = true;
+        }
+    }
 
     /**
      * UE FBoxCull 的 Frustum + HZB（NaniteCullingCommon.ush:528-555 `Frustum()`、:594-661 `HZB()`、
@@ -3640,13 +4005,14 @@ export class GpuCutPipeline {
         viewportHeight: number,
         viewportWidth: number,
         occlusion: OcclusionSource | null | typeof OCCLUSION_FROM_ACTIVE_SLOT = null,
-        instanceWpo: readonly (NaniteInstanceWpo | null)[] = []
+        instanceWpo: readonly (NaniteInstanceWpo | null)[] = [],
+        rasterContext?: Readonly<NaniteViewSize> | null
     ): boolean {
         const hostSlot = occlusion === OCCLUSION_FROM_ACTIVE_SLOT;
         const count = Math.min(models.length, this.maxInstances);
         // 主视图：遮挡来源先设置（激活槽 0），再取槽状态写 views 行
         if (!hostSlot) {
-            this.m_shared.setOcclusionSource(renderer, occlusion);
+            this.m_shared.setOcclusionSource(renderer, occlusion, rasterContext);
         }
         return this.prepareViews(
             renderer,
@@ -3669,7 +4035,8 @@ export class GpuCutPipeline {
                 }
             ],
             viewportWidth,
-            viewportHeight
+            viewportHeight,
+            rasterContext
         );
     }
 
@@ -3687,12 +4054,22 @@ export class GpuCutPipeline {
         renderer: ComputeRenderer,
         inputs: readonly ICullViewInput[],
         viewportWidth: number,
-        viewportHeight: number
+        viewportHeight: number,
+        rasterContext?: Readonly<NaniteViewSize> | null
     ): boolean {
+        // UE FPackedViewParams::RasterContextSize：视图（viewportWidth/Height）是它的子矩形。
+        // 这里只记录本帧的值——容量是在 setSlotSource / setRasterSource 登记深度来源时按那次
+        // 传入的上下文分配的（容量只增不减）。本字段供诊断 / 单元测试断言"活动视图落在容量内"，
+        // 生产路径没有消费方。
+        this.m_lastRasterContext =
+            rasterContext ?
+                { width: wholeExtent(rasterContext.width), height: wholeExtent(rasterContext.height) }
+            :   null;
         // 页可用性派生必须在视图指纹早退之前：页加载只改 pageBitmap、不改视图指纹，
         // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
-        // 全关（实机：7/7 页后 drawn=0）。
-        this.refreshAvailability();
+        // 全关（实机：7/7 页后 drawn=0）。派生本身按 pageBitmapGeneration 门控（P2），
+        // 页集合不变时这里零工作。
+        this.refreshAvailability(renderer);
         const views = Math.min(inputs.length, MAX_CULL_VIEWS, this.viewCount);
         this.m_uViewSize.value.set(viewportWidth, viewportHeight);
         // ---- 视图指纹（1/4096 精度；量化误差只会让缓存更早失效，不会漏更新）----

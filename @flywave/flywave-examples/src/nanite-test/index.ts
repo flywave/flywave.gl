@@ -160,6 +160,21 @@ async function main(): Promise<void> {
     const aaParam = params.get("aa");
     const aaRatio = Number.parseFloat(params.get("fsrr") ?? "");
     const aaDynamic = params.get("fsrdyn") !== "0";
+    // r.Nanite.ViewMeshLODBias（UE 5.8.4，DeferredShadingRenderer.cpp:1636-1647）：时域
+    // 上采样主视图的误差目标补偿，引擎默认 Enable=1/Offset=0/Min=-2（与 UE 一致，默认就
+    // 补偿：0.5 档目标 ×0.5，使显示空间误差与渲染比例无关）。A/B 开关：?lodbias=0 关闭
+    // 补偿、?lodoffset=<float> 整体偏置（>0 变粗）、?lodmin=<float> 改钳制。
+    const lodOffsetRaw = Number.parseFloat(params.get("lodoffset") ?? "");
+    const lodMinRaw = Number.parseFloat(params.get("lodmin") ?? "");
+    const lodBiasDisabled = params.get("lodbias") === "0";
+    const lodBiasTheme =
+        Number.isFinite(lodOffsetRaw) || Number.isFinite(lodMinRaw) || lodBiasDisabled
+            ? {
+                  ...(Number.isFinite(lodOffsetRaw) ? { offset: lodOffsetRaw } : {}),
+                  ...(Number.isFinite(lodMinRaw) ? { min: lodMinRaw } : {}),
+                  ...(lodBiasDisabled ? { enable: false } : {})
+              }
+            : undefined;
     const aaPostEffects =
         aaParam === "none"
             ? { antialiasing: "none" as const }
@@ -241,16 +256,22 @@ async function main(): Promise<void> {
             // 开关会被这次重置抹掉）
             enableShadows: shadowtest || params.get("shadows") === "1",
             // theme.nanite 接线验证（?themenanite=1）：值故意与页面默认（err2.5/混合/bias1）不同，
-            // 状态栏读引擎态，能直接看出主题是否生效
-            nanite: themenanite
-                ? {
-                      errorTargetPx: 5,
-                      rasterizer: "software",
-                      hardwareRasterEdgePx: 64,
-                      shadowLodBias: 3,
-                      occlusion: false
-                  }
-                : undefined
+            // 状态栏读引擎态，能直接看出主题是否生效。无参数时保持 undefined（不改默认渲染输入）
+            nanite:
+                themenanite || lodBiasTheme !== undefined
+                    ? {
+                          ...(themenanite
+                              ? {
+                                    errorTargetPx: 5,
+                                    rasterizer: "software" as const,
+                                    hardwareRasterEdgePx: 64,
+                                    shadowLodBias: 3,
+                                    occlusion: false
+                                }
+                              : {}),
+                          ...(lodBiasTheme !== undefined ? { viewMeshLodBias: lodBiasTheme } : {})
+                      }
+                    : undefined
         },
         // 关闭原生 MSAA（配合上面的 SMAA）
         enableNativeWebglAntialias: false,
@@ -1392,7 +1413,16 @@ async function main(): Promise<void> {
                 loadedPages: number;
                 totalPages: number;
             };
-            m_backend?: { stats: { instances: number; visible: number; submitted: number } };
+            m_backend?: {
+                stats: {
+                    instances: number;
+                    visible: number;
+                    submitted: number;
+                    mainViewMaxPixelsPerEdgeMultiplier?: number;
+                    mainViewErrorTargetPx?: number;
+                };
+                m_viewport?: { x: number; y: number };
+            };
         }
     });
     let errorTargetPx = themenanite ? 5 : ERROR_TARGET_FROM_URL;
@@ -1455,12 +1485,19 @@ async function main(): Promise<void> {
         const perAssetPages = trees
             .map((t, i) => `${treeLabels[i]} ${t.asset.loadedPages}/${t.asset.totalPages}`)
             .join(" · ");
+        // r.Nanite.ViewMeshLODBias：基线 × 乘子 = 有效目标（乘子恰为 1 时不加尾巴）
+        const lodStats = backend?.stats;
+        const lodMultiplier = lodStats?.mainViewMaxPixelsPerEdgeMultiplier;
+        const lodSuffix =
+            lodMultiplier !== undefined && lodMultiplier !== null && Math.abs(lodMultiplier - 1) > 1e-9
+                ? ` ×${lodMultiplier.toFixed(3)} = ${(lodStats?.mainViewErrorTargetPx ?? 0).toFixed(2)}px`
+                : "";
         status.textContent = [
             `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
             `pages ${perAssetPages}`,
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
-            `err ${sys ? sys.errorTargetPx : errorTargetPx}px ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
+            `err ${sys ? sys.errorTargetPx : errorTargetPx}px${lodSuffix} ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
             `阴影 LOD bias ${sys ? sys.shadowLodBias : "?"} ( N / M ) · 查找 normalBias ${shadowNormalBias ?? "引擎默认"} ( ; / ' ) · 视图 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.views ?? 0} · 投射实例 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.instances ?? 0}`,
             memLine,
             errorLine
@@ -2004,6 +2041,48 @@ async function main(): Promise<void> {
         }
     };
     Object.assign(window, { naniteTest });
+    // r.Nanite.ViewMeshLODBias 回读（A/B 与探针用）：时域上采样判定、乘子、有效目标、
+    // 视图/输出网格（屏幕像素）。乘子恰为 1 = 未补偿（空间模式 / 比例 1 / ?lodbias=0）。
+    Object.assign(naniteTest, {
+        viewLod: (): unknown => {
+            const sys = (
+                mapView as unknown as {
+                    m_naniteSystem?: {
+                        m_backend?: {
+                            stats?: {
+                                mainViewMaxPixelsPerEdgeMultiplier?: number;
+                                mainViewErrorTargetPx?: number;
+                            };
+                            m_viewport?: { x: number; y: number };
+                        };
+                    };
+                }
+            ).m_naniteSystem;
+            const vrm = (
+                mapView as unknown as {
+                    mapRenderingManager?: {
+                        viewRenderManager?: {
+                            isTemporalUpscaling?: boolean;
+                            dynamicResolutionFraction?: number;
+                        };
+                    };
+                }
+            ).mapRenderingManager?.viewRenderManager;
+            const stats = sys?.m_backend?.stats;
+            const viewport = sys?.m_backend?.m_viewport;
+            return {
+                temporalUpscale: vrm?.isTemporalUpscaling ?? null,
+                frac:
+                    typeof vrm?.dynamicResolutionFraction === "number" &&
+                    isFinite(vrm.dynamicResolutionFraction)
+                        ? vrm.dynamicResolutionFraction
+                        : null,
+                multiplier: stats?.mainViewMaxPixelsPerEdgeMultiplier ?? null,
+                effectiveTargetPx: stats?.mainViewErrorTargetPx ?? null,
+                view: viewport ? [Math.round(viewport.x), Math.round(viewport.y)] : null
+            };
+        }
+    });
     // 遮挡剔除 A/B 的数字回读（?occluder= 台架配套）：
     //   drawnClusters      本帧实际发射的簇数（counter[M]，UE QueueState.TotalClusters）
     //   drawnTriangles     这些簇的真实三角形数（可见簇记录 → 资产每簇三角形数之和；

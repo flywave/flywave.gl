@@ -398,13 +398,13 @@ function parseLevels(value: unknown, source?: string): HlodLevelManifest[] {
     for (let index = 1; index < ordered.length; index++) {
         const finer = ordered[index - 1];
         const coarser = ordered[index];
-        if (coarser.level.minVisibleDistance < finer.level.minVisibleDistance) {
+        if (coarser.level.minVisibleDistance <= finer.level.minVisibleDistance) {
             fail(
                 `levels[${coarser.index}].minVisibleDistance`,
                 `level "${coarser.level.id}" is coarser than "${finer.level.id}" but its ` +
-                    `minVisibleDistance (${coarser.level.minVisibleDistance}) is smaller than ` +
-                    `${finer.level.minVisibleDistance}; distance bands must grow from the ` +
-                    "finest to the coarsest level",
+                    `minVisibleDistance (${coarser.level.minVisibleDistance}) is not greater than ` +
+                    `${finer.level.minVisibleDistance}; distance bands must grow strictly from ` +
+                    "the finest to the coarsest level",
                 source
             );
         }
@@ -623,6 +623,33 @@ function parseTiles(
         }
     });
 
+    // A finer tile must live inside its coarse parent's world box. Levels are
+    // nested grids; a child outside its parent would be unreachable from the
+    // coarse cell's coverage and leave a hole in the distance hand-over. Checked
+    // after reference validation so a broken parent link reports the reference
+    // rather than the resulting geometry.
+    const worldBounds = new Map(tiles.map(tile => [tile.id, tileWorldBounds(tile)] as const));
+    tiles.forEach((tile, index) => {
+        if (tile.parentId === null) {
+            return;
+        }
+        const child = worldBounds.get(tile.id)!;
+        const parent = worldBounds.get(tile.parentId)!;
+        for (let axis = 0; axis < 3; axis++) {
+            if (
+                child.min[axis] < parent.min[axis] - BOUNDS_EPSILON ||
+                child.max[axis] > parent.max[axis] + BOUNDS_EPSILON
+            ) {
+                fail(
+                    `tiles[${index}].bounds`,
+                    `tile "${tile.id}" bounds fall outside its parent tile "${tile.parentId}" ` +
+                        `on axis ${"xyz"[axis]}`,
+                    source
+                );
+            }
+        }
+    });
+
     return tiles;
 }
 
@@ -695,6 +722,26 @@ export function resolveHlodAssetUrl(baseUrl: string | undefined, asset: string):
         const slashIndex = pathOnly.lastIndexOf("/");
         return slashIndex >= 0 ? `${pathOnly.slice(0, slashIndex + 1)}${asset}` : asset;
     }
+}
+
+/** Tolerance for comparing authored tile boxes that are meant to touch exactly. */
+const BOUNDS_EPSILON = 1e-6;
+
+/** World AABB of one tile: `anchor + bounds`, identity rotation. */
+function tileWorldBounds(tile: HlodTileManifest): HlodTileBounds {
+    const { anchor, bounds } = tile;
+    return {
+        min: [
+            anchor[0] + bounds.min[0],
+            anchor[1] + bounds.min[1],
+            anchor[2] + bounds.min[2]
+        ],
+        max: [
+            anchor[0] + bounds.max[0],
+            anchor[1] + bounds.max[1],
+            anchor[2] + bounds.max[2]
+        ]
+    };
 }
 
 function describe(value: unknown): string {

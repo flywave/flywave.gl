@@ -55,6 +55,29 @@ mask、shading change、切断检测）+ RCAS 锐化，解析到全分辨率。
 - 动态分辨率：`DynamicResolution.ts` 消费 GPU 时间戳
   （`renderer.resolveTimestampsAsync`）。帧间隔在 vsync 下恒等于刷新周期，两个
   方向都不能当负载度量。
+- **大气透视必须在 FSR 之前（2026-12-13）**：UE 在 base pass 里按渲染分辨率把雾算进不透明像素
+  （`r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque`），时域上采样在其后。跟随这个模型：
+  `ViewRenderManager` 用 `rtt()` 把 `aerialPerspective()` 包成**场景 pass 尺寸**的 RTT 作为 FSR 颜色输入，
+  `setResolutionScale` 与场景 pass 同步；每帧在 `render()` 置脏；`FsrTemporalUpscaleNode.preColorNode`
+  在 dispatch 前显式渲染（图求值顺序不保证）。这样雾随场景色一起被时域累积，地平线轮廓的亚像素覆盖变化
+  不再每帧直出。**不要用 `convertToTexture()`**：大气节点是 TSL proxy，`isTextureNode` 恒真，
+  函数会原样返回节点、不建 RTT（表现为 `renderTarget` 空、纹理仍是显示尺寸、ratio 退化成 1）。
+- **云在这条路径上的走法（2026-12-13）**：云节点先于上面这张 aerial RTT 建立，并作为它的颜色输入
+  （`attachCloudNode`，节点本身是 pass-through，只在 `updateBefore` 里渲染当帧的云目标）。three 在画一个
+  pass 之前会先跑它输入链上的 `updateBefore`，所以云更新一定先于合成它的 pass——不把节点放进输入链时，
+  RTT 先画、云后更新，进 FSR 的是上一帧的云（平移起步帧云只有 0.32 倍速度）。aerial 这份只采样云影长度
+  （god rays）；云**叠加**不进 FSR（云节点本就按显示分辨率解析，且 FSR 的运动只有相机速度、不知道云的
+  深度），而是对上采样结果用 `overCloudOverlay` 按显示分辨率合成。
+- **场景 pass 尺寸变化 ≠ 重初始化**（2026-12-13）：动态分辨率每改一档只调
+  `Upscaler.setRenderSize(width, height)`。core 在 `configure()` 时按
+  `capacityRenderWidth/Height`（动态分辨率下 = 显示尺寸）分配渲染尺寸相关纹理，
+  所以变档既不重建纹理、也不清历史/锁/相位序列，只换掉每帧 uniform
+  （`C.renderSize`、dispatch 范围、抖动单位）。变档后的前几帧会拿旧尺寸写下的
+  guide（dilated depth、重建深度、阴影记忆）重投影，depth clip 把这些样本当
+  失效拒掉、历史重新收敛——这是变档应有的瞬态。**不要**回到"输入尺寸变就
+  `configure()`"：那会顺带 `resetHistory()` 并换掉相位数（实测变档爬升 6 档/0.75s，
+  每档一对 configure+resetHistory，细线每 150ms 闪一次）。显示尺寸变化（窗口 resize）
+  仍然必须 `configure()`。
 
 ## 示例
 
@@ -69,3 +92,21 @@ mask、shading change、切断检测）+ RCAS 锐化，解析到全分辨率。
 
 对照上游新版本手工移植，不引入 npm 依赖；逐文件归属头、`core/shaders/README.md`
 与本节同步更新。
+
+## 运动期的历史权重钳制（2026-12-14，UE TSR 移植）
+
+- 时域累积（`accumulate.ts`）在运动时把历史的混合权重钳到
+  `1 - historyWeightAmplitude * clamp(pixelVelocity / historyWeightPixelSpeed, 0, 1)`
+  （UE TSR `r.TSR.Velocity.WeightClamping*`，`TSRUpdateHistory.usf:1259-1282`），并叠加
+  luma 稳定下限保住高对比细线。默认 `amplitude = 0.75`、`pixelSpeed = 1.0`（UE 5.9 推导值）。
+- **单位**：`pixelVelocity = length(motion * 2 * displaySize)`，即 UE 的
+  `OutputPixelVelocity`（NDC 增量 × 显示像素）＝ 每帧实际显示像素位移的 **2 倍**；
+  所以 `pixelSpeed = 1.0` 对应 **0.5 显示像素/帧** 就满钳。阈值与渲染分辨率/ratio 无关
+  （动态分辨率变档不改变钳制强度）。
+- **开关**：`historyWeightAmplitude = 0` 时整块不执行，输出与无钳制逐位一致（A/B 用）。
+  静止相机 `motion = 0`，下限恒为 0，画面逐位不变。
+- **已知偏离**：历史 `.a` 里的 age（`newCount`）**不**被钳制压低（UE 存
+  `OutputValidity`），因此 `DebugView.AccumulationAge` 在运动期显示的是未钳的 age，
+  不再等于有效历史权重；详见 `core/shaders/README.md` 的 Accumulation model 条目。
+- CPU 参考公式：`core/historyWeightClamp.ts`；表驱动 + WGSL 断言：
+  `test/FsrHistoryWeightClampTest.ts`。

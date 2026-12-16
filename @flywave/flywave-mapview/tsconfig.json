@@ -28,7 +28,7 @@
             "@flywave/flywave-test-utils/*": ["../flywave-test-utils/src/*"]
         }
     },
-    "include": ["src/**/*", "test/**/*.ts"],
+    "include": ["src/**/*", "test/**/*.ts", "test/**/*.json"],
     "references": [
         {
             "path": "../flywave-atmosphere"

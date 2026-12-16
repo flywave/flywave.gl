@@ -58,10 +58,12 @@ import {
     MapRenderingManager
 } from "./composing";
 import { installCoalescedUniformUploads } from "./composing/CoalescedUniformBackend";
+import { collectNaniteInstances } from "./composing/nanite/collectNaniteInstances";
 import { installAtomicVec2UAdapterProxy } from "./composing/nanite/NaniteAtomicFeature";
 import type { NaniteMesh } from "./composing/nanite/NaniteMesh";
 import { NaniteRenderer } from "./composing/nanite/NaniteRenderer";
 import { NaniteSystem } from "./composing/nanite/NaniteSystem";
+import type { NaniteViewSize } from "./composing/nanite/NaniteViewSize";
 import type { IDecalDef, IFogLightDef } from "./composing/vrm/ViewRenderTypes";
 import { ConcurrentDecoderFacade } from "./ConcurrentDecoderFacade";
 import { ConcurrentTilerFacade } from "./ConcurrentTilerFacade";
@@ -231,6 +233,7 @@ let adapterMaxStorageTexturesPerShaderStage = 0;
 /** 适配器的 maxComputeInvocationsPerWorkgroup（WebGPU 默认 256；UE 的 TSR tile
  *  是 32×32，按 lane 配置需要 512–1024 线程/workgroup——请求适配器上限）。 */
 let adapterMaxComputeInvocationsPerWorkgroup = 0;
+let adapterMaxComputeWorkgroupSizeX = 0;
 
 /**
  * Queries the adapter's `maxColorAttachmentBytesPerSample` so the device can be
@@ -261,6 +264,7 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
                     maxComputeWorkgroupStorageSize?: number;
                     maxStorageTexturesPerShaderStage?: number;
                     maxComputeInvocationsPerWorkgroup?: number;
+                    maxComputeWorkgroupSizeX?: number;
                 };
             } | null
         )?.limits;
@@ -291,6 +295,9 @@ async function resolveColorAttachmentLimit(forceWebGL: boolean): Promise<void> {
         }
         if (typeof limits?.maxComputeInvocationsPerWorkgroup === "number") {
             adapterMaxComputeInvocationsPerWorkgroup = limits.maxComputeInvocationsPerWorkgroup;
+        }
+        if (typeof limits?.maxComputeWorkgroupSizeX === "number") {
+            adapterMaxComputeWorkgroupSizeX = limits.maxComputeWorkgroupSizeX;
         }
     } catch {
         // Keep the default — pipeline creation errors are reported by three.
@@ -1082,6 +1089,8 @@ export class MapView extends EventDispatcher {
     private m_naniteThemeConfig?: NaniteThemeConfig;
     /** theme.nanite.occlusion（默认 true）：false 时本帧不提供遮挡深度来源 */
     private m_naniteOcclusionEnabled = true;
+    /** 本帧场景 pass 渲染目标的像素尺寸（Nanite 视图的光栅分辨率），见 updateNaniteInstances */
+    private readonly m_naniteScenePassSize = new THREE.Vector2();
 
     private readonly m_maxGeometryHeight: number = 0;
     private readonly m_minGeometryHeight: number = 0;
@@ -1359,6 +1368,14 @@ export class MapView extends EventDispatcher {
                 if (adapterMaxComputeInvocationsPerWorkgroup > 256) {
                     Object.assign(rendererParams.requiredLimits!, {
                         maxComputeInvocationsPerWorkgroup: adapterMaxComputeInvocationsPerWorkgroup
+                    });
+                }
+                // UE 直译的 compute 内核（如 PackAvailablePages 的 1024×1×1）沿 X 轴
+                // 超 workgroupSizeX 的默认 256；invocations 与 SizeX 是两道独立的墙，
+                // 只请求前者时 pipeline 校验仍按默认拒绝。值 = 适配器自己的 limit。
+                if (adapterMaxComputeWorkgroupSizeX > 256) {
+                    Object.assign(rendererParams.requiredLimits!, {
+                        maxComputeWorkgroupSizeX: adapterMaxComputeWorkgroupSizeX
                     });
                 }
                 return this.m_renderer.init();
@@ -2461,6 +2478,8 @@ export class MapView extends EventDispatcher {
         this.disposeHlod();
         const system = new HlodSystem({
             ...options,
+            // UE's dithered LOD hand-over is time based (`lod.TemporalLag`).
+            temporalLodTransition: options.temporalLodTransition ?? true,
             sceneRoot: this.m_sceneRoot,
             naniteSystem: options.naniteSystem ?? (() => this.m_naniteSystem),
             onNeedsUpdate: () => {
@@ -4961,6 +4980,10 @@ export class MapView extends EventDispatcher {
         if (config.shadowLodBias !== undefined) {
             system.shadowLodBias = config.shadowLodBias;
         }
+        if (config.viewMeshLodBias !== undefined) {
+            // 嵌套 partial：在当前值上逐字段合并（省略字段保持引擎/既有值）
+            system.viewMeshLodBias = { ...system.viewMeshLodBias, ...config.viewMeshLodBias };
+        }
         if (config.pageByteBudget !== undefined) {
             system.pageByteBudget = config.pageByteBudget;
         }
@@ -4984,12 +5007,9 @@ export class MapView extends EventDispatcher {
             // 主题（theme.nanite）可能在系统创建前就已加载：创建后立即落盘
             this.applyNaniteConfigToSystem();
         }
-        const instances: NaniteMesh[] = [];
-        this.m_scene.traverse(object => {
-            if ((object as NaniteMesh).isNaniteMesh === true) {
-                instances.push(object as NaniteMesh);
-            }
-        });
+        // 隐藏的 Nanite 实例不参与渲染（three/UE `bVisible` 语义：自身或祖先
+        // visible === false 的子树整体不绘制）。见 collectNaniteInstances。
+        const instances: NaniteMesh[] = collectNaniteInstances(this.m_scene);
         const viewRenderManager = this.mapRenderingManager.viewRenderManager;
         const depthTexture = viewRenderManager?.getDepthTexture?.() ?? null;
         const renderCamera = viewRenderManager?.renderCamera;
@@ -4998,12 +5018,31 @@ export class MapView extends EventDispatcher {
                 ? { depthTexture, projection: renderCamera.projectionMatrix }
                 : null
         );
+        // 速度 MRT：软光栅 resolve 是全屏三角形，它的 positionNode 是常数深度的着色
+        // 平面（z0），拿去做速度会把平移项按 z0 放大（实测 108 m 树冠偏 4.1×）。把
+        // ViewRenderManager 交进去，resolve 材质改用逐像素世界点生成材质级 velocity
+        // 覆盖（见 NaniteVelocityProvider / NaniteSoftwareRaster.setVelocityProvider）。
+        this.m_naniteSystem.setVelocityProvider(viewRenderManager ?? null);
+        // Nanite 视图 = 场景 pass 的像素网格（UE FPackedView.ViewSizeAndInvSize）：FSR 把
+        // 场景 pass 降到显示分辨率以下时，割集 / 软光栅 / resolve 必须跟着这个尺寸走。
+        // 分辨率比例（含动态分辨率的逐帧决议）由 VRM 持有——先让它在消费之前定下来。
+        let scenePassSize: NaniteViewSize | undefined;
+        if (instances.length > 0 && viewRenderManager?.getScenePassSize) {
+            viewRenderManager.prepareScenePassResolution?.();
+            scenePassSize = viewRenderManager.getScenePassSize(this.m_naniteScenePassSize);
+        }
+        // UE EPrimaryScreenPercentageMethod::TemporalUpscale：主视图由时域上采样器重建
+        // （fsr 是本引擎唯一的时域上采样 + 场景 pass 缩放模式）。r.Nanite.ViewMeshLODBias
+        // 只补偿这个方法；与 scenePassSize 成对提供（乘子比较两个网格的宽度）。
+        const temporalUpscale = viewRenderManager?.isTemporalUpscaling === true;
         // 空实例表也要推进系统：淘汰管理器需要回收已卸载资产的页内存
         this.m_naniteSystem.update(instances, {
             renderer: this.m_renderer as WebGPURenderer,
             scene: this.m_scene,
             camera: this.m_rteCamera,
-            frustum: this.m_visibleTiles.frustum
+            frustum: this.m_visibleTiles.frustum,
+            scenePassSize,
+            temporalUpscale
         });
     }
 
@@ -5034,6 +5073,8 @@ export class MapView extends EventDispatcher {
         if (
             system.update({
                 cameraPosition: this.m_camera.position,
+                timeSeconds: performance.now() / 1000,
+                fieldOfViewDegrees: this.m_options.fovCalculation?.fov,
                 // World-frame view frustum (same frame as the tile anchors/bounds).
                 frustum
             })
