@@ -33,8 +33,18 @@
  * material's own side, matching the depth-material derivation shared with T2a.
  */
 
-import type { Camera, DepthTexture, Material, Mesh, Scene, WebGPURenderer } from "three/webgpu";
-import { ArrayCamera, Matrix4, OrthographicCamera } from "three/webgpu";
+import type { Camera, DepthTexture, Material, Scene, WebGPURenderer } from "three/webgpu";
+import {
+    AlwaysDepth,
+    ArrayCamera,
+    BufferAttribute,
+    BufferGeometry,
+    DoubleSide,
+    Matrix4,
+    Mesh,
+    MeshBasicNodeMaterial,
+    OrthographicCamera
+} from "three/webgpu";
 
 import { type IVsmShadowCaster, collectShadowCasters } from "./VirtualShadowMapCasterCollect";
 import { VsmDepthTarget } from "./VsmDepthTarget";
@@ -174,6 +184,18 @@ export class VirtualShadowMapPageDepthPass {
     private readonly m_arrayCamera = new ArrayCamera([]);
     private readonly m_bandCameras: OrthographicCamera[] = [];
     private readonly m_activeBands: IPageBand[] = [];
+    /**
+     * Per-band clear submission: a full-coverage triangle rasterized at device depth 0
+     * (reversed depth: far / no geometry) through identity-projection sub-cameras whose
+     * viewport is the band's pool rectangle. This replaces the whole-pool clear that used to
+     * precede the drawing - with per-page dirty redraws, pages that were not drawn this frame
+     * must keep their previous content, so only the bands about to be (re)rasterized are
+     * cleared. The clear runs before the geometry of every drawn band, because a newly
+     * assigned slot still holds its previous tenant's depth.
+     */
+    private readonly m_clearArrayCamera = new ArrayCamera([]);
+    private readonly m_clearBandCameras: OrthographicCamera[] = [];
+    private readonly m_clearMesh: Mesh;
 
     constructor(renderer: WebGPURenderer, options: IVirtualShadowMapPageDepthPassOptions) {
         this.m_renderer = renderer;
@@ -187,6 +209,17 @@ export class VirtualShadowMapPageDepthPass {
             this.m_bandCameras.push(camera);
         }
         this.m_arrayCamera.cameras = this.m_bandCameras as unknown as ArrayCamera["cameras"];
+        for (let i = 0; i < BAND_CAMERA_SLOTS; ++i) {
+            const camera = this.createClearSubCamera();
+            camera.layers.mask = 0;
+            this.m_clearBandCameras.push(camera);
+        }
+        this.m_clearArrayCamera.matrixAutoUpdate = false;
+        this.m_clearArrayCamera.matrixWorldAutoUpdate = false;
+        (this.m_clearArrayCamera as unknown as { _reversedDepth: boolean })._reversedDepth = true;
+        this.m_clearArrayCamera.cameras =
+            this.m_clearBandCameras as unknown as ArrayCamera["cameras"];
+        this.m_clearMesh = this.createClearMesh();
         const rows = Math.ceil(options.maxPhysicalPages / options.physicalPagesX);
         this.m_target = new VsmDepthTarget(
             renderer,
@@ -209,9 +242,13 @@ export class VirtualShadowMapPageDepthPass {
     }
 
     /**
-     * Renders every allocated page of every level for this frame. Pages are cleared to 0
-     * (reversed depth: no geometry) first, exactly like UE's page initialisation writes 0U
-     * (`VirtualShadowMapPhysicalPageManagement.usf:993-1017`).
+     * Renders the submitted pages of every level for this frame (the whole allocation on a
+     * full drawing, the dirty subset on a snap-pan frame). Every drawn band is first cleared
+     * to 0 (reversed depth: no geometry) by the per-band clear submission - exactly like UE's
+     * page initialisation writes 0U (`VirtualShadowMapPhysicalPageManagement.usf:993-1017`) -
+     * because a newly assigned slot still holds its previous tenant's depth. Pages outside
+     * the submitted set are NOT touched: their content is still the exact provenance of
+     * their current virtual address (world-anchored page panning).
      */
     renderPageDepths(input: IVirtualShadowMapPageDepthFrameInput): void {
         const renderer = this.m_renderer;
@@ -228,7 +265,7 @@ export class VirtualShadowMapPageDepthPass {
             });
             caster.object.frustumCulled = false;
         }
-        this.m_casterObjects = new Set(casters.map(caster => caster.object));
+        this.m_casterObjects = new Set([this.m_clearMesh]);
 
         this.m_saved.autoClear = renderer.autoClear;
         // `getClearDepth()` returns the effective (reversed-swapped) value while
@@ -240,11 +277,11 @@ export class VirtualShadowMapPageDepthPass {
 
         renderer.setRenderTarget(this.m_target.renderTarget);
         // Reversed depth: `setClearDepth(1)` clears the attachment to 0 (= far / no
-        // geometry), the same convention as the T2a pre-pass target.
+        // geometry), the same convention as the T2a pre-pass target. No whole-pool clear
+        // happens here anymore: the per-band clear submissions below reset exactly the
+        // bands about to be drawn.
         renderer.setClearDepth(1);
         renderer.autoClear = false;
-        renderer.clear(true, true, false);
-        renderer.setScissorTest(true);
         // All world matrices current before the band loop; the band renders below skip
         // three's per-render scene.updateMatrixWorld() traversal (one per band x page).
         if (input.scene.matrixWorldAutoUpdate === true) input.scene.updateMatrixWorld();
@@ -286,6 +323,18 @@ export class VirtualShadowMapPageDepthPass {
                     );
                 }
             );
+            // 1. Per-band clear: every band about to receive geometry is reset to the far
+            //    depth first (one batched identity-projection submission per <=64 bands).
+            const bandsPerLevel: IPageBand[][] = [];
+            const allBands: IPageBand[] = [];
+            for (const level of input.levels) {
+                const bands = buildPageBands(level.allocatedPages);
+                bandsPerLevel.push(bands);
+                for (const band of bands) allBands.push(band);
+            }
+            this.clearBands(allBands);
+            // 2. Geometry per level, into the freshly cleared bands.
+            renderer.setScissorTest(true);
             // The caster spheres are camera-relative (see collectShadowCasters) while the
             // level worldToView maps the scene's world coordinates; recover the world centre
             // by adding the camera world position back (zero in the live RTE render where the
@@ -302,7 +351,15 @@ export class VirtualShadowMapPageDepthPass {
                     culled === undefined || culled === null
                         ? casters
                         : casters.filter(caster => !culled.has(caster.object));
-                this.renderLevel(level, submitted, input.scene, cameraX, cameraY, cameraZ);
+                this.renderLevel(
+                    level,
+                    bandsPerLevel[levelIndex],
+                    submitted,
+                    input.scene,
+                    cameraX,
+                    cameraY,
+                    cameraZ
+                );
             }
         } finally {
             input.scene.matrixWorldAutoUpdate = sceneAutoUpdate;
@@ -330,11 +387,15 @@ export class VirtualShadowMapPageDepthPass {
     dispose(): void {
         for (const material of this.m_depthMaterials.values()) material.dispose();
         this.m_depthMaterials.clear();
+        const clearMaterial = this.m_clearMesh.material as Material;
+        clearMaterial.dispose();
+        this.m_clearMesh.geometry.dispose();
         this.m_target.dispose();
     }
 
     private renderLevel(
         level: IVirtualShadowMapPageDepthLevel,
+        bands: IPageBand[],
         casters: IVsmShadowCaster[],
         scene: Scene,
         cameraX: number,
@@ -360,12 +421,13 @@ export class VirtualShadowMapPageDepthPass {
             );
             return distance - caster.worldSphere.radius <= level.levelRadiusCm * LEVEL_CULL_FACTOR;
         });
+        // The bands were already cleared to the far depth; a level whose casters are all
+        // culled leaves its (dirty) pages empty, which is the correct content.
         if (kept.length === 0) return;
         // The render-object filter below draws exactly these casters (scissor clips the
         // geometry to the band rectangle).
         this.m_casterObjects = new Set(kept.map(caster => caster.object));
 
-        const bands = buildPageBands(level.allocatedPages);
         // Per-band caster culling (UE builds per-page draw commands with an OBB overlap
         // test — BuildPageDrawCommands.usf: the page only receives the instances whose
         // bounds cover it). Without it every band runs a full scene render pass even when
@@ -509,7 +571,8 @@ export class VirtualShadowMapPageDepthPass {
                         }
                     }
                     if (bandCasterObjects.size === 0) {
-                        // Pool was cleared to far depth; nothing writes this band this frame.
+                        // The band was cleared by the per-band clear submission; nothing
+                        // writes it this frame, so it stays empty (far depth).
                         continue;
                     }
                     this.m_casterObjects = bandCasterObjects;
@@ -554,6 +617,95 @@ export class VirtualShadowMapPageDepthPass {
             }
         ).viewport = { x: 0, y: 0, width: 1, height: 1 };
         return camera;
+    }
+
+    /**
+     * Creates one identity-projection sub-camera for the clear batch: the clear triangle's
+     * vertices are already in clip space (an oversized NDC square at z = 0), so view and
+     * projection are the identity and the rasterized device depth is exactly 0 (reversed
+     * depth: far / no geometry) everywhere in the band viewport.
+     */
+    private createClearSubCamera(): OrthographicCamera {
+        const camera = new OrthographicCamera(-1, 1, 1, -1, 1, 4096);
+        camera.matrixAutoUpdate = false;
+        camera.matrixWorldAutoUpdate = false;
+        (camera as unknown as { _reversedDepth: boolean })._reversedDepth = true;
+        camera.projectionMatrix.identity();
+        camera.projectionMatrixInverse.identity();
+        (camera as unknown as { updateProjectionMatrix: () => void }).updateProjectionMatrix = () => {
+            camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert();
+        };
+        (
+            camera as unknown as {
+                viewport: { x: number; y: number; width: number; height: number };
+            }
+        ).viewport = { x: 0, y: 0, width: 1, height: 1 };
+        return camera;
+    }
+
+    /**
+     * The clear submitter: one oversized NDC triangle rasterized through the identity-
+     * projection sub-cameras. Depth test stays enabled with an Always compare so the depth
+     * write also works on the WebGL fallback (GL discards depth writes while the test is
+     * disabled); the compare is Always on both backends. Color write is off (the pool is a
+     * depth attachment; the WebGL fallback's dummy color attachment stays untouched).
+     */
+    private createClearMesh(): Mesh {
+        const material = new MeshBasicNodeMaterial();
+        material.depthTest = true;
+        material.depthFunc = AlwaysDepth;
+        material.depthWrite = true;
+        material.colorWrite = false;
+        material.side = DoubleSide;
+        const geometry = new BufferGeometry();
+        // A triangle covering the NDC square several times over (clip space; z = 0 exactly).
+        geometry.setAttribute(
+            "position",
+            new BufferAttribute(new Float32Array([-4, -4, 0, 12, -4, 0, -4, 12, 0]), 3)
+        );
+        const mesh = new Mesh(geometry, material);
+        // The triangle spans the NDC square several times over; never let the frustum test
+        // drop it (the clear sub-cameras' frustums are the identity NDC box).
+        mesh.frustumCulled = false;
+        mesh.matrixAutoUpdate = false;
+        mesh.matrixWorldAutoUpdate = false;
+        return mesh;
+    }
+
+    /**
+     * Clears the given bands to the far depth: one batched render per <=BAND_CAMERA_SLOTS
+     * bands, each sub-camera a viewport over the band's pool rectangle and an identity
+     * projection writing depth 0. Runs with the scissor test off (the viewport alone bounds
+     * the clear, same convention as the geometry ArrayCamera path).
+     */
+    private clearBands(bands: IPageBand[]): void {
+        if (bands.length === 0) return;
+        const target = this.m_target.renderTarget;
+        target.viewport.set(0, 0, this.m_target.width, this.m_target.height);
+        target.scissor.set(0, 0, this.m_target.width, this.m_target.height);
+        this.m_renderer.setScissorTest(false);
+        for (let start = 0; start < bands.length; start += BAND_CAMERA_SLOTS) {
+            const count = Math.min(BAND_CAMERA_SLOTS, bands.length - start);
+            for (let slot = 0; slot < BAND_CAMERA_SLOTS; ++slot) {
+                const sub = this.m_clearBandCameras[slot];
+                if (slot >= count) {
+                    sub.layers.mask = 0;
+                    continue;
+                }
+                sub.layers.mask = 1;
+                const band = bands[start + slot];
+                const viewport = (
+                    sub as unknown as {
+                        viewport: { x: number; y: number; width: number; height: number };
+                    }
+                ).viewport;
+                viewport.x = band.poolX0 * PAGE_SIZE;
+                viewport.y = band.poolY0 * PAGE_SIZE;
+                viewport.width = (band.canvasX1 - band.canvasX0 + 1) * PAGE_SIZE;
+                viewport.height = PAGE_SIZE;
+            }
+            this.m_renderer.render(this.m_clearMesh, this.m_clearArrayCamera);
+        }
     }
 
     /**

@@ -113,11 +113,13 @@ import {
 import {
     type IVirtualShadowMapPageDepthCacheLevel,
     type IVirtualShadowMapPageDepthCacheState,
+    type IVirtualShadowMapPageDepthDrawDecision,
     type VsmAllocatedPage,
     VSM_WORLD_TRANSLATION_EPSILON,
     allocationCoveredByState,
     buildCasterSignature,
-    canSkipPageDepthRender
+    canSkipPageDepthRender,
+    decidePageDepthDrawing
 } from "./VirtualShadowMapPageDepthCache";
 import {
     type IVirtualShadowMapPageDepthLevel,
@@ -328,6 +330,12 @@ export class VirtualShadowMapView {
      * coordinates without waiting for the async allocation summary readback.
      */
     private m_allocationPredictionFrame = -1;
+    /**
+     * VSM frame index whose NextData panning transform has been applied to
+     * {@link m_pageDepthCacheState} (same hook as the mirror advance, so the two stay
+     * synchronized frame by frame).
+     */
+    private m_pageDepthStateAdvancedFrame = -1;
     /** Recent per-frame NextData transforms (bounded) to forward a late readback to the current frame. */
     private readonly m_nextDataHistory: Array<{
         frameIndex: number;
@@ -629,12 +637,14 @@ export class VirtualShadowMapView {
             return { casters: -1, pages: -1, nonZeroTexels: -1, sampled: -1 };
         }
         // Actually run the drawing first (the counters may say "renders" from earlier frames;
-        // the pool state at probe time is what this method must judge).
+        // the pool state at probe time is what this method must judge). The "full" mode
+        // bypasses the skip/dirty decision: this probe exists to inspect a forced drawing.
         const casters = collectShadowCasters(this.m_scene, this.m_sceneCamera).length;
         this.renderPageDepthsForFrame(
             this.m_scene,
             this.m_lastFrameData,
-            this.m_lastLightDirection ?? { X: 0, Y: 1, Z: 0 }
+            this.m_lastLightDirection ?? { X: 0, Y: 1, Z: 0 },
+            "full"
         );
         // The pass reads the pool through its own render target; sample it through a float
         // blit, the same way the karma page-depth tests do.
@@ -902,6 +912,7 @@ export class VirtualShadowMapView {
         this.m_deferredPageDepthAllocations = false;
         this.m_allocatedPagesByHandle.clear();
         this.m_allocationPredictionFrame = -1;
+        this.m_pageDepthStateAdvancedFrame = -1;
         this.m_nextDataHistory.length = 0;
         this.m_readyAttribute = null;
         this.m_pageTableReadinessKernel = null;
@@ -1065,14 +1076,19 @@ export class VirtualShadowMapView {
 
     /**
      * Renders the allocated pages of every clipmap level (UE `RenderVirtualShadowMaps`),
-     * gated by the phase-5 page-depth cache: when every input of the drawing is
-     * bit-identical to the provenance of the pool content (composed matrices, allocations,
-     * light direction, caster set), the pass is skipped entirely and the pool stays as is.
+     * gated by the phase-5 page-depth cache:
+     *  - when every input of the drawing is bit-identical to the provenance of the pool
+     *    content, the pass is skipped entirely and the pool stays as is;
+     *  - a snap pan whose page-address offsets compensate the window move (verified
+     *    numerically) re-anchors the kept pages without touching their content: only the
+     *    newly allocated pages are drawn, and a pan with no new allocations skips;
+     *  - a changed light direction or caster set invalidates the whole pool (full redraw).
      */
     private renderPageDepthsForFrame(
         scene: Scene,
         frame: NonNullable<typeof this.m_lastFrameData>,
-        light: Vector
+        light: Vector,
+        mode: "auto" | "full" = "auto"
     ): void {
         const pass = this.m_pageDepthPass;
         const camera = this.m_sceneCamera;
@@ -1169,7 +1185,10 @@ export class VirtualShadowMapView {
             z: viewInput?.viewOrigin.Z ?? 0
         });
         const state = this.m_pageDepthCacheState;
-        if (state !== null) {
+        let submittedLevels = levels;
+        let drawnPageCount = 0;
+        for (const level of levels) drawnPageCount += level.allocatedPages.length;
+        if (state !== null && mode === "auto") {
             if (canSkipPageDepthRender(cacheLevels, light, casterSignature, state)) {
                 this.m_pageDepthSkipMiss = null;
                 this.m_pageDepthSkipCount++;
@@ -1178,15 +1197,40 @@ export class VirtualShadowMapView {
             // Diagnostics: name the first input that moved (light / caster signature /
             // world-anchored matrix / allocation coverage).
             this.m_pageDepthSkipMiss = explainSkipMiss(cacheLevels, light, casterSignature, state);
-        } else {
+            const lightChanged =
+                light.X !== state.lightDirection.X ||
+                light.Y !== state.lightDirection.Y ||
+                light.Z !== state.lightDirection.Z;
+            const signatureChanged =
+                state.casterSignature.length !== casterSignature.length ||
+                state.casterSignature.some((value, index) => value !== casterSignature[index]);
+            if (!lightChanged && !signatureChanged) {
+                // The state's allocations were advanced through this frame's NextData in the
+                // frame-built hook, so kept pages compare equal after a snap pan and the
+                // decision isolates the genuinely dirty (new/moved) pages.
+                const decision = decidePageDepthDrawing(cacheLevels, state, frame.nextData);
+                if (decision.nothingToDraw) {
+                    // Pure snap pan (or allocation-only churn fully covered): the pool content
+                    // already covers every allocated page at its current virtual address.
+                    // Re-anchor the provenance matrices to this frame's window so the
+                    // following settled frames take the exact-skip fast path again.
+                    this.m_pageDepthSkipMiss = null;
+                    this.m_pageDepthSkipCount++;
+                    this.reanchorPageDepthCacheState(cacheLevels);
+                    return;
+                }
+                submittedLevels = this.buildSubmittedLevels(levels, cacheLevels, decision);
+                drawnPageCount = decision.dirtyPageCount;
+            }
+        } else if (state === null) {
             this.m_pageDepthSkipMiss = "no-state";
         }
-        let pageCount = 0;
-        for (const level of levels) pageCount += level.allocatedPages.length;
         const culledObjectsPerLevel = this.applyHzbCull(cacheLevels, casters);
-        pass.renderPageDepths({ scene, camera, levels, culledObjectsPerLevel });
+        pass.renderPageDepths({ scene, camera, levels: submittedLevels, culledObjectsPerLevel });
         this.m_pageDepthRenderCount++;
-        this.m_lastPageDepthRenderedPages = pageCount;
+        // Actual redrawn page count: the full set on a full drawing, the dirty set on a
+        // snap-pan frame (kept pages were not rasterized again).
+        this.m_lastPageDepthRenderedPages = drawnPageCount;
         // HZB occlusion culling only pays off with at least two casters: with a single
         // caster there is nothing it could occlude, while the per-page pyramid build and
         // cull test cost ~1-2 ms/frame (measured 2026-12-15: moving-camera cube scene).
@@ -1198,10 +1242,12 @@ export class VirtualShadowMapView {
             // VirtualShadowMapPageOverlap.ush:424-464): every page that just received depth is
             // marked dirty so the NEXT SelectPagesForHZBAndUpdateDirtyFlags rebuilds its
             // pyramid ("Mark the page dirty so we regenerate HZB"). UE marks from the per-page
-            // draw-command build; the band renderer's equivalent set is exactly the allocated
-            // pages this pass drew. A skipped frame (phase-5 cache) marks nothing, matching the
-            // UE behaviour where skipped pages do not invalidate the pyramid.
-            this.markRenderedPagesDirty(pass, levels);
+            // draw-command build; the band renderer's equivalent set is exactly the pages this
+            // pass drew (the dirty subset on a snap-pan frame - kept pages' pyramids stay
+            // valid because their content did not change). A skipped frame (phase-5 cache)
+            // marks nothing, matching the UE behaviour where skipped pages do not invalidate
+            // the pyramid.
+            this.markRenderedPagesDirty(pass, submittedLevels);
             // UE order: UpdateHZB runs at the END of the page-depth rendering
             // (VirtualShadowMapArray.cpp:4383-4385), from the GPU-produced hzbArgs.
             this.m_renderer.compute(
@@ -1232,6 +1278,45 @@ export class VirtualShadowMapView {
             lightDirection: { X: light.X, Y: light.Y, Z: light.Z },
             casterSignature
         };
+    }
+
+    /**
+     * Re-anchors the provenance matrices to the current frame's window after a pure snap-pan
+     * skip: the pool content now covers every kept page's CURRENT virtual address (the
+     * address offsets compensated the window move), so recording this frame's matrices makes
+     * the next settled frame's exact-skip predicate compare equal instead of re-deriving the
+     * compensated-pan analysis every frame.
+     */
+    private reanchorPageDepthCacheState(
+        cacheLevels: IVirtualShadowMapPageDepthCacheLevel[]
+    ): void {
+        const state = this.m_pageDepthCacheState;
+        if (state === null) return;
+        state.composedMatrices = new Map(
+            cacheLevels.map((level): [number, number[]] => [
+                level.handleId,
+                level.worldComposedMatrix.slice()
+            ])
+        );
+    }
+
+    /**
+     * Builds the levels the page depth pass rasterizes from the dirty decision: full pages
+     * for a "full redraw" level, exactly the dirty pages for a partial one, and an empty
+     * page list for a level with nothing to draw (the pass skips empty levels). The index
+     * alignment with `levels` / `culledObjectsPerLevel` is preserved.
+     */
+    private buildSubmittedLevels(
+        levels: IVirtualShadowMapPageDepthLevel[],
+        cacheLevels: IVirtualShadowMapPageDepthCacheLevel[],
+        decision: IVirtualShadowMapPageDepthDrawDecision
+    ): IVirtualShadowMapPageDepthLevel[] {
+        return levels.map((level, index) => {
+            const pages = decision.pagesToDraw.get(cacheLevels[index].handleId);
+            if (pages === undefined) return { ...level, allocatedPages: [] };
+            if (pages === null || pages.length === level.allocatedPages.length) return level;
+            return { ...level, allocatedPages: pages.slice() };
+        });
     }
 
     /**
@@ -1665,13 +1750,52 @@ export class VirtualShadowMapView {
     /**
      * CacheManager hook fired as soon as updateFrame built/uploaded the frame's clipmap data,
      * before any GPU page-allocation compute is submitted: advance the CPU allocation mirror
-     * through this frame's NextData panning and upload the ready-page set for the readiness
-     * filter that runs before PropagateMappedMips.
+     * and the page-depth cache state through this frame's NextData panning (the same
+     * transform, applied to both, keeps them comparable) and upload the ready-page set for
+     * the readiness filter that runs before PropagateMappedMips.
      */
     private onAllocationFrameBuilt(frame: IVirtualShadowMapArrayFrameData): void {
         this.recordAllocationNextData(frame.sceneFrameNumber, frame.nextData);
         this.advanceAllocationPrediction(frame.sceneFrameNumber, frame.nextData);
+        this.advancePageDepthCacheState(frame.sceneFrameNumber, frame.nextData);
         this.uploadReadyPages();
+    }
+
+    /**
+     * Advances the page-depth cache state through the same NextData address transform the
+     * allocation mirror just applied (same frame, same nextData, same
+     * {@link advanceAllocationMapByNextData} path): the KEEP_PAGE pages of the last full
+     * drawing are re-anchored to this frame's canvas addresses while their physical pool
+     * slots - and therefore their rasterized content - stay put. Without this advance the
+     * skip predicate compared the frame's (already advanced) mirror against the stale
+     * pre-snap snapshot, saw every kept page as "moved" and forced a full pool clear plus a
+     * full redraw on every snap frame.
+     */
+    private advancePageDepthCacheState(
+        frameIndex: number,
+        nextData: IVirtualShadowMapArrayFrameData["nextData"]
+    ): void {
+        if (this.m_pageDepthStateAdvancedFrame === frameIndex) return;
+        this.m_pageDepthStateAdvancedFrame = frameIndex;
+        const state = this.m_pageDepthCacheState;
+        if (state === null) return;
+        state.allocations = advanceAllocationMapByNextData(state.allocations, nextData);
+        // Follow the KEEP_PAGE handle remaps for the matrix provenance keys; a level whose
+        // cache entry was not kept has lost its pool content - drop its matrix entry so the
+        // next predicate/decision sees an unknown matrix and redraws the level in full.
+        const remapped = new Map<number, number[]>();
+        for (const [handle, matrix] of state.composedMatrices) {
+            const entry = nextData[handle] as
+                | {
+                      flags: number;
+                      nextVirtualShadowMapId: number;
+                      pageAddressOffset: readonly [number, number] | number[];
+                  }
+                | undefined;
+            if (entry === undefined || (entry.flags & VSM_NEXT_FLAG_KEEP_PAGE) === 0) continue;
+            remapped.set(entry.nextVirtualShadowMapId >>> 0, matrix);
+        }
+        state.composedMatrices = remapped;
     }
 
     /**

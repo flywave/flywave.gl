@@ -21,6 +21,11 @@
  * drawing would produce, because every input of the drawing is bit-identical.
  */
 
+import {
+    VSM_LEVEL0_DIM_PAGES_XY,
+    VSM_NEXT_FLAG_KEEP_PAGE
+} from "./VirtualShadowMapDefinitions";
+import { type IVsmNextVirtualShadowMapData } from "./reference/VirtualShadowMapPageManagementState";
 import { type Vector } from "./ue-math/Vector";
 import { type IVsmShadowCaster } from "./VirtualShadowMapCasterCollect";
 
@@ -194,4 +199,155 @@ export function canSkipPageDepthRender(
         }
     }
     return true;
+}
+
+/** Clip-units spanned by one canvas page (2 clip units over the 128-page canvas row). */
+const VSM_CLIP_UNITS_PER_PAGE = 2 / VSM_LEVEL0_DIM_PAGES_XY;
+
+/**
+ * Per-level outcome of the dirty-page decision ({@link decidePageDepthDrawing}).
+ * `null` pages = full redraw of the level (every allocated page); an array = exactly the
+ * pages that must be (re)rasterized; a missing handle has nothing to draw.
+ */
+export interface IVirtualShadowMapPageDepthDrawDecision {
+    /** True when no level has anything to draw: the pass is skipped entirely. */
+    readonly nothingToDraw: boolean;
+    /** Total number of pages the drawing would rasterize (full + dirty levels). */
+    readonly dirtyPageCount: number;
+    /** Per handle: null = full redraw, array = dirty pages only. */
+    readonly pagesToDraw: Map<number, readonly VsmAllocatedPage[] | null>;
+}
+
+/**
+ * Whether the level's world-anchored composed matrix change is exactly the page-address
+ * compensation of a snap pan: the non-translation rows are bit-identical, the X/Y
+ * translation moved by exactly `-pageAddressOffset` canvas pages (a fixed world point's
+ * canvas coordinate shifts opposite the window move, 1/64 clip units per page), and the Z
+ * translation stayed within the world-translation epsilon. When this holds, every KEEP_PAGE
+ * page the address advance re-anchored still covers precisely the world region its new
+ * virtual address maps to, so its rasterized depth stays exact (UE UpdatePhysicalPageAddresses
+ * semantics); when it fails, the matrix change is a real projection change (Z range, snap
+ * anomaly) and the level must be redrawn in full.
+ */
+function isCompensatedPagePan(
+    previous: ArrayLike<number> | undefined,
+    current: ArrayLike<number>,
+    offsetX: number,
+    offsetY: number
+): boolean {
+    if (previous === undefined || previous.length !== current.length) return false;
+    for (let i = 0; i < 12; ++i) {
+        if (previous[i] !== current[i]) return false;
+    }
+    const expectedX = -offsetX * VSM_CLIP_UNITS_PER_PAGE;
+    const expectedY = -offsetY * VSM_CLIP_UNITS_PER_PAGE;
+    if (Math.abs(current[12] - previous[12] - expectedX) > VSM_WORLD_TRANSLATION_EPSILON) {
+        return false;
+    }
+    if (Math.abs(current[13] - previous[13] - expectedY) > VSM_WORLD_TRANSLATION_EPSILON) {
+        return false;
+    }
+    return Math.abs(current[14] - previous[14]) <= VSM_WORLD_TRANSLATION_EPSILON;
+}
+
+/**
+ * Per-page dirty decision for a frame whose light direction and caster set are unchanged
+ * (those force a full redraw before this function runs). The state's allocation snapshot
+ * must already have been advanced by the same NextData address transform as the frame's
+ * mirror (the caller does both in the frame-built hook), so KEEP_PAGE pages compare equal
+ * after a snap pan and only new/moved allocations end up dirty.
+ *
+ * Per level:
+ *  - matrix unchanged + no address offset: draw exactly the pages the snapshot lacks
+ *    (new/moved allocations; a dropped cache entry empties the snapshot -> full level).
+ *  - matrix changed and {@link isCompensatedPagePan} holds: same dirty computation - the
+ *    panned window re-anchored the kept pages, whose content is still exact.
+ *  - matrix changed otherwise (including a Z-range change with zero offsets, which is never
+ *    a page pan): conservative full redraw of the level.
+ *  - address offsets without a matrix move: the GPU location and the composed matrix
+ *    disagree - conservative full redraw of the level.
+ */
+export function decidePageDepthDrawing(
+    levels: readonly IVirtualShadowMapPageDepthCacheLevel[],
+    state: IVirtualShadowMapPageDepthCacheState,
+    nextData: readonly (IVsmNextVirtualShadowMapData | undefined)[] | undefined
+): IVirtualShadowMapPageDepthDrawDecision {
+    const pagesToDraw = new Map<number, readonly VsmAllocatedPage[] | null>();
+    let dirtyPageCount = 0;
+    let nothingToDraw = true;
+    for (const level of levels) {
+        const snapshot = state.allocations.get(level.handleId);
+        const entry = nextData?.[level.handleId];
+        const offsetX = entry !== undefined ? entry.pageAddressOffset[0] | 0 : 0;
+        const offsetY = entry !== undefined ? entry.pageAddressOffset[1] | 0 : 0;
+        const stateMatrix = state.composedMatrices.get(level.handleId);
+        const matrixChanged = worldComposedMatrixChanged(
+            stateMatrix,
+            level.worldComposedMatrix
+        );
+        let pages: readonly VsmAllocatedPage[] | null;
+        if (matrixChanged) {
+            pages = isCompensatedPagePan(
+                stateMatrix,
+                level.worldComposedMatrix,
+                offsetX,
+                offsetY
+            )
+                ? computeDirtyPages(level.allocatedPages, snapshot)
+                : null; // not a page pan the addresses compensate (Z range / anomaly): full
+        } else if (offsetX === 0 && offsetY === 0) {
+            pages = computeDirtyPages(level.allocatedPages, snapshot);
+        } else {
+            // Address offsets without a matching matrix move: the GPU page-space location and
+            // the composed matrix disagree - the re-anchored kept pages cannot be trusted.
+            pages = null;
+        }
+        if (pages === null) {
+            pagesToDraw.set(level.handleId, null);
+            dirtyPageCount += level.allocatedPages.length;
+        } else if (pages.length > 0) {
+            pagesToDraw.set(level.handleId, pages);
+            dirtyPageCount += pages.length;
+        }
+        if (pages !== null && pages.length > 0) nothingToDraw = false;
+        else if (pages === null && level.allocatedPages.length > 0) nothingToDraw = false;
+    }
+    return { nothingToDraw, dirtyPageCount, pagesToDraw };
+}
+
+/**
+ * Pages of this frame's allocation the (advanced) snapshot does not contain, compared by
+ * the full (canvasX, canvasY, poolX, poolY) key. Freed pages need nothing; a page whose
+ * physical slot was reassigned to a new virtual address is a different key and comes out
+ * dirty, so the slot's stale previous-tenant content gets cleared before drawing.
+ */
+function computeDirtyPages(
+    pages: readonly VsmAllocatedPage[],
+    snapshot: readonly VsmAllocatedPage[] | undefined
+): VsmAllocatedPage[] {
+    if (pages.length === 0) return [];
+    if (snapshot === undefined || snapshot.length === 0) return pages.slice();
+    const keys = new Set<number>();
+    for (const page of snapshot) {
+        keys.add(packPageKey(page));
+    }
+    const dirty: VsmAllocatedPage[] = [];
+    for (const page of pages) {
+        if (!keys.has(packPageKey(page))) dirty.push(page);
+    }
+    return dirty;
+}
+
+function packPageKey(page: VsmAllocatedPage): number {
+    // Full 4-tuple key; ranges: canvas <= 128 (7+7 bits), pool <= 1024 (10+10 bits) - 34
+    // bits total, exact in a float64 number.
+    return ((((page[0] * 128 + page[1]) * 1024) + page[2]) * 1024) + page[3];
+}
+
+/**
+ * Whether a nextData entry keeps the level's cached pages (UE KEEP_PAGE flag). Levels
+ * without the flag had their cache entry invalidated; the address advance drops them.
+ */
+export function nextDataKeepsPages(entry: IVsmNextVirtualShadowMapData | undefined): boolean {
+    return entry !== undefined && (entry.flags & VSM_NEXT_FLAG_KEEP_PAGE) !== 0;
 }

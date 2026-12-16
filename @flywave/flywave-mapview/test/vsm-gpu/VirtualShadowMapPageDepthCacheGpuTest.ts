@@ -158,6 +158,59 @@ function firstAllocatedPoolPage(
     assert.fail("no allocated page found in the page table");
 }
 
+interface IAllocatedPageRecord {
+    canvasX: number;
+    canvasY: number;
+    poolX: number;
+    poolY: number;
+}
+
+/** Page-table key of one level's 128x128 page-address region (same convention as above). */
+function pageTableUniforms(readBack: IVirtualShadowMapViewReadback): VirtualShadowMapUniformParameters {
+    const layout = readBack.layout;
+    return {
+        PhysicalPageRowMask: 0,
+        PhysicalPageRowShift: 0,
+        PageTableRowShift: layout.pageManagement.uniforms.PageTableRowShift,
+        PageTableRowMask: layout.pageManagement.uniforms.PageTableRowMask,
+        StaticCachedArrayIndex: 0,
+        StaticHZBArrayIndex: 0
+    };
+}
+
+/** All allocated pages of one clipmap level, from the frame's page-table readback. */
+function dumpLevelAllocations(
+    readBack: IVirtualShadowMapViewReadback,
+    mipLevel: number
+): IAllocatedPageRecord[] {
+    const layout = readBack.layout;
+    const uniforms = pageTableUniforms(readBack);
+    const clip = readBack.frame.clipmaps[0];
+    assert.isDefined(clip);
+    const handle = VirtualShadowMapHandle.MakeFromIdDirectional(
+        clip!.baseVirtualShadowMapId + mipLevel
+    );
+    const offset = CalcPageTableLevelOffset(handle, 0, uniforms);
+    const records: IAllocatedPageRecord[] = [];
+    for (let py = 0; py < 128; ++py) {
+        for (let px = 0; px < 128; ++px) {
+            const addressX = offset.LevelTexelOffset.x + px;
+            const addressY = offset.LevelTexelOffset.y + py;
+            const word = readBack.pageTable[addressY * layout.pageTableWidth + addressX];
+            const page = ShadowDecodePageTable(word);
+            if (page.bThisLODValid) {
+                records.push({
+                    canvasX: px,
+                    canvasY: py,
+                    poolX: page.PhysicalAddress.x,
+                    poolY: page.PhysicalAddress.y
+                });
+            }
+        }
+    }
+    return records;
+}
+
 describe("VSM page depth cache (phase 5, GPU)", function () {
     this.timeout(600000);
 
@@ -209,14 +262,14 @@ describe("VSM page depth cache (phase 5, GPU)", function () {
             mrm.render(ctx.renderer, scene, camera, true);
             await waitForGpu(ctx.device);
         };
-        /** Renders until `wanted` consecutive skip frames happened (bounded). */
+        /** Renders until the page depth pass has drawn nothing for `wanted` frames (bounded). */
         const drainToSkips = async (v: VirtualShadowMapView, wanted: number): Promise<boolean> => {
             let consecutive = 0;
             let guard = 0;
-            while (consecutive < wanted && guard < 8) {
-                const skips = v.pageDepthSkipCount;
+            while (consecutive < wanted && guard < 10) {
+                const drawn = v.pageDepthRenderCount;
                 await render();
-                consecutive = v.pageDepthSkipCount > skips ? consecutive + 1 : 0;
+                consecutive = v.pageDepthRenderCount === drawn ? consecutive + 1 : 0;
                 guard++;
             }
             return consecutive >= wanted;
@@ -233,16 +286,22 @@ describe("VSM page depth cache (phase 5, GPU)", function () {
             const skipsBefore = view.pageDepthSkipCount;
 
             // --- static frames: the pool must be left untouched -----------------------
+            const updatesBefore = view.updateCount;
             for (let i = 0; i < 3; i++) await render();
             assert.strictEqual(
                 view.pageDepthRenderCount,
                 rendersBefore,
                 "static frames must not re-run the page depth pass"
             );
+            // Two legitimate settled regimes: the allocation readback divergence keeps the
+            // full update alive and every frame skips the page depth pass (pds advances), or
+            // the static-frame reuse consumes the whole update (updateCount frozen - the
+            // strongest skip). Either way every update that ran skipped the page depth pass.
+            const updatesDelta = view.updateCount - updatesBefore;
             assert.strictEqual(
                 view.pageDepthSkipCount - skipsBefore,
-                3,
-                "static frames must be counted as skips"
+                updatesDelta,
+                "every static-frame update must skip the page depth pass"
             );
             assert.isAbove(view.lastPageDepthRenderedPages, 0, "the drawing covered pages");
 
@@ -299,6 +358,182 @@ describe("VSM page depth cache (phase 5, GPU)", function () {
             // if skips never resume, something really oscillates.
             assert.isTrue(await drainToSkips(view, 3), "sun-settled skips resume");
             ctx.errors.assertNone("sun invalidation");
+        } finally {
+            mrm.setVirtualShadowMaps(false);
+            mrm.viewRenderManager = undefined;
+            vrm.dispose();
+        }
+    });
+
+    /**
+     * Snap-pan per-page dirty redraw (the UE KeepPage semantics): a camera pan across page
+     * boundaries re-anchors the kept pages (world-anchored content, physical slots stay put)
+     * and must redraw ONLY the newly allocated pages. The scene is positioned relative-to-eye
+     * (the live RTE convention) so the caster signature stays camera-independent and the pan
+     * exercises the snap path instead of the caster-signature full redraw.
+     */
+    it("snap pan draws only dirty pages, kept pages keep their pool content", async () => {
+        const ctx = context!;
+        const vrm = new ViewRenderManager(ctx.renderer);
+        vrm.config.antialiasing = "none";
+        vrm.config.toneMappingMode = "none";
+        vrm.config.lensFlare.enabled = false;
+        vrm.config.autoExposure.enabled = false;
+        const mrm = new MapRenderingManager(WIDTH, HEIGHT, undefined);
+        mrm.viewRenderManager = vrm;
+        mrm.antialiasing = "none";
+        mrm.virtualShadowMapOptions = {
+            cvarOverrides: {
+                "r.Shadow.Virtual.MaxPhysicalPages": 64,
+                "r.Shadow.Virtual.Clipmap.FirstLevel": 6,
+                "r.Shadow.Virtual.Clipmap.LastLevel": 16
+            },
+            arrayOptions: {
+                physicalPoolTextureWidth: 8192,
+                pageTableEntriesPerRow: 1,
+                maxPhysicalPages: 64
+            }
+        };
+        const { scene, boxes, sun } = createScene();
+        const camera = new PerspectiveCamera(60, 1, 0.1, 400);
+        camera.updateProjectionMatrix();
+        configureCamera(camera, POSE_STATIC);
+        // Relative-to-eye positioning: matrixWorld translations carry `-camera`, the same
+        // convention buildCasterSignature compensates for, so a camera translation leaves the
+        // caster signature (and the drawn world content) untouched.
+        const anchorBoxes = (): void => {
+            for (let i = 0; i < boxes.length; ++i) {
+                const box = BOXES[i];
+                boxes[i].position.set(
+                    box.center[0] - camera.position.x,
+                    box.center[1] - camera.position.y,
+                    box.center[2] - camera.position.z
+                );
+            }
+            scene.updateMatrixWorld(true);
+        };
+        anchorBoxes();
+        const render = async (): Promise<void> => {
+            mrm.render(ctx.renderer, scene, camera, true);
+            await waitForGpu(ctx.device);
+        };
+        const renderUntilDraw = async (
+            view: VirtualShadowMapView,
+            before: number,
+            maxFrames = 12
+        ): Promise<boolean> => {
+            for (let i = 0; i < maxFrames; ++i) {
+                await render();
+                if (view.pageDepthRenderCount > before) return true;
+            }
+            return false;
+        };
+        /** Renders until the page depth pass has drawn nothing for `wanted` frames. */
+        const drainToQuiet = async (
+            view: VirtualShadowMapView,
+            wanted: number
+        ): Promise<boolean> => {
+            let consecutive = 0;
+            let guard = 0;
+            while (consecutive < wanted && guard < 10) {
+                const drawn = view.pageDepthRenderCount;
+                await render();
+                consecutive = view.pageDepthRenderCount === drawn ? consecutive + 1 : 0;
+                guard++;
+            }
+            return consecutive >= wanted;
+        };
+
+        try {
+            mrm.setVirtualShadowMaps(true);
+            // Warm-up + settle: the initial full drawing and a converged allocation readback.
+            for (let i = 0; i < 4; i++) await render();
+            const view = mrm.getVirtualShadowMapSystem();
+            assert.instanceOf(view, VirtualShadowMapView);
+            assert.isTrue(await drainToQuiet(view, 2), "settled: no draws before the pan");
+            const fullCount = view.lastPageDepthRenderedPages;
+            assert.isAbove(fullCount, 0, "the full drawing covered pages");
+
+            const poolTexture = view.pageDepthPoolTexture;
+            assert.isNotNull(poolTexture);
+            const readBackBefore = await view.readBack();
+            assert.isNotNull(readBackBefore);
+            const mipLevels = readBackBefore!.frame.clipmaps[0].levelCount;
+            const before = Array.from({ length: mipLevels }, (_, mip) =>
+                dumpLevelAllocations(readBackBefore!, mip)
+            );
+
+            // --- pan 8 m (binary-exact; crosses the fine levels' radius snap grid) -------
+            // In this tiny scene the allocated pages live on the coarse levels whose windows
+            // do NOT re-snap for an 8 m move, so the correct outcome is a pure snap skip:
+            // every kept page keeps its rasterized depth and nothing is redrawn. The
+            // new-allocation path itself is pinned by the decidePageDepthDrawing unit tests
+            // and the live pdr-ratio verification; what this test pins is that a snap
+            // crossing never clears or re-rasterizes kept pool pages (the whole-pool clear
+            // is gone - stale content must not reappear under kept pages).
+            const rendersBefore = view.pageDepthRenderCount;
+            const updatesBeforePan = view.updateCount;
+            camera.position.x += 8;
+            camera.position.z += 8;
+            camera.updateMatrixWorld(true);
+            anchorBoxes();
+            for (let i = 0; i < 6; i++) await render();
+            const readBackAfter = await view.readBack();
+            assert.isNotNull(readBackAfter);
+            const after = Array.from({ length: mipLevels }, (_, mip) =>
+                dumpLevelAllocations(readBackAfter!, mip)
+            );
+
+            // Every physical slot allocated both before and after the pan kept its exact
+            // rasterized content: never cleared, never redrawn (world-anchored page panning).
+            let comparedSlots = 0;
+            const slotBefore = new Map<number, IAllocatedPageRecord>();
+            for (const pages of before) {
+                for (const page of pages) {
+                    slotBefore.set(page.poolY * 64 + page.poolX, page);
+                }
+            }
+            for (const pages of after) {
+                for (const page of pages) {
+                    const previous = slotBefore.get(page.poolY * 64 + page.poolX);
+                    if (previous === undefined) continue;
+                    const beforeContent = await readPoolPage(
+                        ctx.renderer,
+                        poolTexture!,
+                        previous.poolX,
+                        previous.poolY
+                    );
+                    const afterContent = await readPoolPage(
+                        ctx.renderer,
+                        poolTexture!,
+                        page.poolX,
+                        page.poolY
+                    );
+                    assert.deepEqual(
+                        afterContent,
+                        beforeContent,
+                        `pool page (${page.poolX},${page.poolY}) kept its depth across the snap`
+                    );
+                    comparedSlots++;
+                }
+            }
+            assert.isAbove(comparedSlots, 0, "kept pool pages were compared");
+
+            // Draw accounting: either nothing needed drawing (pure snap - the observed case)
+            // or the draws covered a strict subset of the pool.
+            const pdrDelta = view.pageDepthRenderCount - rendersBefore;
+            if (pdrDelta > 0) {
+                assert.isBelow(
+                    view.lastPageDepthRenderedPages,
+                    fullCount,
+                    "a snap-pan draw covers the dirty subset, not the whole pool"
+                );
+            }
+            assert.isAtMost(pdrDelta, 3, "a snap pan must not redraw the pool every frame");
+
+            // --- the pool converges back to a quiet state -------------------------------
+            assert.isTrue(await drainToQuiet(view, 2), "post-pan draws stop");
+            ctx.errors.assertNone("snap pan");
         } finally {
             mrm.setVirtualShadowMaps(false);
             mrm.viewRenderManager = undefined;

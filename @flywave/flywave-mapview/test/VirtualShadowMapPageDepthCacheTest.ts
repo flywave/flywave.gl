@@ -18,7 +18,8 @@ import {
     type VsmAllocatedPage,
     allocationCoveredByState,
     buildCasterSignature,
-    canSkipPageDepthRender
+    canSkipPageDepthRender,
+    decidePageDepthDrawing
 } from "../src/composing/vsm/VirtualShadowMapPageDepthCache";
 
 const LEVEL_A = 8200;
@@ -215,5 +216,130 @@ describe("VSM page depth cache predicate", () => {
         // Without the compensation the raw RTE translation is visible (old behaviour).
         const uncompensated = buildCasterSignature(collectShadowCasters(scene, camera));
         assert.notDeepEqual(uncompensated, baseline);
+    });
+});
+
+/**
+ * Table-driven tests for the per-page dirty decision (`decidePageDepthDrawing`): a snap pan
+ * whose page-address offsets compensate the window move re-anchors the kept pages without
+ * redrawing them; only new/moved allocations (or a non-compensated projection change) draw.
+ */
+
+/** Clip-units spanned by one canvas page (mirrors the production constant). */
+const PAGE_CLIP_SHIFT = 1 / 64;
+
+/** A world-anchored matrix panned by (offsetX, offsetY) canvas pages. */
+function pannedMatrix(base: number[], offsetX: number, offsetY: number): number[] {
+    const out = [...base];
+    out[12] = base[12] - offsetX * PAGE_CLIP_SHIFT;
+    out[13] = base[13] - offsetY * PAGE_CLIP_SHIFT;
+    return out;
+}
+
+function makeNextData(
+    overrides: Partial<Record<number, { offsetX: number; offsetY: number; keep: boolean }>> = {}
+): Array<{ flags: number; nextVirtualShadowMapId: number; pageAddressOffset: [number, number] }> {
+    const data: Array<{
+        flags: number;
+        nextVirtualShadowMapId: number;
+        pageAddressOffset: [number, number];
+    }> = [];
+    for (const handle of [LEVEL_A, LEVEL_B]) {
+        const override = overrides[handle];
+        data[handle] = {
+            flags: (override?.keep ?? true) ? 1 : 0,
+            nextVirtualShadowMapId: handle,
+            pageAddressOffset: [override?.offsetX ?? 0, override?.offsetY ?? 0]
+        };
+    }
+    return data;
+}
+
+describe("VSM page depth dirty decision", () => {
+    it("draws only the newly allocated pages when nothing else changed", () => {
+        const withNew: VsmAllocatedPage[] = [...PAGES_A, [70, 55, 2, 0]];
+        const levels = makeLevels({ [LEVEL_A]: { pages: withNew } });
+        const decision = decidePageDepthDrawing(levels, makeState(), makeNextData());
+        assert.isFalse(decision.nothingToDraw);
+        assert.strictEqual(decision.dirtyPageCount, 1);
+        assert.deepEqual(decision.pagesToDraw.get(LEVEL_A), [[70, 55, 2, 0]]);
+        // LEVEL_B is fully covered: no entry at all.
+        assert.isUndefined(decision.pagesToDraw.get(LEVEL_B));
+    });
+
+    it("kept pages survive a compensated snap pan without being redrawn", () => {
+        const panLevels = makeLevels();
+        panLevels[0] = {
+            ...panLevels[0],
+            worldComposedMatrix: pannedMatrix(MATRIX_A, 1, 0)
+        };
+        const state = makeState();
+        const data = makeNextData({ [LEVEL_A]: { offsetX: 1, offsetY: 0, keep: true } });
+        // No new allocations: the whole pan is a pure snap -> zero drawing.
+        const pure = decidePageDepthDrawing(panLevels, state, data);
+        assert.isTrue(pure.nothingToDraw, "pure snap with no new pages skips");
+        assert.strictEqual(pure.dirtyPageCount, 0);
+        // A new page at the leading edge is the only thing drawn.
+        const withNew: VsmAllocatedPage[] = [...PAGES_A, [71, 55, 5, 1]];
+        panLevels[0] = { ...panLevels[0], allocatedPages: withNew };
+        const dirty = decidePageDepthDrawing(panLevels, state, data);
+        assert.isFalse(dirty.nothingToDraw);
+        assert.strictEqual(dirty.dirtyPageCount, 1);
+        assert.deepEqual(dirty.pagesToDraw.get(LEVEL_A), [[71, 55, 5, 1]]);
+    });
+
+    it("full redraw when the matrix change is not a compensated pan", () => {
+        // Panned matrix but zero address offsets: the projection moved without the addresses.
+        const panned = makeLevels();
+        panned[0] = { ...panned[0], worldComposedMatrix: pannedMatrix(MATRIX_A, 1, 0) };
+        const zeroOffsets = decidePageDepthDrawing(panned, makeState(), makeNextData());
+        assert.strictEqual(zeroOffsets.pagesToDraw.get(LEVEL_A), null);
+        assert.strictEqual(zeroOffsets.dirtyPageCount, PAGES_A.length);
+        // Rotation/shear changed: not a pan at all.
+        const sheared = [...MATRIX_A];
+        sheared[4] += 1e-9;
+        const shearedLevels = makeLevels();
+        shearedLevels[0] = { ...shearedLevels[0], worldComposedMatrix: sheared };
+        const shearedDecision = decidePageDepthDrawing(shearedLevels, makeState(), makeNextData());
+        assert.strictEqual(shearedDecision.pagesToDraw.get(LEVEL_A), null);
+        // Z translation beyond the epsilon (Z-range change): never a page pan.
+        const zLifted = [...MATRIX_A];
+        zLifted[14] += 1e-3;
+        const zLevels = makeLevels();
+        zLevels[0] = { ...zLevels[0], worldComposedMatrix: zLifted };
+        const zDecision = decidePageDepthDrawing(zLevels, makeState(), makeNextData());
+        assert.strictEqual(zDecision.pagesToDraw.get(LEVEL_A), null);
+    });
+
+    it("full redraw when address offsets move without a matrix change", () => {
+        const data = makeNextData({ [LEVEL_A]: { offsetX: 2, offsetY: -1, keep: true } });
+        const decision = decidePageDepthDrawing(makeLevels(), makeState(), data);
+        assert.strictEqual(decision.pagesToDraw.get(LEVEL_A), null);
+    });
+
+    it("full redraw when the level's cache entry was not kept", () => {
+        const data = makeNextData({ [LEVEL_A]: { offsetX: 0, offsetY: 0, keep: false } });
+        // The state advance already dropped the level; the decision sees an unknown matrix.
+        const state = makeState();
+        state.composedMatrices.delete(LEVEL_A);
+        state.allocations.delete(LEVEL_A);
+        const decision = decidePageDepthDrawing(makeLevels(), state, data);
+        assert.strictEqual(decision.pagesToDraw.get(LEVEL_A), null);
+        assert.strictEqual(decision.dirtyPageCount, PAGES_A.length);
+    });
+
+    it("freed pages need nothing; a missing snapshot makes every page dirty", () => {
+        const freed: VsmAllocatedPage[] = [PAGES_A[0]];
+        const decision = decidePageDepthDrawing(
+            makeLevels({ [LEVEL_A]: { pages: freed } }),
+            makeState(),
+            makeNextData()
+        );
+        assert.isTrue(decision.nothingToDraw);
+        const unknown = makeState();
+        unknown.allocations.delete(LEVEL_A);
+        const allDirty = decidePageDepthDrawing(makeLevels(), unknown, makeNextData());
+        assert.isFalse(allDirty.nothingToDraw);
+        assert.strictEqual(allDirty.dirtyPageCount, PAGES_A.length);
     });
 });
