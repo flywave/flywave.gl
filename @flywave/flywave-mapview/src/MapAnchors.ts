@@ -80,6 +80,7 @@ export type MapAnchor<T extends THREE.Object3D = THREE.Object3D> = T & {
 export class MapAnchors {
     private readonly m_anchors: MapAnchor[] = [];
     private m_priorities: StylePriority[] = [];
+    private m_version = 0;
 
     /**
      * All currently added [[MapAnchor]]s.
@@ -88,12 +89,18 @@ export class MapAnchors {
         return this.m_anchors;
     }
 
+    /** Monotonic change counter (add/remove/clear); lets the engine prewarm new anchors. */
+    get version(): number {
+        return this.m_version;
+    }
+
     /**
      * Add a [[MapAnchor]].
      * @param mapAnchor [[MapAnchor]] instance to add.
      */
     add(mapAnchor: MapAnchor) {
         this.m_anchors.push(mapAnchor);
+        this.m_version++;
     }
 
     /**
@@ -107,6 +114,7 @@ export class MapAnchors {
         const index = this.m_anchors.findIndex(element => element === mapAnchor);
         if (index > -1) {
             this.m_anchors.splice(index, 1);
+            this.m_version++;
         }
     }
 
@@ -114,7 +122,10 @@ export class MapAnchors {
      * Remove all [[MapAnchor]]s.
      */
     clear() {
-        this.m_anchors.length = 0;
+        if (this.m_anchors.length > 0) {
+            this.m_anchors.length = 0;
+            this.m_version++;
+        }
     }
 
     setPriorities(priorities: StylePriority[]) {

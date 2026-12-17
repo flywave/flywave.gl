@@ -113,12 +113,7 @@ async function placeAnimatedModel(mapView: MapView): Promise<{
         anchorGeo.altitude = terrainHeight !== undefined ? terrainHeight : CONFIG.anchor.altitude;
         const root: MapAnchor<THREE.Object3D> = new THREE.Group();
         root.anchor = anchorGeo;
-        root.lookAt(
-            ellipsoidProjection.projectPoint(
-                anchorGeo,
-                new THREE.Vector3()
-            )
-        );
+        root.lookAt(ellipsoidProjection.projectPoint(anchorGeo, new THREE.Vector3()));
         root.add(instance);
         mapView.mapAnchors.add(root);
         rowRoots.push({ root, geo: anchorGeo });
@@ -285,9 +280,11 @@ async function main(): Promise<void> {
     document.body.appendChild(hud);
     const refreshHud = (): void => {
         const cam = mapView.camera;
-        const sceneFar = (
-            mapView.clipPlanesEvaluator as any
-        ).computeSceneFar(cam, mapView.projection, mapView.elevationProvider);
+        const sceneFar = (mapView.clipPlanesEvaluator as any).computeSceneFar(
+            cam,
+            mapView.projection,
+            mapView.elevationProvider
+        );
         const camGeo = mapView.projection.unprojectPoint(cam.position);
         const csm = (mapView.mapRenderingManager.viewRenderManager as any)?.csmShadowNode;
         const light = csm?.light;

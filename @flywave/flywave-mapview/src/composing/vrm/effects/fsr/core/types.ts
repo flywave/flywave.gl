@@ -42,11 +42,11 @@ export interface UpscalerDeviceLike {
  * purely as an anti-aliasing solution (equivalent to AMD's "Native AA" mode).
  */
 export enum QualityMode {
-    NativeAA = 'native-aa',
-    Quality = 'quality',
-    Balanced = 'balanced',
-    Performance = 'performance',
-    UltraPerformance = 'ultra-performance',
+    NativeAA = "native-aa",
+    Quality = "quality",
+    Balanced = "balanced",
+    Performance = "performance",
+    UltraPerformance = "ultra-performance"
 }
 
 /**
@@ -64,7 +64,7 @@ export enum QualityMode {
  *   apps that consume the {@link TemporalGuides} bundle without upscaling.
  *   No color input, no history, no output texture.
  */
-export type UpscalePath = 'bilinear' | 'spatial' | 'temporal' | 'guides';
+export type UpscalePath = "bilinear" | "spatial" | "temporal" | "guides";
 
 /**
  * What the temporal path's `depth` input holds (docs/engine-contract.md →
@@ -81,7 +81,7 @@ export type UpscalePath = 'bilinear' | 'spatial' | 'temporal' | 'guides';
  *   write the background as `far` or leave it 0. `perspective` and
  *   `reversedDepth` are ignored; `near` / `far` must still be finite.
  */
-export type DepthMode = 'hardware' | 'linear';
+export type DepthMode = "hardware" | "linear";
 
 /**
  * A sub-pixel jitter offset in render pixels, each axis in `[-0.5, 0.5]`.
@@ -116,7 +116,7 @@ export enum DebugView {
     /** Shading-change factor (white = history aged because shading changed). */
     ShadingChange = 7,
     /** Reactive mask (white = pixel flagged reactive, favouring the current frame). */
-    Reactivity = 8,
+    Reactivity = 8
 }
 
 /**

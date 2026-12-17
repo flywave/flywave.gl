@@ -16,7 +16,7 @@ interface GpuTimerSlot {
     frame: number;
     sequence: number;
     epoch: number;
-    state: 'idle' | 'encoding' | 'pending';
+    state: "idle" | "encoding" | "pending";
     pending: Promise<void> | null;
 }
 
@@ -25,7 +25,7 @@ interface GpuTimerSlot {
  * hands back an *invalid* object in the meantime, so the timer cannot attach
  * any timestamp work until its error scopes have resolved clean.
  */
-type GpuTimerStatus = 'unsupported' | 'pending' | 'ready' | 'failed';
+type GpuTimerStatus = "unsupported" | "pending" | "ready" | "failed";
 
 /**
  * Lightweight multi-slot GPU profiler built on WebGPU timestamp queries.
@@ -67,20 +67,20 @@ export class GpuTimer {
 
     constructor(device: GPUDevice) {
         this._device = device;
-        if (!device.features.has('timestamp-query')) {
-            this._status = 'unsupported';
+        if (!device.features.has("timestamp-query")) {
+            this._status = "unsupported";
             this.ready = Promise.resolve();
             return;
         }
-        this._status = 'pending';
+        this._status = "pending";
 
         //* Scoped Allocation
         // A failed createQuerySet (e.g. OOM on a shared GPU) returns an invalid
         // object; encoding timestampWrites/resolveQuerySet against it would
         // invalidate the caller's whole command buffer — black output. Capture
         // the errors here so they can only ever disable the timer.
-        device.pushErrorScope('out-of-memory');
-        device.pushErrorScope('validation');
+        device.pushErrorScope("out-of-memory");
+        device.pushErrorScope("validation");
         let thrown: unknown = null;
         try {
             const count = GpuTimer.MAX_PASSES * 2;
@@ -88,26 +88,26 @@ export class GpuTimer {
                 this._slots.push({
                     querySet: device.createQuerySet({
                         label: `upscale-timer-${index}`,
-                        type: 'timestamp',
-                        count,
+                        type: "timestamp",
+                        count
                     }),
                     resolveBuffer: device.createBuffer({
                         label: `upscale-timer-resolve-${index}`,
                         size: count * 8,
-                        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC,
+                        usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC
                     }),
                     readBuffer: device.createBuffer({
                         label: `upscale-timer-read-${index}`,
                         size: count * 8,
-                        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ,
+                        usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ
                     }),
                     labels: [],
                     frameTag: -1,
                     frame: -1,
                     sequence: -1,
                     epoch: 0,
-                    state: 'idle',
-                    pending: null,
+                    state: "idle",
+                    pending: null
                 });
             }
         } catch (error) {
@@ -120,10 +120,10 @@ export class GpuTimer {
         this.ready = Promise.all([validation, outOfMemory]).then(
             ([validationError, oomError]) => {
                 const error = thrown ?? validationError ?? oomError;
-                if (error) this._fail('allocation failed', error);
-                else if (this._status === 'pending') this._status = 'ready';
+                if (error) this._fail("allocation failed", error);
+                else if (this._status === "pending") this._status = "ready";
             },
-            (error: unknown) => this._fail('allocation error scope rejected', error),
+            (error: unknown) => this._fail("allocation error scope rejected", error)
         );
     }
 
@@ -133,7 +133,7 @@ export class GpuTimer {
      * is being confirmed — timings simply start once it is.
      */
     get enabled(): boolean {
-        return this._status === 'pending' || this._status === 'ready';
+        return this._status === "pending" || this._status === "ready";
     }
 
     /** Makes the next sample use an explicit deterministic frame tag. */
@@ -162,12 +162,12 @@ export class GpuTimer {
             return;
         }
         // Allocation not yet confirmed valid: attach nothing this frame.
-        if (this._status !== 'ready') return;
+        if (this._status !== "ready") return;
 
-        const slot = this._slots.find((candidate) => candidate.state === 'idle');
+        const slot = this._slots.find(candidate => candidate.state === "idle");
         if (!slot) {
             if (this._authoritative)
-                throw new Error('No fresh GPU timestamp readback slot is available.');
+                throw new Error("No fresh GPU timestamp readback slot is available.");
             return;
         }
 
@@ -176,7 +176,7 @@ export class GpuTimer {
         slot.frame = frame ?? this._sequence;
         slot.sequence = this._sequence++;
         slot.epoch = this._epoch;
-        slot.state = 'encoding';
+        slot.state = "encoding";
         this._nextFrameTag = null;
         this._active = slot;
     }
@@ -190,7 +190,7 @@ export class GpuTimer {
         const slot = this._active;
         if (!slot) return undefined;
         if (slot.labels.length >= GpuTimer.MAX_PASSES) {
-            if (this._authoritative) throw new Error('GPU timer pass capacity exceeded.');
+            if (this._authoritative) throw new Error("GPU timer pass capacity exceeded.");
             return undefined;
         }
         const index = slot.labels.length;
@@ -198,14 +198,14 @@ export class GpuTimer {
         return {
             querySet: slot.querySet,
             beginningOfPassWriteIndex: index * 2,
-            endOfPassWriteIndex: index * 2 + 1,
+            endOfPassWriteIndex: index * 2 + 1
         };
     }
 
     /** Encodes query resolution; call after all passes, before submit. */
     resolve(encoder: GPUCommandEncoder): void {
         const slot = this._active;
-        if (!slot || slot.labels.length === 0 || this._status !== 'ready') return;
+        if (!slot || slot.labels.length === 0 || this._status !== "ready") return;
         const count = slot.labels.length * 2;
         encoder.resolveQuerySet(slot.querySet, 0, count, slot.resolveBuffer, 0);
         encoder.copyBufferToBuffer(slot.resolveBuffer, 0, slot.readBuffer, 0, count * 8);
@@ -222,8 +222,9 @@ export class GpuTimer {
         this._active = null;
         if (!slot) return;
         if (slot.labels.length === 0) {
-            slot.state = 'idle';
-            if (this._authoritative) throw new Error('Authoritative GPU frame contained no timed passes.');
+            slot.state = "idle";
+            if (this._authoritative)
+                throw new Error("Authoritative GPU frame contained no timed passes.");
             return;
         }
 
@@ -234,14 +235,14 @@ export class GpuTimer {
         const epoch = slot.epoch;
         const authoritative = this._authoritative;
         const byteLength = labels.length * 2 * 8;
-        slot.state = 'pending';
+        slot.state = "pending";
         slot.pending = slot.readBuffer
             .mapAsync(GPUMapMode.READ, 0, byteLength)
             .then(() => {
                 const values = new BigUint64Array(slot.readBuffer.getMappedRange(0, byteLength));
                 const passes = labels.map((label, index) => ({
                     label,
-                    milliseconds: Number(values[index * 2 + 1] - values[index * 2]) / 1e6,
+                    milliseconds: Number(values[index * 2 + 1] - values[index * 2]) / 1e6
                 }));
                 slot.readBuffer.unmap();
                 if (epoch !== this._epoch || this._disposed) return;
@@ -258,14 +259,16 @@ export class GpuTimer {
                     this._authoritativeError =
                         error instanceof Error
                             ? error
-                            : new Error(`Authoritative GPU timestamp readback failed: ${String(error)}`);
+                            : new Error(
+                                  `Authoritative GPU timestamp readback failed: ${String(error)}`
+                              );
                 // A readback that fails once (lost/invalid buffer) will keep
                 // failing — stop attaching timestamp work rather than retry.
-                this._fail('readback failed', error);
+                this._fail("readback failed", error);
             })
             .finally(() => {
                 slot.pending = null;
-                slot.state = 'idle';
+                slot.state = "idle";
             });
     }
 
@@ -277,9 +280,10 @@ export class GpuTimer {
             if (this._authoritative) throw this._unavailableError();
             return;
         }
-        while (!this._slots.some((slot) => slot.state === 'idle')) {
-            const pending = this._slots.flatMap((slot) => (slot.pending ? [slot.pending] : []));
-            if (pending.length === 0) throw new Error('GPU timer slots are unavailable without readbacks.');
+        while (!this._slots.some(slot => slot.state === "idle")) {
+            const pending = this._slots.flatMap(slot => (slot.pending ? [slot.pending] : []));
+            if (pending.length === 0)
+                throw new Error("GPU timer slots are unavailable without readbacks.");
             await Promise.race(pending);
             this._throwAuthoritativeError();
         }
@@ -293,8 +297,8 @@ export class GpuTimer {
             return;
         }
         await this._device.queue.onSubmittedWorkDone();
-        while (this._slots.some((slot) => slot.pending)) {
-            const pending = this._slots.flatMap((slot) => (slot.pending ? [slot.pending] : []));
+        while (this._slots.some(slot => slot.pending)) {
+            const pending = this._slots.flatMap(slot => (slot.pending ? [slot.pending] : []));
             await Promise.all(pending);
         }
         this._throwAuthoritativeError();
@@ -318,7 +322,7 @@ export class GpuTimer {
         this._latestCompletedSequence = -1;
         this._authoritativeError = null;
         for (const slot of this._slots) {
-            if (slot.state === 'encoding') slot.state = 'idle';
+            if (slot.state === "encoding") slot.state = "idle";
             slot.labels = [];
         }
     }
@@ -334,8 +338,8 @@ export class GpuTimer {
 
     private _collect(
         frame: number,
-        passes: GpuTimerFrameSample['passes'],
-        completesFrame: boolean,
+        passes: GpuTimerFrameSample["passes"],
+        completesFrame: boolean
     ): void {
         // Merge only within one frame. A split frame's submits have disjoint
         // pass sets, so replacing per submit would drop the early stage; but
@@ -352,14 +356,14 @@ export class GpuTimer {
         const cause = this._authoritativeError;
         this._authoritativeError = null;
         // Vendored adaptation: Error cause option predates the repo's TS lib target.
-        throw Object.assign(new Error('Authoritative GPU timestamp readback failed.'), { cause });
+        throw Object.assign(new Error("Authoritative GPU timestamp readback failed."), { cause });
     }
 
     private _unavailableError(): Error {
         return new Error(
-            this._status === 'failed'
-                ? 'Authoritative benchmark timing is unavailable: GPU timer resources failed.'
-                : 'Authoritative benchmark timing requires timestamp-query support.',
+            this._status === "failed"
+                ? "Authoritative benchmark timing is unavailable: GPU timer resources failed."
+                : "Authoritative benchmark timing requires timestamp-query support."
         );
     }
 
@@ -368,16 +372,16 @@ export class GpuTimer {
      * no further timestamp work, and frees the (possibly invalid) resources.
      */
     private _fail(reason: string, error: unknown): void {
-        if (this._status === 'failed' || this._disposed) return;
-        this._status = 'failed';
+        if (this._status === "failed" || this._disposed) return;
+        this._status = "failed";
         this._active = null;
         const detail =
-            error && typeof (error as { message?: unknown }).message === 'string'
+            error && typeof (error as { message?: unknown }).message === "string"
                 ? (error as { message: string }).message.trim()
                 : String(error);
         console.warn(
             `@pmndrs/upscaler: GPU timing disabled — timestamp ${reason} (${detail}). ` +
-                'Rendering is unaffected; gpuTimings will no longer update.',
+                "Rendering is unaffected; gpuTimings will no longer update."
         );
         if (this._authoritative && !this._authoritativeError)
             this._authoritativeError = new Error(`GPU timer ${reason}: ${detail}`);

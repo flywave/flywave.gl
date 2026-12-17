@@ -37,11 +37,7 @@ import { getTransmittanceToSun } from "./common";
 import { getIndirectLuminance } from "./runtime";
 import { cameraFar, inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { TempNode } from "../tsl/node";
-import {
-    depthToViewZ,
-    scenePassLoad,
-    screenToPositionView
-} from "../tsl/transformations";
+import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
 
 /**
  * Fixed instance capacity — UE caps the per-tile list at

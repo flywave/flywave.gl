@@ -15,7 +15,13 @@ import {
 } from "@flywave/flywave.gl";
 import * as THREE from "three/webgpu";
 
-import { applyPanelStyle, checkIonToken, createExampleGui, createExampleMap, logExampleInfo } from "../common";
+import {
+    applyPanelStyle,
+    checkIonToken,
+    createExampleGui,
+    createExampleMap,
+    logExampleInfo
+} from "../common";
 
 /**
  * Free global DEM (AWS Open Data Terrain Tiles, no token, CORS enabled) used
@@ -207,9 +213,7 @@ async function main(): Promise<void> {
 
     /** Re-render the measurement panel from the bookkeeping map. */
     function updatePanel(): void {
-        const rows = [...measurements.entries()].map(
-            ([id, text]) => `#${id}: ${text}`
-        );
+        const rows = [...measurements.entries()].map(([id, text]) => `#${id}: ${text}`);
         panel.innerHTML =
             "<b>Measurements</b><br>" +
             (rows.length > 0 ? rows.join("<br>") : "draw a line or polygon") +

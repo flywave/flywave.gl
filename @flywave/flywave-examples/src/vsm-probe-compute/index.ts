@@ -16,12 +16,7 @@
 
 import { WebGPURenderer } from "three/webgpu";
 
-import {
-    runBytePackCalibration,
-    runProbeA,
-    PROBE_HEIGHT,
-    PROBE_WIDTH
-} from "./probeA";
+import { runBytePackCalibration, runProbeA, PROBE_HEIGHT, PROBE_WIDTH } from "./probeA";
 import { runAtomicChainProbe, runRawAtomicControls } from "./probeAtomic";
 import { collectDeviceCapabilities, runProbeB } from "./probeB";
 import { runProbeC } from "./probeC";

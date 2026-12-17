@@ -5,12 +5,7 @@
  * the VRM chain), which is the integration the upstream demo does not cover.
  */
 
-import {
-    GeoCoordinates,
-    MapView,
-    MapViewEventNames,
-    type MapAnchor
-} from "@flywave/flywave.gl";
+import { GeoCoordinates, MapView, MapViewEventNames, type MapAnchor } from "@flywave/flywave.gl";
 
 import * as THREE from "three/webgpu";
 
@@ -94,9 +89,7 @@ function updateReadout(): void {
         return;
     }
     const share =
-        ((core.renderWidth * core.renderHeight) /
-            (core.displayWidth * core.displayHeight)) *
-        100;
+        ((core.renderWidth * core.renderHeight) / (core.displayWidth * core.displayHeight)) * 100;
     const dynamic = manager.fsr.dynamicResolution.enabled;
     const scale = vrm.dynamicResolutionFraction;
     const how = dynamic
@@ -116,7 +109,9 @@ function updateReadout(): void {
 async function main(): Promise<void> {
     const canvas = getMapCanvas();
 
-    const { mapView: view } = await (await import("../common")).createExampleMap(canvas, {
+    const { mapView: view } = await (
+        await import("../common")
+    ).createExampleMap(canvas, {
         // Deliberately MINIMAL theme, no `extends`: streaming tilezen terrain
         // would bury the yard (local DEM ≈ 500 m) and its collision raycasts
         // shove the camera kilometres away (verified 14 km drift). With no data

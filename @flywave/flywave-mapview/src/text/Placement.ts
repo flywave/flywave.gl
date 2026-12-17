@@ -1013,7 +1013,11 @@ export function isPathLabelTooSmall(
         }
         anyPointVisible = true;
         const last = outScreenPoints[outScreenPoints.length - 1];
-        if (last === undefined || last.x !== tmpScreenPosition.x || last.y !== tmpScreenPosition.y) {
+        if (
+            last === undefined ||
+            last.x !== tmpScreenPosition.x ||
+            last.y !== tmpScreenPosition.y
+        ) {
             outScreenPoints.push(tmpScreenPosition.clone());
         }
         return true;

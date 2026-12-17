@@ -587,7 +587,7 @@ export class TextGeometry {
             const newArray = new Float32Array(count * itemSize);
             newArray.set(old.array.subarray(0, Math.min(old.array.length, newArray.length)));
             const newAttr = new THREE.BufferAttribute(newArray, itemSize);
-            
+
             return newAttr;
         };
 

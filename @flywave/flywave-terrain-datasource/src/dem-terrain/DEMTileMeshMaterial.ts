@@ -27,7 +27,6 @@ import {
 import * as THREE from "three/webgpu";
 import { MeshStandardNodeMaterial } from "three/webgpu";
 
-
 function dummyTex(): THREE.DataTexture {
     const t = new THREE.DataTexture(
         new Uint8Array([255, 255, 255, 255]),

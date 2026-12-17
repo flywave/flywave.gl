@@ -1217,7 +1217,10 @@ export class VisibleTileSet {
      * visible this frame are not waited for, so off-screen siblings never
      * block refinement.
      */
-    private populateRenderedTilesExclusive(renderListEntry: DataSourceTileList, frameNumber: number) {
+    private populateRenderedTilesExclusive(
+        renderListEntry: DataSourceTileList,
+        frameNumber: number
+    ) {
         const {
             dataSource,
             visibleTiles,

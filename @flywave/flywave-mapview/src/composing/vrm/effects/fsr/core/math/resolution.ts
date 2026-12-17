@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { QualityMode } from '../types';
+import { QualityMode } from "../types";
 
 /**
  * Per-axis scaling ratios for each quality preset, matching the official
@@ -11,7 +11,7 @@ export const QUALITY_MODE_RATIOS: Record<QualityMode, number> = {
     [QualityMode.Quality]: 1.5,
     [QualityMode.Balanced]: 1.7,
     [QualityMode.Performance]: 2.0,
-    [QualityMode.UltraPerformance]: 3.0,
+    [QualityMode.UltraPerformance]: 3.0
 };
 
 /**
@@ -28,11 +28,11 @@ export const QUALITY_MODE_RATIOS: Record<QualityMode, number> = {
 export function getRenderResolution(
     displayWidth: number,
     displayHeight: number,
-    ratio: number,
+    ratio: number
 ): { width: number; height: number } {
     return {
         width: Math.max(1, Math.floor(displayWidth / ratio)),
-        height: Math.max(1, Math.floor(displayHeight / ratio)),
+        height: Math.max(1, Math.floor(displayHeight / ratio))
     };
 }
 
@@ -54,12 +54,12 @@ export function getRenderResolution(
 export function getPassRenderResolution(
     displayWidth: number,
     displayHeight: number,
-    ratio: number,
+    ratio: number
 ): { width: number; height: number } {
     const scale = 1 / ratio;
     return {
         width: Math.max(1, Math.floor(displayWidth * scale)),
-        height: Math.max(1, Math.floor(displayHeight * scale)),
+        height: Math.max(1, Math.floor(displayHeight * scale))
     };
 }
 

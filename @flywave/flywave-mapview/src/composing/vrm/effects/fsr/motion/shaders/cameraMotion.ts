@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { MotionFlag } from '../flags';
+import { MotionFlag } from "../flags";
 
 /**
  * Camera motion from depth (EXPERIMENTAL, motion lab).

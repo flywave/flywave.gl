@@ -210,7 +210,12 @@ function largeThreeLevelManifest(): HlodManifest {
     const levelSize = (index: number) => tileSize * 2 ** index;
     for (let rootX = 0; rootX < rootCells; rootX++) {
         for (let rootY = 0; rootY < rootCells; rootY++) {
-            const addTile = (levelIndex: number, cellX: number, cellY: number, parent: string | null) => {
+            const addTile = (
+                levelIndex: number,
+                cellX: number,
+                cellY: number,
+                parent: string | null
+            ) => {
                 const id = `${levelId(levelIndex)}-${cellX}-${cellY}`;
                 const size = levelSize(levelIndex);
                 tiles.push({
@@ -223,7 +228,9 @@ function largeThreeLevelManifest(): HlodManifest {
                         min: [-size / 2, -size / 2, 0],
                         max: [size / 2, size / 2, 20]
                     },
-                    asset: `veg-l${levelIndex}/veg-l${levelIndex}-${cellX}-${cellY}.${levelIndex === 2 ? "nanite" : "glb"}`,
+                    asset: `veg-l${levelIndex}/veg-l${levelIndex}-${cellX}-${cellY}.${
+                        levelIndex === 2 ? "nanite" : "glb"
+                    }`,
                     type: levelIndex === 2 ? "nanite" : "glb"
                 });
                 return id;

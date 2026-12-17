@@ -130,8 +130,11 @@ export class SkyEnvironmentNode extends TempNode {
         // scene, NaN atmosphere context after a sunTime change). PMREMNode
         // always passes an explicit uv to the inner sample, so the matrix
         // branch is dead code for this node: switch it off.
-        const innerTexture = (this.pmremNode as unknown as { _texture?: { setUpdateMatrix?: (value: boolean) => void } })
-            ._texture;
+        const innerTexture = (
+            this.pmremNode as unknown as {
+                _texture?: { setUpdateMatrix?: (value: boolean) => void };
+            }
+        )._texture;
         if (innerTexture && typeof innerTexture.setUpdateMatrix === "function") {
             innerTexture.setUpdateMatrix(false);
         }

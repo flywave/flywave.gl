@@ -184,9 +184,7 @@ async function boot(): Promise<void> {
         hud.textContent = [
             `state=${handle.readyState}`,
             `gpuErrors=${gpuErrors.length}`,
-            ...results.map(
-                item => `${item.pass ? "PASS" : "FAIL"} ${item.name}\n  ${item.detail}`
-            )
+            ...results.map(item => `${item.pass ? "PASS" : "FAIL"} ${item.name}\n  ${item.detail}`)
         ].join("\n");
         return results;
     };

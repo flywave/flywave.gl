@@ -91,10 +91,7 @@ export type {
 } from "./composing/vrm/effects/fsr/three/UpscalePass";
 export { Upscaler } from "./composing/vrm/effects/fsr/three/Upscaler";
 export type { UpscalerOptions } from "./composing/vrm/effects/fsr/three/Upscaler";
-export {
-    DebugView,
-    QualityMode
-} from "./composing/vrm/effects/fsr/three/types";
+export { DebugView, QualityMode } from "./composing/vrm/effects/fsr/three/types";
 export type {
     DispatchInputs,
     GuideDispatchInputs,

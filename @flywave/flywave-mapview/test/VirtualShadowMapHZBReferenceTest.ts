@@ -63,11 +63,7 @@ describe("VSM HZB reference (phase 6)", () => {
         const seen = new Set<string>();
         for (let id = 0; id < 256; ++id) {
             const unrolled = initialTilePositionUnrolledCpu(id);
-            assert.deepEqual(
-                unrolled,
-                initialTilePixelPositionForReduction2x2(4, id),
-                `id ${id}`
-            );
+            assert.deepEqual(unrolled, initialTilePixelPositionForReduction2x2(4, id), `id ${id}`);
             seen.add(`${unrolled.x},${unrolled.y}`);
         }
         assert.equal(seen.size, 256, "the unrolled form must remain a bijection");

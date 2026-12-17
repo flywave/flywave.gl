@@ -159,10 +159,14 @@ function updateHud(hud: Hud, mapView: MapView, terrain: DEMTerrainSource): void 
     hud.line.textContent = [
         `camera   zoom ${mapView.zoomLevel.toFixed(2)}  tilt ${mapView.tilt.toFixed(0)}°` +
             `  distance ${Math.round(mapView.targetDistance)}m`,
-        `target   lat ${mapView.target.latitude.toFixed(3)}  lng ${mapView.target.longitude.toFixed(3)}`,
+        `target   lat ${mapView.target.latitude.toFixed(3)}  lng ${mapView.target.longitude.toFixed(
+            3
+        )}`,
         ``,
         `CAP 1  terrain subdivision  DEM(${DEM_SOURCE}) maxzoom = ${demMaxZoom}  (shouldSubdivide gate)`,
-        `CAP 2  imagery provider     maxLevel   = ${provider?.maxLevel ?? "-"}  (WebImageryTileProvider)`,
+        `CAP 2  imagery provider     maxLevel   = ${
+            provider?.maxLevel ?? "-"
+        }  (WebImageryTileProvider)`,
         ``,
         `terrain  ${tiles.length} tile(s), rendered levels ${minLevel}..${maxLevel}`,
         `requests ${imageryLabel}  max z=${imagery.max} (${imagery.count})` +
@@ -238,9 +242,7 @@ async function main(): Promise<void> {
         new ArcGISTileProvider({
             minDataLevel: 0,
             maxDataLevel: IMAGERY_MAX_LEVEL,
-            ...(IMAGERY_SOURCE === "arcgis"
-                ? {}
-                : { tileUrlTemplate: IMAGERY_URL_TEMPLATE })
+            ...(IMAGERY_SOURCE === "arcgis" ? {} : { tileUrlTemplate: IMAGERY_URL_TEMPLATE })
         }),
         { imageryLevelOffset: IMAGERY_OFFSET }
     );
@@ -266,7 +268,11 @@ async function main(): Promise<void> {
         mapView,
         terrain,
         provider: terrain.getWebTileDataSources()[0],
-        config: { demMaxZoom: DEM_DECLARE_MAX, imageryMaxLevel: IMAGERY_MAX_LEVEL, imageryOffset: IMAGERY_OFFSET }
+        config: {
+            demMaxZoom: DEM_DECLARE_MAX,
+            imageryMaxLevel: IMAGERY_MAX_LEVEL,
+            imageryOffset: IMAGERY_OFFSET
+        }
     };
 
     logger.info(

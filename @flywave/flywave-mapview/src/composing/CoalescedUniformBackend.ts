@@ -136,7 +136,10 @@ interface CoalesceBackendSurface {
             cacheKey: string | undefined,
             version: number
         ): void;
-        createBindGroup(bindGroup: ManagedBindGroup, layout: GpuBindGroupLayoutSurface): GpuBindGroupSurface;
+        createBindGroup(
+            bindGroup: ManagedBindGroup,
+            layout: GpuBindGroupLayoutSurface
+        ): GpuBindGroupSurface;
         createBindingsLayout(bindGroup: ManagedBindGroup): GpuBindGroupLayoutSurface;
     };
     get(target: object): BackendTargetState;
@@ -430,10 +433,12 @@ export function installCoalescedUniformUploads(
         // rebuild can never strand their uniforms on a stale buffer.
         const uniforms = bindGroup.bindings.filter(isUniformBufferBinding);
         const managed = uniforms.length === bindGroup.bindings.length;
-        const slotable = managed && uniforms.every((binding) => {
-            const byteLength = binding.buffer.byteLength;
-            return byteLength > 0 && byteLength <= MAX_BINDING_BYTES;
-        });
+        const slotable =
+            managed &&
+            uniforms.every(binding => {
+                const byteLength = binding.buffer.byteLength;
+                return byteLength > 0 && byteLength <= MAX_BINDING_BYTES;
+            });
         if (!managed || !slotable) {
             return origBindingUtilsCreate.call(this, bindGroup, bindings, cacheKey, version);
         }
@@ -443,12 +448,14 @@ export function installCoalescedUniformUploads(
         // hits three reuses the cached group and never calls createBindGroup.
         const realCreate = backend.device.createBindGroup.bind(backend.device);
         let captured: GpuBindGroupDescriptor | undefined;
-        backend.device.createBindGroup = (descriptor: GpuBindGroupDescriptor): GpuBindGroupSurface => {
+        backend.device.createBindGroup = (
+            descriptor: GpuBindGroupDescriptor
+        ): GpuBindGroupSurface => {
             // Snapshot immediately: three reuses a module-level descriptor
             // object and resets it right after creation.
             captured = {
                 layout: descriptor.layout,
-                entries: descriptor.entries.map((entry) => ({
+                entries: descriptor.entries.map(entry => ({
                     binding: entry.binding,
                     resource: {
                         buffer: entry.resource.buffer,

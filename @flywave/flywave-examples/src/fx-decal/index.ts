@@ -24,14 +24,15 @@
  * convention as the nanite page; scripts/nanite-gpu-tests.mjs drives it by URL).
  */
 
-import {
-    ArcGISTileProvider,
-    type IDecalDef,
-    type MapView,
-    type Theme
-} from "@flywave/flywave.gl";
+import { ArcGISTileProvider, type IDecalDef, type MapView, type Theme } from "@flywave/flywave.gl";
 
-import { applyPanelStyle, createExampleGui, createExampleMap, demoTerrain, logExampleInfo } from "../common";
+import {
+    applyPanelStyle,
+    createExampleGui,
+    createExampleMap,
+    demoTerrain,
+    logExampleInfo
+} from "../common";
 import {
     addScene,
     applyView,
@@ -260,7 +261,12 @@ async function main(): Promise<void> {
             out.__naniteTestResults = { done: false };
             try {
                 const { decalKernelCases } = await import("./decal-kernel-tests");
-                const results: Array<{ name: string; passed: boolean; skipped: boolean; detail: string }> = [];
+                const results: Array<{
+                    name: string;
+                    passed: boolean;
+                    skipped: boolean;
+                    detail: string;
+                }> = [];
                 for (const testCase of decalKernelCases) {
                     const outcome = await testCase.run({
                         pipelines: [],
@@ -270,14 +276,29 @@ async function main(): Promise<void> {
                         camera: mapView.camera
                     });
                     if (outcome === null) {
-                        results.push({ name: testCase.name, passed: true, skipped: false, detail: "" });
+                        results.push({
+                            name: testCase.name,
+                            passed: true,
+                            skipped: false,
+                            detail: ""
+                        });
                         console.info(`[fx-decal] PASS — ${testCase.name}`);
                     } else if (outcome === SKIPPED) {
-                        results.push({ name: testCase.name, passed: false, skipped: true, detail: "" });
+                        results.push({
+                            name: testCase.name,
+                            passed: false,
+                            skipped: true,
+                            detail: ""
+                        });
                         console.info(`[fx-decal] SKIP — ${testCase.name}`);
                     } else {
                         const detail = typeof outcome === "string" ? outcome : String(outcome);
-                        results.push({ name: testCase.name, passed: false, skipped: false, detail });
+                        results.push({
+                            name: testCase.name,
+                            passed: false,
+                            skipped: false,
+                            detail
+                        });
                         console.error(`[fx-decal] FAIL ${detail} — ${testCase.name}`);
                     }
                 }
@@ -294,7 +315,9 @@ async function main(): Promise<void> {
                     passed: 0,
                     failed: 1,
                     skipped: 0,
-                    results: [{ name: "harness", passed: false, skipped: false, detail: String(error) }]
+                    results: [
+                        { name: "harness", passed: false, skipped: false, detail: String(error) }
+                    ]
                 };
             }
         })();

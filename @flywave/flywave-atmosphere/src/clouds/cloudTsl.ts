@@ -1340,7 +1340,11 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                             position,
                                             sunMarchResult.y,
                                             u.maxShadowFilterRadius.mul(
-                                                remapClamped(dot(u.sunDirection, n), float(0.1), float(0))
+                                                remapClamped(
+                                                    dot(u.sunDirection, n),
+                                                    float(0.1),
+                                                    float(0)
+                                                )
                                             ),
                                             jitter
                                         ).toVar();
@@ -1353,7 +1357,7 @@ export const createMarchClouds = (u: CloudUniforms): any => {
                                 opticalDepth.assign(
                                     sampleShadowOpticalDepth(position, float(0), float(0), jitter)
                                 );
-                            });;
+                            });
 
                             let radiance = sunIrradiance.mul(
                                 approximateMultipleScattering(opticalDepth, cosTheta, u)

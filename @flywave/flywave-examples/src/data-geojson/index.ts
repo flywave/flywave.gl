@@ -258,7 +258,8 @@ async function main(): Promise<void> {
     // AA comparison: none / smaa / taa side by side for line-rendering QA.
     const aaState = { antialiasing: "taa" as "none" | "smaa" | "taa" };
     const aaFolder = gui.addFolder("Antialiasing");
-    aaFolder.add(aaState, "antialiasing", ["none", "smaa", "taa"])
+    aaFolder
+        .add(aaState, "antialiasing", ["none", "smaa", "taa"])
         .name("mode")
         .onChange(() => {
             mapView.patchTheme({ postEffects: { antialiasing: aaState.antialiasing } });

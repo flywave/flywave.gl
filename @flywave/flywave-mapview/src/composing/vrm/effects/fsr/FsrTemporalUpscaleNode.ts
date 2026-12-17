@@ -122,10 +122,7 @@ export function classifyFsrResolutionChange(
     ) {
         return "display";
     }
-    if (
-        previous.renderWidth !== next.renderWidth ||
-        previous.renderHeight !== next.renderHeight
-    ) {
+    if (previous.renderWidth !== next.renderWidth || previous.renderHeight !== next.renderHeight) {
         return "render";
     }
     return "none";
@@ -171,6 +168,26 @@ export class FsrTemporalUpscaleNode extends TempNode {
      * when the color input is the scene pass itself.
      */
     public preColorNode: { updateBefore(frame?: unknown): void } | null = null;
+
+    /**
+     * Optional reactive mask, forwarded verbatim to the core's dispatch (see
+     * `core/types.ts`: render resolution, r channel 0..1, white = favour the
+     * current frame). When null the core binds its inert 1×1 zero dummy —
+     * the pre-existing behaviour. Caller-authored CPU textures are uploaded
+     * with `renderer.initTexture` on first use, so they need not have been
+     * rendered into the scene first.
+     */
+    public reactiveTexture: THREE.Texture | null = null;
+
+    /**
+     * Optional opaque-only color for the core's auto-generated reactive mask
+     * (the `generateReactive` pass diffs it against the final color). Same
+     * upload handling as {@link reactiveTexture}.
+     */
+    public reactiveOpaqueColorTexture: THREE.Texture | null = null;
+
+    /** Textures already handed to `renderer.initTexture` (idempotence guard). */
+    private readonly uploadedTextures = new WeakSet<THREE.Texture>();
 
     constructor(colorNode: any, depthNode: any, velocityNode: any, camera: any) {
         super("vec4");
@@ -249,8 +266,28 @@ export class FsrTemporalUpscaleNode extends TempNode {
         const dt = this.lastTime > 0 ? Math.min((now - this.lastTime) / 1000, 0.1) : 1 / 60;
         this.lastTime = now;
 
+        // Caller-authored masks are plain CPU textures: they must exist on the
+        // GPU before the core resolves them (`getGPUTexture` throws otherwise).
+        for (const mask of [this.reactiveTexture, this.reactiveOpaqueColorTexture]) {
+            if (mask != null && this.rendererRef != null && !this.uploadedTextures.has(mask)) {
+                this.rendererRef.initTexture(mask);
+                this.uploadedTextures.add(mask);
+            }
+        }
         try {
-            this.upscaler.dispatch({ color, depth, velocity, deltaTime: dt }, this.camera);
+            this.upscaler.dispatch(
+                {
+                    color,
+                    depth,
+                    velocity,
+                    deltaTime: dt,
+                    ...(this.reactiveTexture != null ? { reactive: this.reactiveTexture } : {}),
+                    ...(this.reactiveOpaqueColorTexture != null
+                        ? { reactiveOpaqueColor: this.reactiveOpaqueColorTexture }
+                        : {})
+                },
+                this.camera
+            );
         } catch (e) {
             console.error("[FSR] dispatch failed:", e);
             throw e;
@@ -356,10 +393,7 @@ export class FsrTemporalUpscaleNode extends TempNode {
         // and the reconstruction keeps sliding through the phases (measured on
         // the rail page: 32 phases/24 frames left ~40% more >8-level flicker
         // than the same ratio with 18 phases and a full cycle).
-        this.upscaler!.settings.maxAccumulation = Math.max(
-            24,
-            this.upscaler!.jitterPhaseCount
-        );
+        this.upscaler!.settings.maxAccumulation = Math.max(24, this.upscaler!.jitterPhaseCount);
         // configure() destroyed the texture the graph samples — hand it the new one.
         if (this.textureNode) this.textureNode.value = this.upscaler!.outputTexture;
     }
@@ -369,8 +403,10 @@ export class FsrTemporalUpscaleNode extends TempNode {
         const ratioChanged = config.ratio !== undefined && config.ratio !== this.config.ratio;
         if (config.ratio !== undefined) this.config.ratio = config.ratio;
         if (config.sharpness !== undefined) this.config.sharpness = config.sharpness;
-        if (config.jitterPhaseRatio !== undefined) this.config.jitterPhaseRatio = config.jitterPhaseRatio;
-        if (config.dynamicResolution !== undefined) this.config.dynamicResolution = config.dynamicResolution;
+        if (config.jitterPhaseRatio !== undefined)
+            this.config.jitterPhaseRatio = config.jitterPhaseRatio;
+        if (config.dynamicResolution !== undefined)
+            this.config.dynamicResolution = config.dynamicResolution;
         if (this.upscaler != null) this.upscaler.settings.sharpness = this.config.sharpness;
         if (ratioChanged && this.upscaler != null) this.configured = false;
     }
@@ -423,7 +459,12 @@ export class FsrTemporalUpscaleNode extends TempNode {
 
     /** Resolves the three texture behind a pass texture node. */
     private textureOf(node: any): THREE.Texture | null {
-        return node?.value ?? node?.renderTarget?.texture ?? node?.passNode?.renderTarget?.texture ?? null;
+        return (
+            node?.value ??
+            node?.renderTarget?.texture ??
+            node?.passNode?.renderTarget?.texture ??
+            null
+        );
     }
 
     /**

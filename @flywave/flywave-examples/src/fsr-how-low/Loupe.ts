@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Scene and scaffolding ported from @pmndrs/upscaler v0.6.0 examples (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Upstream: examples/s3-how-low — https://github.com/pmndrs/upscaler */
-import * as THREE from 'three/webgpu';
-import { float, floor, mix, select, step, texture, uniform, uv, vec2, vec4 } from 'three/tsl';
+import * as THREE from "three/webgpu";
+import { float, floor, mix, select, step, texture, uniform, uv, vec2, vec4 } from "three/tsl";
 
 //* A draggable, nearest-neighbour magnifier for comparing several full-screen
 //* textures pixel by pixel. Self-contained: give it the textures and the
@@ -15,9 +15,9 @@ import { float, floor, mix, select, step, texture, uniform, uv, vec2, vec4 } fro
 //* `uv()` scaled by the texture size (QuadMesh's uv has y = 0 at the top).
 
 /** An RGBA shader node. */
-type ColorNode = THREE.Node<'vec4'>;
+type ColorNode = THREE.Node<"vec4">;
 /** A sampled-texture node (its `.value` is re-pointable). */
-type TexNode = ReturnType<typeof texture<'vec4'>>;
+type TexNode = ReturnType<typeof texture<"vec4">>;
 
 /** Options for {@link Loupe}. */
 export interface LoupeOptions {
@@ -78,7 +78,7 @@ export class Loupe {
      */
     constructor(textures: THREE.Texture[], options: LoupeOptions) {
         if (textures.length !== options.labels.length || textures.length < 1 || textures.length > 4)
-            throw new Error('Loupe: give 1–4 textures, one label each.');
+            throw new Error("Loupe: give 1–4 textures, one label each.");
         this._count = textures.length;
         this._dpr = options.dpr;
         this._zoom = options.zoom ?? 4;
@@ -89,25 +89,25 @@ export class Loupe {
         const sampleUV = this._sampleUV();
         for (const tex of textures) this._texNodes.push(texture(tex, sampleUV));
 
-        this._root = document.createElement('div');
-        this._root.className = 'loupe';
-        this._root.style.cssText = 'position:fixed;inset:0;pointer-events:none;z-index:5;';
-        this._lens = document.createElement('div');
+        this._root = document.createElement("div");
+        this._root.className = "loupe";
+        this._root.style.cssText = "position:fixed;inset:0;pointer-events:none;z-index:5;";
+        this._lens = document.createElement("div");
         this._lens.style.cssText =
-            'position:absolute;border:1px solid #7dd3fc;box-shadow:0 0 0 1px rgba(0,0,0,.6);' +
-            'pointer-events:auto;cursor:grab;touch-action:none;';
+            "position:absolute;border:1px solid #7dd3fc;box-shadow:0 0 0 1px rgba(0,0,0,.6);" +
+            "pointer-events:auto;cursor:grab;touch-action:none;";
         this._root.appendChild(this._lens);
         for (let i = 0; i < this._count; i++) {
-            const panel = document.createElement('div');
+            const panel = document.createElement("div");
             panel.style.cssText =
-                'position:absolute;border:1px solid rgba(125,211,252,.85);' +
-                'box-shadow:0 0 0 1px rgba(0,0,0,.7),0 6px 24px rgba(0,0,0,.5);' +
-                'pointer-events:auto;cursor:grab;touch-action:none;';
-            const label = document.createElement('span');
+                "position:absolute;border:1px solid rgba(125,211,252,.85);" +
+                "box-shadow:0 0 0 1px rgba(0,0,0,.7),0 6px 24px rgba(0,0,0,.5);" +
+                "pointer-events:auto;cursor:grab;touch-action:none;";
+            const label = document.createElement("span");
             label.style.cssText =
-                'position:absolute;left:-1px;top:-21px;padding:2px 6px;background:rgba(8,10,14,.88);' +
-                'border:1px solid rgba(125,211,252,.5);border-radius:4px 4px 0 0;color:#cfd8e3;' +
-                'font:11px/1.3 ui-monospace,Menlo,monospace;white-space:nowrap;';
+                "position:absolute;left:-1px;top:-21px;padding:2px 6px;background:rgba(8,10,14,.88);" +
+                "border:1px solid rgba(125,211,252,.5);border-radius:4px 4px 0 0;color:#cfd8e3;" +
+                "font:11px/1.3 ui-monospace,Menlo,monospace;white-space:nowrap;";
             label.textContent = options.labels[i];
             panel.appendChild(label);
             this._root.appendChild(panel);
@@ -189,7 +189,7 @@ export class Loupe {
     set enabled(value: boolean) {
         this._enabled = value;
         this._uEnabled.value = value ? 1 : 0;
-        this._root.style.display = value ? '' : 'none';
+        this._root.style.display = value ? "" : "none";
     }
 
     /**
@@ -275,7 +275,7 @@ export class Loupe {
         const down = (e: PointerEvent): void => {
             last = { x: e.clientX, y: e.clientY };
             (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-            (e.currentTarget as HTMLElement).style.cursor = 'grabbing';
+            (e.currentTarget as HTMLElement).style.cursor = "grabbing";
             this.onDragChange?.(true);
             e.stopPropagation();
         };
@@ -283,21 +283,24 @@ export class Loupe {
             if (!last) return;
             // Dragging a panel moves the lens by the same amount on screen —
             // panels follow, so the gesture feels like dragging the whole loupe.
-            this.moveTo(this._centerCss.x + e.clientX - last.x, this._centerCss.y + e.clientY - last.y);
+            this.moveTo(
+                this._centerCss.x + e.clientX - last.x,
+                this._centerCss.y + e.clientY - last.y
+            );
             last = { x: e.clientX, y: e.clientY };
             e.stopPropagation();
         };
         const up = (e: PointerEvent): void => {
             if (!last) return;
             last = null;
-            (e.currentTarget as HTMLElement).style.cursor = 'grab';
+            (e.currentTarget as HTMLElement).style.cursor = "grab";
             this.onDragChange?.(false);
         };
         for (const el of [this._lens, ...this._panels]) {
-            el.addEventListener('pointerdown', down);
-            el.addEventListener('pointermove', move);
-            el.addEventListener('pointerup', up);
-            el.addEventListener('pointercancel', up);
+            el.addEventListener("pointerdown", down);
+            el.addEventListener("pointermove", move);
+            el.addEventListener("pointerup", up);
+            el.addEventListener("pointercancel", up);
         }
     }
 }

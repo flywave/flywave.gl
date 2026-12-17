@@ -180,10 +180,7 @@ async function main(): Promise<void> {
             .onChange(apply),
         gui.add(state, "ratio", [1.0, 1.3, 1.5]).name("fsr ratio").onChange(apply),
         gui.add(state, "sharpness", 0, 1, 0.05).name("fsr sharpness").onChange(apply),
-        gui
-            .add(state, "dynamicResolution")
-            .name("dynamic resolution")
-            .onChange(apply)
+        gui.add(state, "dynamicResolution").name("dynamic resolution").onChange(apply)
     );
     gui.open();
 

@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_CONSTANTS } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_CONSTANTS } from "./common";
+import { assembleShader } from "./wgsl";
 
 /**
  * EASU — Edge Adaptive Spatial Upsampling, the upscale half of FSR1.
@@ -200,5 +200,5 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let pix = min(max4, max(min4, aC / aW));
     textureStore(outputColor, gid.xy, pix);
 }
-`,
+`
 );

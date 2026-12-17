@@ -160,10 +160,7 @@ function compute1DGaussianFilterKernel(
     // GetBlurRadius (:189-196)
     const blurRadius = viewWidth * kernelSizePercent * 0.01 * 0.5;
     const sampleCountMax = MAX_FILTER_SAMPLES;
-    const clampedKernelRadius = Math.min(
-        Math.max(blurRadius, KERNEL_EPSILON),
-        sampleCountMax - 1
-    );
+    const clampedKernelRadius = Math.min(Math.max(blurRadius, KERNEL_EPSILON), sampleCountMax - 1);
     const integerKernelRadius = Math.min(
         Math.ceil(Math.min(Math.max(blurRadius, KERNEL_EPSILON), sampleCountMax - 1)),
         sampleCountMax - 1
@@ -316,10 +313,7 @@ export class LocalExposureNode extends TempNode {
         this.uShadowContrastScale.value = Number(config.shadowContrastScale);
         this.uDetailStrength.value = Number(config.detailStrength);
         this.uBlurredLuminanceBlend.value = Number(config.blurredLuminanceBlend);
-        this.uMiddleGreyExposureCompensation.value = Math.pow(
-            2,
-            Number(config.middleGreyBias)
-        );
+        this.uMiddleGreyExposureCompensation.value = Math.pow(2, Number(config.middleGreyBias));
         this.uHighlightThreshold.value = Number(config.highlightThreshold);
         this.uShadowThreshold.value = Number(config.shadowThreshold);
         this.uHighlightThresholdStrength.value = Number(config.highlightThresholdStrength);
@@ -400,10 +394,7 @@ export class LocalExposureNode extends TempNode {
             this.gridTexture.image.height = gridY;
             this.gridTexture.image.depth = BILATERAL_GRID_DEPTH;
         }
-        this.uGridUVScale.value.set(
-            (halfWidth / TILE_SIZE) / gridX,
-            (halfHeight / TILE_SIZE) / gridY
-        );
+        this.uGridUVScale.value.set(halfWidth / TILE_SIZE / gridX, halfHeight / TILE_SIZE / gridY);
     }
 
     /**
@@ -457,14 +448,9 @@ export class LocalExposureNode extends TempNode {
                 // full-res target through the bilinear tap).
                 for (let sy = 0; sy < 2; sy++) {
                     for (let sx = 0; sx < 2; sx++) {
-                        const uvAt = texelPos
-                            .add(vec2(sx + 0.5, sy + 0.5))
-                            .mul(invFilterExtent);
+                        const uvAt = texelPos.add(vec2(sx + 0.5, sy + 0.5)).mul(invFilterExtent);
                         const color = texture(inputTexture, uvAt).rgb;
-                        const luminance = max(
-                            dot(color, luminanceWeights),
-                            luminanceMin
-                        ).toVar();
+                        const luminance = max(dot(color, luminanceWeights), luminanceMin).toVar();
                         const logLuminance = log2(luminance).toVar();
                         const logLuminanceHist = logLuminance
                             .mul(histogramScale)
@@ -472,9 +458,7 @@ export class LocalExposureNode extends TempNode {
                             .toVar();
 
                         // Bucket blend (PostProcessHistogram.usf:146-171).
-                        const fBucket = clamp(logLuminanceHist, 0, 1).mul(
-                            BILATERAL_GRID_DEPTH - 1
-                        );
+                        const fBucket = clamp(logLuminanceHist, 0, 1).mul(BILATERAL_GRID_DEPTH - 1);
                         const bucket0 = min(uint(floor(fBucket)), uint(BILATERAL_GRID_DEPTH - 1));
                         const bucket1 = min(bucket0.add(uint(1)), uint(BILATERAL_GRID_DEPTH - 1));
                         const weight1 = fract(fBucket);
@@ -497,12 +481,7 @@ export class LocalExposureNode extends TempNode {
             // `i`, so the inner would shadow the outer row index.
             Loop(BLOCKS_PER_TILE, BLOCKS_PER_TILE, ({ i, j }) => {
                 const texelPos = leftTop
-                    .add(
-                        vec2(
-                            float(j.mul(BLOCK_STEP)),
-                            float(i.mul(BLOCK_STEP))
-                        )
-                    )
+                    .add(vec2(float(j.mul(BLOCK_STEP)), float(i.mul(BLOCK_STEP))))
                     .add(vec2(float(tid.x.mul(2)), float(tid.y.mul(2))))
                     .toVar();
                 If(texelPos.lessThan(maxTexel).all(), () => {
@@ -520,16 +499,10 @@ export class LocalExposureNode extends TempNode {
                 const bucketBase = uint(threadIndex).mul(FLAT_THREADS).toVar();
                 Loop(THREADGROUP_SIZE, THREADGROUP_SIZE, ({ i, j }) => {
                     const packed = atomicLoad(
-                        hist.element(
-                            bucketBase.add(
-                                uint(i).mul(THREADGROUP_SIZE).add(uint(j))
-                            )
-                        )
+                        hist.element(bucketBase.add(uint(i).mul(THREADGROUP_SIZE).add(uint(j))))
                     );
                     const weight = float(packed.shiftRight(uint(16))).mul(1 / PACK_SCALE);
-                    const logLuminanceHist = float(
-                        packed.bitAnd(uint(0xffff))
-                    ).mul(1 / PACK_SCALE);
+                    const logLuminanceHist = float(packed.bitAnd(uint(0xffff))).mul(1 / PACK_SCALE);
                     // ComputeLogLuminanceFromHistogramPosition
                     const sumLum = logLuminanceHist
                         .sub(weight.mul(histogramBias))
@@ -543,8 +516,7 @@ export class LocalExposureNode extends TempNode {
                     vec4(sumLuminance, sumWeight, float(0), float(1))
                 );
             });
-        })()
-            .computeKernel([THREADGROUP_SIZE, THREADGROUP_SIZE, 1]);
+        })().computeKernel([THREADGROUP_SIZE, THREADGROUP_SIZE, 1]);
     }
 
     /** The chain color, materialized once per frame (see the header). */
@@ -604,10 +576,7 @@ export class LocalExposureNode extends TempNode {
         ).toVar();
 
         // Apply threshold (:286-305).
-        const highlightM = max(
-            float(0),
-            baseCentered.sub(this.uHighlightThreshold)
-        );
+        const highlightM = max(float(0), baseCentered.sub(this.uHighlightThreshold));
         const shadowM = min(float(0), baseCentered.add(this.uShadowThreshold));
         const M = select(baseCentered.greaterThan(0), highlightM, shadowM).toVar();
 
@@ -620,11 +589,7 @@ export class LocalExposureNode extends TempNode {
         );
         const T = select(
             baseCentered.greaterThan(0),
-            smoothstep(
-                this.uHighlightThreshold,
-                highlightEdge1,
-                abs(baseCentered)
-            ),
+            smoothstep(this.uHighlightThreshold, highlightEdge1, abs(baseCentered)),
             smoothstep(this.uShadowThreshold, shadowEdge1, abs(baseCentered))
         ).toVar();
 
@@ -660,29 +625,17 @@ export class LocalExposureNode extends TempNode {
                     .div(BILATERAL_GRID_DEPTH)
             );
             const gridSample = texture3D(this.gridTexture, gridUvw).rg.toVar();
-            const gridLum = gridSample.x
-                .div(gridSample.y.max(1e-8))
-                .toVar();
+            const gridLum = gridSample.x.div(gridSample.y.max(1e-8)).toVar();
             const blurredLum = texture(this.blurVRT.texture, screenUV).r.toVar();
-            const bilateralLum = select(
-                gridSample.y.lessThan(0.001),
-                blurredLum,
-                gridLum
-            ).toVar();
+            const bilateralLum = select(gridSample.y.lessThan(0.001), blurredLum, gridLum).toVar();
 
             const exposureLog = log2(this.uGlobalExposure);
-            const baseLogLum = mix(
-                bilateralLum,
-                blurredLum,
-                this.uBlurredLuminanceBlend
-            )
+            const baseLogLum = mix(bilateralLum, blurredLum, this.uBlurredLuminanceBlend)
                 .add(exposureLog)
                 .toVar();
 
             const logMiddleGrey = log2(
-                float(0.18)
-                    .mul(this.uEyeAdaptationDataY)
-                    .mul(this.uMiddleGreyExposureCompensation)
+                float(0.18).mul(this.uEyeAdaptationDataY).mul(this.uMiddleGreyExposureCompensation)
             );
 
             const localExposure = exp2(
@@ -718,11 +671,7 @@ export class LocalExposureNode extends TempNode {
 
         // 1. Bilateral grid.
         if (this.gridKernel == null) this.gridKernel = this.buildGridKernel();
-        void renderer.compute(this.gridKernel, [
-            this.gridGroups.x,
-            this.gridGroups.y,
-            1
-        ]);
+        void renderer.compute(this.gridKernel, [this.gridGroups.x, this.gridGroups.y, 1]);
 
         // 2. Log luminance (half res).
         renderer.setRenderTarget(this.lumRT);

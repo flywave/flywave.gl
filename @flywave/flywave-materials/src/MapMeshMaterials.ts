@@ -23,7 +23,6 @@ export interface MixinShaderProperties {
     shaderUniforms?: UniformsType;
 }
 
-
 /**
  * Feature 参数（fade/extrusion/displacement/shadow 等子类自管字段）不透传
  * 基类构造——THREE.Material.setValues 会对基类不认识的 key 逐条警告
@@ -31,13 +30,13 @@ export interface MixinShaderProperties {
  * 纯控制台噪音；子类字段在各自构造体内自行赋值。
  */
 const FEATURE_PARAM_KEYS = [
-    'fadeNear',
-    'fadeFar',
-    'extrusionRatio',
-    'zFightingWorkaround',
-    'removeDiffuseLight',
-    'displacementMap',
-    'displacementMapUvMatrix'
+    "fadeNear",
+    "fadeFar",
+    "extrusionRatio",
+    "zFightingWorkaround",
+    "removeDiffuseLight",
+    "displacementMap",
+    "displacementMapUvMatrix"
 ];
 
 function stripFeatureParams<T>(params?: T): T | undefined {

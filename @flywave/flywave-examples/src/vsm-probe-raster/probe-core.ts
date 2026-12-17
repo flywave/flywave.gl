@@ -216,9 +216,7 @@ export function createFullscreenPass(
     material.depthWrite = options.depthWrite !== false;
     material.colorWrite = options.colorWrite !== false;
 
-    const unprojected = cameraProjectionMatrixInverse.mul(
-        vec4(positionGeometry.xy, 0.5, 1.0)
-    );
+    const unprojected = cameraProjectionMatrixInverse.mul(vec4(positionGeometry.xy, 0.5, 1.0));
     material.positionNode = cameraWorldMatrix.mul(
         vec4(unprojected.xyz.div(unprojected.w), 1.0)
     ).xyz;

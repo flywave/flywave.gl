@@ -35,11 +35,7 @@ const SLEEPER_HEIGHT = 0.19;
 type LocalPolyline = Array<[number, number]>;
 
 /** Projects a WGS84 lng/lat onto the local tangent plane at `origin`. */
-function toLocal(
-    lng: number,
-    lat: number,
-    origin: { lng: number; lat: number }
-): [number, number] {
+function toLocal(lng: number, lat: number, origin: { lng: number; lat: number }): [number, number] {
     const rad = Math.PI / 180;
     const east = (lng - origin.lng) * rad * EARTH_RADIUS * Math.cos(origin.lat * rad);
     const north = (lat - origin.lat) * rad * EARTH_RADIUS;
@@ -66,10 +62,18 @@ function pushRibbonSegment(
     const ny = (dx / len) * halfWidth;
     const base = positions.length / 3;
     positions.push(
-        a[0] + nx, a[1] + ny, z,
-        a[0] - nx, a[1] - ny, z,
-        b[0] - nx, b[1] - ny, z,
-        b[0] + nx, b[1] + ny, z
+        a[0] + nx,
+        a[1] + ny,
+        z,
+        a[0] - nx,
+        a[1] - ny,
+        z,
+        b[0] - nx,
+        b[1] - ny,
+        z,
+        b[0] + nx,
+        b[1] + ny,
+        z
     );
     indices.push(base, base + 1, base + 2, base, base + 2, base + 3);
 }

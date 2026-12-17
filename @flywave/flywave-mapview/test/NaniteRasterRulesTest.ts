@@ -42,7 +42,10 @@ function makeRandom(seed: number): () => number {
  * 两条循环对无效三角形没有定义——这里同口径直接返回空。
  */
 /** 边向量断言用：取反会产生 −0，数值上与 +0 相同（入参收 readonly：RasterTriRules 的边向量是 Vec2） */
-const plain = (v: readonly [number, number]): [number, number] => [v[0] === 0 ? 0 : v[0], v[1] === 0 ? 0 : v[1]];
+const plain = (v: readonly [number, number]): [number, number] => [
+    v[0] === 0 ? 0 : v[0],
+    v[1] === 0 ? 0 : v[1]
+];
 
 function coverage(tri: RasterTriRules, scanline: boolean): string[] {
     if (!tri.valid) return [];
@@ -59,7 +62,11 @@ function coverage(tri: RasterTriRules, scanline: boolean): string[] {
  * 参考判定：像素中心（x + 0.5, y + 0.5 像素 = (x·S + S/2) 子像素）在三角形内的程度。
  * 返回三条边的有向面积（与三角形同号为正），单位子像素²；全部 ≥ 0 = 中心在三角形内或边上。
  */
-function edgeAreas(v: [SubpixelVertex, SubpixelVertex, SubpixelVertex], px: number, py: number): [number, number, number] {
+function edgeAreas(
+    v: [SubpixelVertex, SubpixelVertex, SubpixelVertex],
+    px: number,
+    py: number
+): [number, number, number] {
     const cx = px * S + S / 2;
     const cy = py * S + S / 2;
     const e = (a: SubpixelVertex, b: SubpixelVertex): number =>
@@ -101,7 +108,11 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
 
         it("flips the winding of a back-facing triangle for a two-sided material and sets the half-plane constants", () => {
             // V0 = (0,0)，V1 = (1px,0)，V2 = (0,1px)：DetXY = 65536 > 0 → bBackFace → 边取反
-            const v: [SubpixelVertex, SubpixelVertex, SubpixelVertex] = [sub(0, 0, 0.5, 4), sub(512, 0, 0.25, 8), sub(0, 512, 0.75, 2)];
+            const v: [SubpixelVertex, SubpixelVertex, SubpixelVertex] = [
+                sub(0, 0, 0.5, 4),
+                sub(512, 0, 0.25, 8),
+                sub(0, 512, 0.75, 2)
+            ];
             const tri = setupTriangle(v[0], v[1], v[2], false, big);
             assert.isTrue(tri.backFace);
             assert.isTrue(tri.windingOk);
@@ -129,7 +140,11 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
 
         it("keeps a front-facing triangle's winding and accepts it for a single-sided material", () => {
             // V0 = (0,0)，V1 = (0,1px)，V2 = (1px,0)：DetXY = −262144 < 0 → 正面
-            const v: [SubpixelVertex, SubpixelVertex, SubpixelVertex] = [sub(0, 0), sub(0, 512), sub(512, 0)];
+            const v: [SubpixelVertex, SubpixelVertex, SubpixelVertex] = [
+                sub(0, 0),
+                sub(0, 512),
+                sub(512, 0)
+            ];
             const tri = setupTriangle(v[0], v[1], v[2], true, big);
             assert.isFalse(tri.backFace);
             assert.isTrue(tri.valid);
@@ -150,14 +165,26 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
 
         it("scissors the rect to the viewport and limits it to MinPixel + 63 (UE :69-73)", () => {
             // 400 px 的直角三角形，左上角在视口外 (−2000, −2000) 子像素
-            const tri = setupTriangle(sub(-2000, -2000), sub(400 * S, -2000), sub(-2000, 400 * S), false, big);
+            const tri = setupTriangle(
+                sub(-2000, -2000),
+                sub(400 * S, -2000),
+                sub(-2000, 400 * S),
+                false,
+                big
+            );
             assert.isTrue(tri.valid);
             assert.deepEqual(tri.minPx, [0, 0]);
             assert.deepEqual(tri.maxPx, [MAX_RASTER_EXTENT, MAX_RASTER_EXTENT]);
         });
 
         it("marks a triangle whose pixels all fall outside the viewport as invalid", () => {
-            const tri = setupTriangle(sub(-3000, 100), sub(-2000, 100), sub(-2500, 400), false, big);
+            const tri = setupTriangle(
+                sub(-3000, 100),
+                sub(-2000, 100),
+                sub(-2500, 400),
+                false,
+                big
+            );
             // MinPixel.x = max(floor((−3000 + 127)/256), 0) = 0，MaxPixel.x = floor((−2000 − 129)/256) = −9 → MinPixel > MaxPixel
             assert.isFalse(tri.valid);
             assert.isTrue(tri.windingOk);
@@ -174,7 +201,10 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
             const cy = (random() * 80 - 8) * S;
             const r = (0.2 + random() * random() * 40) * S;
             const pick = (): SubpixelVertex =>
-                sub(Math.floor(cx + (random() - 0.5) * 2 * r), Math.floor(cy + (random() - 0.5) * 2 * r));
+                sub(
+                    Math.floor(cx + (random() - 0.5) * 2 * r),
+                    Math.floor(cy + (random() - 0.5) * 2 * r)
+                );
             cases.push([pick(), pick(), pick()]);
         }
 
@@ -185,7 +215,11 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
                     const tri = setupTriangle(v[0], v[1], v[2], cull, viewport);
                     const rect = coverage(tri, false);
                     const scan = coverage(tri, true);
-                    assert.sameMembers(scan, rect, `rect != scanline for ${JSON.stringify(v)} cull=${cull}`);
+                    assert.sameMembers(
+                        scan,
+                        rect,
+                        `rect != scanline for ${JSON.stringify(v)} cull=${cull}`
+                    );
                     compared++;
                 }
             }
@@ -204,14 +238,21 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
                         const insideMargin = Math.min(a0, a1, a2) >= 2 * S; // 距三条边都 ≥ 2 子像素（1/128 px）
                         if (insideMargin) {
                             // 裁剪后的包围矩形 + MaxPixel 钳位以内的像素，中心严格在三角形内 → 必须被画
-                            assert.isTrue(cov.has(`${x},${y}`), `missing interior pixel ${x},${y} of ${JSON.stringify(v)}`);
+                            assert.isTrue(
+                                cov.has(`${x},${y}`),
+                                `missing interior pixel ${x},${y} of ${JSON.stringify(v)}`
+                            );
                         }
                     }
                 }
                 for (const key of cov) {
                     const [x, y] = key.split(",").map(Number);
                     const [a0, a1, a2] = edgeAreas(v, x, y);
-                    assert.isAtLeast(Math.min(a0, a1, a2), 0, `pixel ${key} outside triangle ${JSON.stringify(v)}`);
+                    assert.isAtLeast(
+                        Math.min(a0, a1, a2),
+                        0,
+                        `pixel ${key} outside triangle ${JSON.stringify(v)}`
+                    );
                     checked++;
                 }
             }
@@ -219,13 +260,37 @@ describe("NaniteRasterRules (UE SetupTriangle / RasterizeTri_Rect / RasterizeTri
         });
 
         it("RasterizeTri_Adaptive: pixel-programmable always scans; otherwise only when a lane is wider than 4 px", () => {
-            const narrow = setupTriangle(sub(10 * S, 10 * S), sub(13 * S, 10 * S), sub(10 * S, 13 * S), false, viewport);
-            const wide = setupTriangle(sub(10 * S, 10 * S), sub(30 * S, 10 * S), sub(10 * S, 30 * S), false, viewport);
-            assert.equal(rasterizeTriAdaptive(narrow, () => undefined, false, false), "rect");
-            assert.equal(rasterizeTriAdaptive(narrow, () => undefined, false, true), "scanline");
-            assert.equal(rasterizeTriAdaptive(narrow, () => undefined, true, false), "scanline");
+            const narrow = setupTriangle(
+                sub(10 * S, 10 * S),
+                sub(13 * S, 10 * S),
+                sub(10 * S, 13 * S),
+                false,
+                viewport
+            );
+            const wide = setupTriangle(
+                sub(10 * S, 10 * S),
+                sub(30 * S, 10 * S),
+                sub(10 * S, 30 * S),
+                false,
+                viewport
+            );
+            assert.equal(
+                rasterizeTriAdaptive(narrow, () => undefined, false, false),
+                "rect"
+            );
+            assert.equal(
+                rasterizeTriAdaptive(narrow, () => undefined, false, true),
+                "scanline"
+            );
+            assert.equal(
+                rasterizeTriAdaptive(narrow, () => undefined, true, false),
+                "scanline"
+            );
             // 自己不宽、别的 lane 宽 → WaveActiveAnyTrue 为真
-            assert.equal(rasterizeTriAdaptive(wide, () => undefined, false, true), "scanline");
+            assert.equal(
+                rasterizeTriAdaptive(wide, () => undefined, false, true),
+                "scanline"
+            );
         });
     });
 

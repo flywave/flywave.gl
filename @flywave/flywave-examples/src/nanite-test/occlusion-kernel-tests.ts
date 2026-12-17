@@ -63,8 +63,9 @@ function sameMultiset(a: Map<string, number>, b: Map<string, number>): boolean {
 
 const occlusionPostCase: NaniteTestCase = {
     name: "occlusionPost: with the previous-frame HZB forced to occlude everything, the main cut records the frustum-visible nodes as occluded candidates; the post pass (frame-mid HZB) then recovers exactly the occlusion-free GPU cut — same (instance, cluster, routing) multiset (UE two-pass occlusion)",
-    run: async (ctx) => {
-        if (ctx.rasters.length === 0 || !ctx.rasters.some(raster => raster.hasDispatched)) return SKIPPED;
+    run: async ctx => {
+        if (ctx.rasters.length === 0 || !ctx.rasters.some(raster => raster.hasDispatched))
+            return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
         const shared = ctx.pipelines[0].sharedCut;
         if (!shared.occlusionActive) return SKIPPED; // 页面没有上一帧深度来源：遮挡未启用
@@ -83,9 +84,13 @@ const occlusionPostCase: NaniteTestCase = {
         const snapshotCut = async (): Promise<Snapshot> => {
             const batch = await Promise.all([
                 ...ctx.pipelines.map(pipeline => pipeline.readbackForTest(renderer)),
-                ...ctx.pipelines.map(pipeline => renderer.getArrayBufferAsync(pipeline.counterAttribute)),
+                ...ctx.pipelines.map(pipeline =>
+                    renderer.getArrayBufferAsync(pipeline.counterAttribute)
+                ),
                 ...ctx.pipelines.map(pipeline => pipeline.readbackBinsForTest(renderer, true)),
-                ...ctx.pipelines.map(pipeline => renderer.getArrayBufferAsync(pipeline.mainCountsAttr))
+                ...ctx.pipelines.map(pipeline =>
+                    renderer.getArrayBufferAsync(pipeline.mainCountsAttr)
+                )
             ]);
             const n = ctx.pipelines.length;
             const readbacks = batch.slice(0, n) as CutReadback[];
@@ -108,15 +113,35 @@ const occlusionPostCase: NaniteTestCase = {
                 occluded += counters[i][M + 4] ?? 0;
                 mainTotal += (mainCounts[i][0] ?? 0) + (mainCounts[i][1] ?? 0);
                 debug.push(
-                    `pipeline ${i}: counter[total,sw,hw,occluded]=${counters[i][M]},${counters[i][M + 1]},${counters[i][M + 2]},${counters[i][M + 4]} mainCounts=[${mainCounts[i][0]},${mainCounts[i][1]}] records sw/hw=${readback.softwareCount}/${readback.hardwareCount} postBins=${JSON.stringify(postBins[i].groups.map(g => [g.offset, g.software, g.hardware, g.entries.length]))}`
+                    `pipeline ${i}: counter[total,sw,hw,occluded]=${counters[i][M]},${
+                        counters[i][M + 1]
+                    },${counters[i][M + 2]},${counters[i][M + 4]} mainCounts=[${mainCounts[i][0]},${
+                        mainCounts[i][1]
+                    }] records sw/hw=${readback.softwareCount}/${
+                        readback.hardwareCount
+                    } postBins=${JSON.stringify(
+                        postBins[i].groups.map(g => [
+                            g.offset,
+                            g.software,
+                            g.hardware,
+                            g.entries.length
+                        ])
+                    )}`
                 );
                 for (const group of postBins[i].groups) {
                     // 记录下标是各管线自己的缓冲下标：跨管线用 (管线, 下标) 作键
-                    for (const [visibleIndex] of group.entries) binnedRecords.add(`${i}:${visibleIndex}`);
+                    for (const [visibleIndex] of group.entries)
+                        binnedRecords.add(`${i}:${visibleIndex}`);
                 }
             });
             postBinned = binnedRecords.size;
-            return { sets: readbacks.map(visibleMultiset), occluded, postBinned, mainTotal, debug: debug.join(" | ") };
+            return {
+                sets: readbacks.map(visibleMultiset),
+                occluded,
+                postBinned,
+                mainTotal,
+                debug: debug.join(" | ")
+            };
         };
 
         // 伪造手法：关掉 HZB 重建，直接改写共享金字塔的数据区（开头 levelCount × 3 个 float 是 (w, h, base) 表）
@@ -126,7 +151,9 @@ const occlusionPostCase: NaniteTestCase = {
             const hzb = storage(shared.hzbAttr, "float", table.length);
             const fill = (value: number): void => {
                 const kernel = Fn(() => {
-                    hzb.element(instanceIndex.add(uint(shared.levelCount * 3))).assign(float(value));
+                    hzb.element(instanceIndex.add(uint(shared.levelCount * 3))).assign(
+                        float(value)
+                    );
                 })().compute(Math.max(1, table.length - shared.levelCount * 3));
                 renderer.compute(kernel);
             };
@@ -137,7 +164,8 @@ const occlusionPostCase: NaniteTestCase = {
             await waitFrames(3);
             const reference = await snapshotCut();
             const referenceTotal = reference.sets.reduce((sum, set) => sum + set.size, 0);
-            if (referenceTotal === 0) return "the occlusion-free reference cut is empty — nothing to recover";
+            if (referenceTotal === 0)
+                return "the occlusion-free reference cut is empty — nothing to recover";
 
             // ---- 伪造全遮挡的上一帧 HZB：主遍应零发射、记候选 ----
             fill(0);
@@ -179,7 +207,13 @@ const occlusionPostCase: NaniteTestCase = {
             // 后遍找回的记录 = 全部记录 − 主遍发射的（屏幕投影过大、不做遮挡判定的节点）；它们必须全部进后遍分箱
             // （主遍那部分在主遍分箱里，由 binning 用例覆盖）
             if (recovered.postBinned + recovered.mainTotal !== recoveredTotal) {
-                return `${recoveredTotal - recovered.mainTotal} records were emitted by the post pass but ${recovered.postBinned} were binned into the post-pass raster groups (UE PostPassBinning; main pass emitted ${recovered.mainTotal}) — ${recovered.debug}`;
+                return `${
+                    recoveredTotal - recovered.mainTotal
+                } records were emitted by the post pass but ${
+                    recovered.postBinned
+                } were binned into the post-pass raster groups (UE PostPassBinning; main pass emitted ${
+                    recovered.mainTotal
+                }) — ${recovered.debug}`;
             }
             // 主遍零发射：本帧光栅器的像素写入只能来自后遍光栅（诊断槽在每次 onScenePass 清零）
             const D = NaniteSoftwareRaster.DIAG;

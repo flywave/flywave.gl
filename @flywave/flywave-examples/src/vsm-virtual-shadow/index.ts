@@ -17,12 +17,7 @@
 
 import { applyPanelStyle, createExampleMap, logExampleInfo } from "../common";
 import { SITE } from "../fx-shadow-stress/shadow-stress-field";
-import {
-    ArcGISTileProvider,
-    DEMTerrainSource,
-    GeoCoordinates,
-    MapView
-} from "@flywave/flywave.gl";
+import { ArcGISTileProvider, DEMTerrainSource, GeoCoordinates, MapView } from "@flywave/flywave.gl";
 import { color } from "three/tsl";
 import {
     BoxGeometry,
@@ -131,10 +126,7 @@ async function main(): Promise<void> {
     const elevationProvider = mapView.elevationProvider;
     // Level 13 resolves first (coarser tiles arrive before the level-15 ones); 30 s budget.
     for (let i = 0; i < 300 && elevationProvider !== undefined; ++i) {
-        const probe = elevationProvider.getHeight(
-            new GeoCoordinates(SITE.lat, SITE.lng),
-            13
-        );
+        const probe = elevationProvider.getHeight(new GeoCoordinates(SITE.lat, SITE.lng), 13);
         if (probe !== undefined && probe > 10) {
             siteHeight = probe;
             break;

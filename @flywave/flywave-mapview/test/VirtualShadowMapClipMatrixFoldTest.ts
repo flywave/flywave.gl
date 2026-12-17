@@ -14,9 +14,7 @@ import { assert } from "chai";
 import { Vector3 } from "three/webgpu";
 
 import { Matrix } from "../src/composing/vsm/ue-math/Matrix";
-import {
-    CalcTranslatedWorldToShadowUVMatrix
-} from "../src/composing/vsm/VirtualShadowMapProjectionData";
+import { CalcTranslatedWorldToShadowUVMatrix } from "../src/composing/vsm/VirtualShadowMapProjectionData";
 import { clipMatrixRowsFromShadowUv } from "../src/composing/vsm/VirtualShadowMapView";
 
 /** Reversed-Z orthographic viewToClip over a full canvas of half-extent `radius` cm. */
@@ -48,10 +46,8 @@ const CYCLIC_ROTATION = new Matrix([
 /** The UE consumer: uv = [v, 1] · M (row-vector), v in centimetres. */
 function ueShadowUv(m: Matrix, vCm: readonly [number, number, number]): [number, number] {
     const rows = m.M;
-    const uvx =
-        vCm[0] * rows[0][0] + vCm[1] * rows[1][0] + vCm[2] * rows[2][0] + rows[3][0];
-    const uvy =
-        vCm[0] * rows[0][1] + vCm[1] * rows[1][1] + vCm[2] * rows[2][1] + rows[3][1];
+    const uvx = vCm[0] * rows[0][0] + vCm[1] * rows[1][0] + vCm[2] * rows[2][0] + rows[3][0];
+    const uvy = vCm[0] * rows[0][1] + vCm[1] * rows[1][1] + vCm[2] * rows[2][1] + rows[3][1];
     return [uvx, uvy];
 }
 
@@ -131,7 +127,8 @@ describe("VSM clip matrix fold (UE row-vector -> three column-vector)", () => {
             const folded = foldedUv(uvMatrix, point, [0, 0, 0]);
             // The agreement is what matters here; far-outside-canvas points amplify fround
             // noise past an absolute 1e-5, so the tolerance scales with the uv magnitude.
-            const tolerance = (reference: number): number => Math.max(1e-5, Math.abs(reference) * 1e-7);
+            const tolerance = (reference: number): number =>
+                Math.max(1e-5, Math.abs(reference) * 1e-7);
             assert.closeTo(folded[0], reference[0], tolerance(reference[0]), `u of (${point})`);
             assert.closeTo(folded[1], reference[1], tolerance(reference[1]), `v of (${point})`);
         }
@@ -142,7 +139,11 @@ describe("VSM clip matrix fold (UE row-vector -> three column-vector)", () => {
         // the canvas quadrant opposite the centre offset — the exact configuration of a real
         // snap update.
         const translation: [number, number, number] = [-R, R, 0];
-        const originShifted: [number, number, number] = [translation[0], translation[1], translation[2]];
+        const originShifted: [number, number, number] = [
+            translation[0],
+            translation[1],
+            translation[2]
+        ];
         const reference = ueShadowUv(identityUv, originShifted);
         const folded = foldedUv(identityUv, [0, 0, 0], translation);
         assert.closeTo(folded[0], reference[0], 1e-6, "u with translation");

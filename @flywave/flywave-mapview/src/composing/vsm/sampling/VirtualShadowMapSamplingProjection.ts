@@ -244,10 +244,7 @@ export function calcBiasedAbsoluteClipmapLevelForSampling(
     // a fractional handle whose element() read is undefined: each pixel would read garbage bias
     // and select a garbage clipmap level (striped shadows / broken fallback). Floor-truncate
     // exactly like the HLSL int assignment.
-    const clipmapIndex = max(int(0), biasedLevel.sub(clipmapLevelValue))
-        .floor()
-        .toInt()
-        .toVar();
+    const clipmapIndex = max(int(0), biasedLevel.sub(clipmapLevelValue)).floor().toInt().toVar();
     // Per-VSM ResolutionLodBias lookup (ProjectionCommon.ush:62-72). Branch instead of select:
     // the offset handle is only in range on the true side, and a select would still build the
     // out-of-range word load.

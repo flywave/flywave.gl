@@ -924,10 +924,7 @@ export class TileGeometryCreator {
                     const buildingTechnique = technique as ExtrudedPolygonTechnique;
 
                     const edgeGeometry = new THREE.BufferGeometry();
-                    edgeGeometry.setAttribute(
-                        "position",
-                        bufferGeometry.getAttribute("position")
-                    );
+                    edgeGeometry.setAttribute("position", bufferGeometry.getAttribute("position"));
                     const colorAttribute = bufferGeometry.getAttribute("color");
                     if (colorAttribute !== undefined) {
                         edgeGeometry.setAttribute("color", colorAttribute);

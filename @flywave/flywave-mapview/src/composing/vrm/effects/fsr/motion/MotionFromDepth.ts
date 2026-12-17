@@ -1,7 +1,11 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { CAMERA_MOTION_SHADER, MOTION_CONSTANTS_BYTES } from './shaders/cameraMotion';
-import { createDeviceTextureAllocator, type MotionTexture, type TextureAllocator } from './webgpuTextures';
+import { CAMERA_MOTION_SHADER, MOTION_CONSTANTS_BYTES } from "./shaders/cameraMotion";
+import {
+    createDeviceTextureAllocator,
+    type MotionTexture,
+    type TextureAllocator
+} from "./webgpuTextures";
 
 /**
  * Camera matrices for one frame, column-major (three's `Matrix4.elements`).
@@ -24,13 +28,13 @@ export interface CameraMatrices {
  * same depth values give the same motion bit for bit in any of them.
  */
 export const MOTION_DEPTH_FORMATS = [
-    'depth16unorm',
-    'depth24plus',
-    'depth24plus-stencil8',
-    'depth32float',
-    'depth32float-stencil8',
-    'r32float',
-    'r16float',
+    "depth16unorm",
+    "depth24plus",
+    "depth24plus-stencil8",
+    "depth32float",
+    "depth32float-stencil8",
+    "r32float",
+    "r16float"
 ] as const satisfies readonly GPUTextureFormat[];
 
 /** A format of {@link MOTION_DEPTH_FORMATS}. */
@@ -44,8 +48,10 @@ export type MotionDepthFormat = (typeof MOTION_DEPTH_FORMATS)[number];
  */
 export function depthInputAspect(format: GPUTextureFormat): GPUTextureAspect {
     if (!(MOTION_DEPTH_FORMATS as readonly string[]).includes(format))
-        throw new Error(`MotionFromDepth: depth must be a depth format, r32float or r16float, not ${format}.`);
-    return format.endsWith('stencil8') ? 'depth-only' : 'all';
+        throw new Error(
+            `MotionFromDepth: depth must be a depth format, r32float or r16float, not ${format}.`
+        );
+    return format.endsWith("stencil8") ? "depth-only" : "all";
 }
 
 /**
@@ -80,32 +86,49 @@ export class MotionFromDepth<THandle = GPUTexture> {
      */
     constructor(device: GPUDevice, allocate?: TextureAllocator<THandle>) {
         this.device = device;
-        this._allocate = allocate ?? (createDeviceTextureAllocator(device) as unknown as TextureAllocator<THandle>);
+        this._allocate =
+            allocate ??
+            (createDeviceTextureAllocator(device) as unknown as TextureAllocator<THandle>);
         this._constants = device.createBuffer({
-            label: 'motion-camera-constants',
+            label: "motion-camera-constants",
             size: MOTION_CONSTANTS_BYTES,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
     }
 
     /** Compiles the pipeline. */
     async init(): Promise<void> {
-        const label = 'motion-camera';
+        const label = "motion-camera";
         // Explicit, not 'auto': the depth binding must be 'unfilterable-float', the
         // one sample type both a depth aspect and r32float/r16float bind to.
         this._layout = this.device.createBindGroupLayout({
             label,
             entries: [
-                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: 'uniform' } },
-                { binding: 1, visibility: GPUShaderStage.COMPUTE, texture: { sampleType: 'unfilterable-float' } },
-                { binding: 2, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'rgba16float' } },
-                { binding: 3, visibility: GPUShaderStage.COMPUTE, storageTexture: { access: 'write-only', format: 'r32float' } },
-            ],
+                { binding: 0, visibility: GPUShaderStage.COMPUTE, buffer: { type: "uniform" } },
+                {
+                    binding: 1,
+                    visibility: GPUShaderStage.COMPUTE,
+                    texture: { sampleType: "unfilterable-float" }
+                },
+                {
+                    binding: 2,
+                    visibility: GPUShaderStage.COMPUTE,
+                    storageTexture: { access: "write-only", format: "rgba16float" }
+                },
+                {
+                    binding: 3,
+                    visibility: GPUShaderStage.COMPUTE,
+                    storageTexture: { access: "write-only", format: "r32float" }
+                }
+            ]
         });
         this._pipeline = await this.device.createComputePipelineAsync({
             label,
             layout: this.device.createPipelineLayout({ label, bindGroupLayouts: [this._layout] }),
-            compute: { module: this.device.createShaderModule({ label, code: CAMERA_MOTION_SHADER }), entryPoint: 'main' },
+            compute: {
+                module: this.device.createShaderModule({ label, code: CAMERA_MOTION_SHADER }),
+                entryPoint: "main"
+            }
         });
     }
 
@@ -121,13 +144,13 @@ export class MotionFromDepth<THandle = GPUTexture> {
 
     /** Camera motion at render resolution (rgba16float, the contract; see `cameraMotion.ts`). */
     get motion(): MotionTexture<THandle> {
-        if (!this._motion) throw new Error('MotionFromDepth: configure() first.');
+        if (!this._motion) throw new Error("MotionFromDepth: configure() first.");
         return this._motion;
     }
 
     /** This frame's linear depth (r32float, render resolution). */
     get linearDepth(): GPUTexture {
-        if (!this._motion) throw new Error('MotionFromDepth: configure() first.');
+        if (!this._motion) throw new Error("MotionFromDepth: configure() first.");
         return this._linearDepth[this._depthIndex];
     }
 
@@ -152,15 +175,23 @@ export class MotionFromDepth<THandle = GPUTexture> {
         this._height = height;
         this._motion?.destroy();
         for (const texture of this._linearDepth) texture.destroy();
-        this._motion = this._allocate({ label: 'motion-camera', width, height, format: 'rgba16float' });
-        this._linearDepth = [0, 1].map((index) =>
+        this._motion = this._allocate({
+            label: "motion-camera",
+            width,
+            height,
+            format: "rgba16float"
+        });
+        this._linearDepth = [0, 1].map(index =>
             this.device.createTexture({
                 label: `motion-linear-depth-${index}`,
                 size: { width, height },
-                format: 'r32float',
+                format: "r32float",
                 // COPY_SRC: consumers such as `WarpingError` keep a copy.
-                usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-            }),
+                usage:
+                    GPUTextureUsage.TEXTURE_BINDING |
+                    GPUTextureUsage.STORAGE_BINDING |
+                    GPUTextureUsage.COPY_SRC
+            })
         );
         this.reset();
     }
@@ -179,8 +210,14 @@ export class MotionFromDepth<THandle = GPUTexture> {
      * @param matrices - This frame's camera matrices
      * @param timestampWrites - GPU timestamps around the pass
      */
-    encode(encoder: GPUCommandEncoder, depth: GPUTexture, matrices: CameraMatrices, timestampWrites?: GPUComputePassTimestampWrites): void {
-        if (!this._pipeline || !this._layout) throw new Error('MotionFromDepth: await init() first.');
+    encode(
+        encoder: GPUCommandEncoder,
+        depth: GPUTexture,
+        matrices: CameraMatrices,
+        timestampWrites?: GPUComputePassTimestampWrites
+    ): void {
+        if (!this._pipeline || !this._layout)
+            throw new Error("MotionFromDepth: await init() first.");
         const aspect = depthInputAspect(depth.format);
         const motion = this.motion;
         const data = new Float32Array(MOTION_CONSTANTS_BYTES / 4);
@@ -188,7 +225,10 @@ export class MotionFromDepth<THandle = GPUTexture> {
         data.set(Array.from(matrices.inverseViewProjectionJittered), 0);
         data.set(Array.from(matrices.viewProjection), 16);
         // First frame: previous = current, so the motion is zero, not garbage.
-        data.set(this._hasPrevious ? this._prevViewProjection : Array.from(matrices.viewProjection), 32);
+        data.set(
+            this._hasPrevious ? this._prevViewProjection : Array.from(matrices.viewProjection),
+            32
+        );
         data.set(viewZRow, 48);
         data.set(this._hasPrevious ? this._prevViewZRow : viewZRow, 52);
         data.set([this._width, this._height, 1 / this._width, 1 / this._height], 56);
@@ -205,10 +245,10 @@ export class MotionFromDepth<THandle = GPUTexture> {
                 { binding: 0, resource: { buffer: this._constants } },
                 { binding: 1, resource: depthView },
                 { binding: 2, resource: motion.gpu.createView() },
-                { binding: 3, resource: this.linearDepth.createView() },
-            ],
+                { binding: 3, resource: this.linearDepth.createView() }
+            ]
         });
-        const pass = encoder.beginComputePass({ label: 'motion-camera', timestampWrites });
+        const pass = encoder.beginComputePass({ label: "motion-camera", timestampWrites });
         pass.setPipeline(this._pipeline);
         pass.setBindGroup(0, bindGroup);
         pass.dispatchWorkgroups(Math.ceil(this._width / 8), Math.ceil(this._height / 8));

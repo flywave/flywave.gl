@@ -1,10 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
-import {
-    GeoCoordinates,
-    type MapAnchor,
-    type MapView
-} from "@flywave/flywave.gl";
+import { GeoCoordinates, type MapAnchor, type MapView } from "@flywave/flywave.gl";
 import * as THREE from "three/webgpu";
 
 import {
@@ -206,11 +202,12 @@ async function main(): Promise<void> {
 
     const gui = createExampleGui();
     const markerFolder = gui.addFolder("Markers");
-    markerFolder.add({ overlay: nextMarkerIsOverlay }, "overlay").name("next marker: overlay").onChange(
-        (value: boolean) => {
+    markerFolder
+        .add({ overlay: nextMarkerIsOverlay }, "overlay")
+        .name("next marker: overlay")
+        .onChange((value: boolean) => {
             nextMarkerIsOverlay = value;
-        }
-    );
+        });
     markerFolder
         .add(
             {

@@ -198,8 +198,7 @@ export const decalLayer = (
         const texel = viewportUV.mul(size).sub(0.5).floor().toConst();
         // Texel-center UV (the established post-chain depth read: outline/
         // ssr sample scene RTT textures through UV math, never .load()).
-        const uvAt = (ox: number, oy: number) =>
-            texel.add(vec2(ox, oy)).add(0.5).div(size);
+        const uvAt = (ox: number, oy: number) => texel.add(vec2(ox, oy)).add(0.5).div(size);
 
         const depth = depthNode.sample(uvAt(0, 0)).r.toConst();
         const viewZ = depthToViewZ(depth, camera).toConst();
@@ -267,18 +266,10 @@ export const decalLayer = (
                 // discontinuities, e.g. the decal running over a box edge).
                 const uvX0 = uv.sub(decalUVOf(unitBoxAt(i, positionAtTexel(uvAt(-1, 0)))));
                 const uvX1 = decalUVOf(unitBoxAt(i, positionAtTexel(uvAt(1, 0)))).sub(uv);
-                const gradX = select(
-                    uvX0.dot(uvX0).lessThan(uvX1.dot(uvX1)),
-                    uvX0,
-                    uvX1
-                );
+                const gradX = select(uvX0.dot(uvX0).lessThan(uvX1.dot(uvX1)), uvX0, uvX1);
                 const uvY0 = uv.sub(decalUVOf(unitBoxAt(i, positionAtTexel(uvAt(0, -1)))));
                 const uvY1 = decalUVOf(unitBoxAt(i, positionAtTexel(uvAt(0, 1)))).sub(uv);
-                const gradY = select(
-                    uvY0.dot(uvY0).lessThan(uvY1.dot(uvY1)),
-                    uvY0,
-                    uvY1
-                );
+                const gradY = select(uvY0.dot(uvY0).lessThan(uvY1.dot(uvY1)), uvY0, uvY1);
 
                 // Explicit-gradient sampling (textureSampleGrad): legal in
                 // non-uniform control flow, and the carrier of the corrected
@@ -325,13 +316,7 @@ export const decalLayer = (
  * stage, i.e. on the raw lit scene), so atmosphere haze, bloom and the tone
  * curve all see the decal.
  */
-export const decalComposite = (
-    colorNode: any,
-    layerTextureNode: TextureNode
-): any => {
+export const decalComposite = (colorNode: any, layerTextureNode: TextureNode): any => {
     const layer = layerTextureNode.rgba.toConst();
-    return vec4(
-        colorNode.rgb.mul(layer.a.oneMinus()).add(layer.rgb),
-        colorNode.a
-    );
+    return vec4(colorNode.rgb.mul(layer.a.oneMinus()).add(layer.rgb), colorNode.a);
 };

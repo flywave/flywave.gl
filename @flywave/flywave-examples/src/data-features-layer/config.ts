@@ -10,7 +10,8 @@ const config: ExampleConfig = {
     titleZh: "运行时要素图层",
     description:
         "Render runtime GeoJSON with FeaturesDataSource: labeled icons, solid lines and text, plus live add/remove of features.",
-    descriptionZh: "用 FeaturesDataSource 渲染运行时 GeoJSON：图标、实线与文字标注，并支持运行时增删要素。",
+    descriptionZh:
+        "用 FeaturesDataSource 渲染运行时 GeoJSON：图标、实线与文字标注，并支持运行时增删要素。",
     thumbnail,
     code: "data-sources",
     order: 4,

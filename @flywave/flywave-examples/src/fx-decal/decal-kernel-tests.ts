@@ -262,13 +262,15 @@ const OVERHEAD_POSE: IPose = {
  * 描述（target + targetDistance + tilt + heading，`MapView.tilt = …` 这类 setter
  * 内部走的就是同一条 lookAt 路径）；描述不可用时退回页面默认机位。
  */
-async function withOverheadPose<T>(mapView: MapView, pose: IPose, body: () => Promise<T>): Promise<T> {
+async function withOverheadPose<T>(
+    mapView: MapView,
+    pose: IPose,
+    body: () => Promise<T>
+): Promise<T> {
     const target = mapView.target;
     const { targetDistance } = mapView;
     const restorable =
-        target.altitude !== undefined &&
-        Number.isFinite(targetDistance) &&
-        targetDistance > 0;
+        target.altitude !== undefined && Number.isFinite(targetDistance) && targetDistance > 0;
     const saved: IPose | null = restorable
         ? {
               latitude: target.latitude,
@@ -338,9 +340,13 @@ const decalCoverageCase: NaniteTestCase = {
                 const onCount = layer === null ? 0 : layer.count(isMagenta);
                 const error = Math.abs(onCount - expected) / expected;
                 if (error > 0.2) {
-                    return `a ${PROBE_HALF * 2} m probe on the plaza covers ${onCount} px, expected ${expected.toFixed(
+                    return `a ${
+                        PROBE_HALF * 2
+                    } m probe on the plaza covers ${onCount} px, expected ${expected.toFixed(
                         0
-                    )} px (${sidePx.toFixed(1)} px per side at ${mpp.toFixed(4)} m/px) — box extent or projection is off`;
+                    )} px (${sidePx.toFixed(1)} px per side at ${mpp.toFixed(
+                        4
+                    )} m/px) — box extent or projection is off`;
                 }
             } finally {
                 mapView.removeDecal(onSurface);
@@ -430,7 +436,9 @@ const decalOrientationCase: NaniteTestCase = {
                     return "the calibration decal texture did not load within 10 s (data URL decode stalled)";
                 }
                 /** 读四个象限中心区的颜色并核对期望（[NW, NE, SW, SE]）。 */
-                const check = async (expected: readonly QuadrantColor[]): Promise<string | null> => {
+                const check = async (
+                    expected: readonly QuadrantColor[]
+                ): Promise<string | null> => {
                     await sleep(SETTLE_MS);
                     const layer = await readLayer(mapView);
                     if (layer === null) {
@@ -438,7 +446,10 @@ const decalOrientationCase: NaniteTestCase = {
                     }
                     const cx = Math.floor(layer.width / 2);
                     const cy = Math.floor(layer.height / 2);
-                    const off = Math.round((QUADRANT_SAMPLE * CALIBRATION_HALF * 2) / metersPerPixel(mapView, layer, OVERHEAD_DISTANCE));
+                    const off = Math.round(
+                        (QUADRANT_SAMPLE * CALIBRATION_HALF * 2) /
+                            metersPerPixel(mapView, layer, OVERHEAD_DISTANCE)
+                    );
                     const samples = {
                         NW: layer.pixel((cy - off) * layer.width + (cx - off)),
                         NE: layer.pixel((cy - off) * layer.width + (cx + off)),
@@ -455,7 +466,9 @@ const decalOrientationCase: NaniteTestCase = {
                     for (let i = 0; i < corners.length; i++) {
                         const corner = corners[i];
                         if (seen[corner].color !== expected[i] || seen[corner].deviation > 0.15) {
-                            return `${corner} reads ${JSON.stringify(samples[corner])} (nearest ${seen[corner].color}), expected ${expected[i]} — seen ${JSON.stringify(seen)}`;
+                            return `${corner} reads ${JSON.stringify(samples[corner])} (nearest ${
+                                seen[corner].color
+                            }), expected ${expected[i]} — seen ${JSON.stringify(seen)}`;
                         }
                     }
                     return null;
@@ -559,7 +572,9 @@ const decalTerrainCase: NaniteTestCase = {
                 if (deep < 0.9) {
                     return `a box ${box.size[0].toFixed(0)} m deep (derived from a ${(
                         relief.max - relief.min
-                    ).toFixed(0)} m relief) covers only ${(deep * 100).toFixed(1)}% of the footprint on the terrain`;
+                    ).toFixed(0)} m relief) covers only ${(deep * 100).toFixed(
+                        1
+                    )}% of the footprint on the terrain`;
                 }
 
                 // ---- 2) 对照：同一位置换成 5 m 浅盒 → 只剩中位高度附近一条窄带 ----

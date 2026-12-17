@@ -114,13 +114,28 @@ import {
     type IVirtualShadowMapPageDepthCacheLevel,
     type IVirtualShadowMapPageDepthCacheState,
     type IVirtualShadowMapPageDepthDrawDecision,
+    type IVsmCasterDirtyInput,
     type VsmAllocatedPage,
     VSM_WORLD_TRANSLATION_EPSILON,
     allocationCoveredByState,
     buildCasterSignature,
     canSkipPageDepthRender,
-    decidePageDepthDrawing
+    decidePageDepthDrawing,
+    mergeDecisionWithCasterDirty
 } from "./VirtualShadowMapPageDepthCache";
+import {
+    type IVsmCasterCacheEntry,
+    type IVsmCasterAttributionResult,
+    type VsmCasterAttribution,
+    type VsmCasterPageRect,
+    buildCasterCacheEntries,
+    computeCasterAttribution,
+    diffCasterCacheEntries
+} from "./VirtualShadowMapCasterCache";
+import {
+    GetVirtualShadowMapCvarBool,
+    VirtualShadowMapDefaultCvarValues
+} from "./VirtualShadowMapSettings";
 import {
     type IVirtualShadowMapPageDepthLevel,
     VirtualShadowMapPageDepthPass
@@ -165,6 +180,13 @@ export interface IVirtualShadowMapViewOptions {
     /** CVar overrides for the array snapshot (scalability preset key + explicit values). */
     scalability?: string;
     cvarOverrides?: Record<string, number | boolean>;
+    /**
+     * Static page cache override for the VIEW layer only (the CPU dirty decision). When
+     * unset, the UE `r.Shadow.Virtual.Cache` CVar decides (default 1 = on). This does NOT
+     * touch the array layer's `IsCacheEnabled`, whose `Cache=0` branch is a separate
+     * configuration - overriding the CVar itself would flip both.
+     */
+    staticPageCache?: boolean;
     /** Extra array options (tests lower the pool / clipmap range). */
     arrayOptions?: Partial<Omit<IVirtualShadowMapArrayOptions, "cvarOverrides" | "scalability">>;
     /** Orchestrator options (stats / serial / hooks). */
@@ -308,6 +330,19 @@ export class VirtualShadowMapView {
     private m_pageDepthCacheState: IVirtualShadowMapPageDepthCacheState | null = null;
     private m_pageDepthRenderCount = 0;
     private m_pageDepthSkipCount = 0;
+
+    /**
+     * UE static page cache (`r.Shadow.Virtual.Cache=1`, the UE default): the previous
+     * frame's caster classification and per-caster page attribution. A caster that changed
+     * (UE `OnPrimitiveUpdated`) invalidates only the pages its own bounds cover - old and
+     * new - while every other page keeps its pooled content. Cleared with the cache state.
+     */
+    private m_casterCacheEntries: IVsmCasterCacheEntry[] = [];
+    private m_casterPageAttribution: VsmCasterAttribution = new Map();
+    /** Structural counters for verification (partial drawings driven by caster changes). */
+    private m_casterPartialDrawCount = 0;
+    private m_casterFullFallbackCount = 0;
+    private m_lastCasterDirtyPageCount = 0;
     /**
      * Why the last frame's page-depth pass could not be skipped (null = skipped or the
      * pass ran with no prior state). See {@link explainSkipMiss}.
@@ -487,12 +522,7 @@ export class VirtualShadowMapView {
         this.m_lastStaticFrameKey = null;
     }
 
-    trySkipStaticFrame(
-        scene: Scene,
-        camera: Camera,
-        _width: number,
-        _height: number
-    ): boolean {
+    trySkipStaticFrame(scene: Scene, camera: Camera, _width: number, _height: number): boolean {
         if (
             this.m_disposed ||
             !this.m_enabled ||
@@ -511,10 +541,7 @@ export class VirtualShadowMapView {
         }
         const key = computeStaticFrameKey(scene, camera, light);
         if (key === null) return false;
-        if (
-            key.a !== this.m_lastStaticFrameKey.a ||
-            key.b !== this.m_lastStaticFrameKey.b
-        ) {
+        if (key.a !== this.m_lastStaticFrameKey.a || key.b !== this.m_lastStaticFrameKey.b) {
             return false;
         }
         // The allocation summary for the last VSM frame can land after that frame's main
@@ -601,6 +628,21 @@ export class VirtualShadowMapView {
         return this.m_lastPageDepthRenderedPages;
     }
 
+    /** Static cache: partial drawings driven by a caster change (UE Cache=1 diagnostics). */
+    get pageDepthCasterPartialDrawCount(): number {
+        return this.m_casterPartialDrawCount;
+    }
+
+    /** Static cache: full redraws forced by caster identity churn (diagnostics). */
+    get pageDepthCasterFullFallbackCount(): number {
+        return this.m_casterFullFallbackCount;
+    }
+
+    /** Static cache: pages the last caster-driven partial drawing rasterized (diagnostics). */
+    get lastPageDepthCasterDirtyPageCount(): number {
+        return this.m_lastCasterDirtyPageCount;
+    }
+
     /** Phase-6 HZB build passes dispatched so far (diagnostics). */
     get hzbBuildCount(): number {
         return this.m_hzbBuildCount;
@@ -648,8 +690,9 @@ export class VirtualShadowMapView {
         );
         // The pass reads the pool through its own render target; sample it through a float
         // blit, the same way the karma page-depth tests do.
-        const { FloatType, RGBAFormat, RenderTarget, QuadMesh, NodeMaterial } =
-            await import("three/webgpu");
+        const { FloatType, RGBAFormat, RenderTarget, QuadMesh, NodeMaterial } = await import(
+            "three/webgpu"
+        );
         const { Fn, textureLoad, ivec2, screenCoordinate, vec4 } = await import("three/tsl");
         const texture = this.m_pageDepthPass.poolTexture;
         const width = texture.width;
@@ -822,6 +865,8 @@ export class VirtualShadowMapView {
             // The pool may have been left half-cleared/half-drawn: forget the provenance so
             // the next frame runs a full drawing instead of skipping against garbage.
             this.m_pageDepthCacheState = null;
+            this.m_casterCacheEntries = [];
+            this.m_casterPageAttribution = new Map();
             if (!this.m_warned) {
                 this.m_warned = true;
                 const message = error instanceof Error ? error.message : String(error);
@@ -909,6 +954,8 @@ export class VirtualShadowMapView {
         this.m_lastFrameData = null;
         this.m_lastStaticFrameKey = null;
         this.m_pageDepthCacheState = null;
+        this.m_casterCacheEntries = [];
+        this.m_casterPageAttribution = new Map();
         this.m_deferredPageDepthAllocations = false;
         this.m_allocatedPagesByHandle.clear();
         this.m_allocationPredictionFrame = -1;
@@ -1004,9 +1051,7 @@ export class VirtualShadowMapView {
             // so the whole summary comes back in a single mapAsync round trip.
             const summaryCapacity = Math.max(1, array.layout.maxPhysicalPages);
             const summaryAttribute = new StorageBufferAttribute(
-                new Uint32Array(
-                    allocationSummaryCountWord(summaryCapacity) + 1
-                ),
+                new Uint32Array(allocationSummaryCountWord(summaryCapacity) + 1),
                 1
             );
             this.m_allocationSummary = {
@@ -1179,11 +1224,28 @@ export class VirtualShadowMapView {
         // relative-to-eye camera translation added back); a camera translation that changes
         // the drawn set is caught by the world-anchored composed matrix compare.
         const casters = collectShadowCasters(scene, camera);
-        const casterSignature = buildCasterSignature(casters, {
+        const cameraTranslation = {
             x: viewInput?.viewOrigin.X ?? 0,
             y: viewInput?.viewOrigin.Y ?? 0,
             z: viewInput?.viewOrigin.Z ?? 0
-        });
+        };
+        const casterSignature = buildCasterSignature(casters, cameraTranslation);
+        // UE static page cache (`r.Shadow.Virtual.Cache`, default 1): classification and
+        // per-caster page attribution for this frame. `Cache=0` leaves the flat-signature
+        // behaviour below bit-identical to the pre-cache implementation. The explicit
+        // `staticPageCache` option overrides the CVar for the view layer alone.
+        const cacheActive =
+            this.options.staticPageCache ??
+            GetVirtualShadowMapCvarBool(
+                this.m_array?.config.cvarValues ?? VirtualShadowMapDefaultCvarValues,
+                "r.Shadow.Virtual.Cache"
+            );
+        let casterEntries: IVsmCasterCacheEntry[] | null = null;
+        let attribution: IVsmCasterAttributionResult | null = null;
+        if (cacheActive) {
+            casterEntries = buildCasterCacheEntries(casters, cameraTranslation);
+            attribution = computeCasterAttribution(cacheLevels, casters, cameraTranslation);
+        }
         const state = this.m_pageDepthCacheState;
         let submittedLevels = levels;
         let drawnPageCount = 0;
@@ -1221,6 +1283,46 @@ export class VirtualShadowMapView {
                 }
                 submittedLevels = this.buildSubmittedLevels(levels, cacheLevels, decision);
                 drawnPageCount = decision.dirtyPageCount;
+            } else if (casterEntries !== null && attribution !== null && !lightChanged) {
+                // Static page cache: the caster set changed. UE invalidates only the pages
+                // the changed primitive overlaps (OnPrimitiveUpdated,
+                // VirtualShadowMapCacheManager.cpp:548-593); the same pages here are the
+                // union of the changed casters' previous and current attribution rectangles,
+                // merged into the structural dirty decision. The sub-epsilon matrix jitter
+                // the flat signature trips on diffuses to "unchanged" here, so camera-driven
+                // RTE noise stops forcing redraws (it used to invalidate the whole pool).
+                const diff = diffCasterCacheEntries(this.m_casterCacheEntries, casterEntries);
+                if (diff.churn > 0.5) {
+                    // Conservative identity-churn guard (scene rebuild remounting casters):
+                    // a full drawing re-derives every page exactly like the pre-cache
+                    // behaviour; the next frame rebuilds the attribution from scratch.
+                    this.m_casterFullFallbackCount++;
+                } else {
+                    const decision = decidePageDepthDrawing(cacheLevels, state, frame.nextData);
+                    const extra = this.buildCasterDirtyInput(cacheLevels, diff, attribution);
+                    const merged = mergeDecisionWithCasterDirty(cacheLevels, decision, extra);
+                    if (merged.nothingToDraw) {
+                        // The changed casters cover no allocated page (their new position
+                        // has no receivers yet): nothing to rasterize, but the next frame's
+                        // diff baseline must be this frame's entries/attribution.
+                        this.m_pageDepthSkipMiss = null;
+                        this.m_pageDepthSkipCount++;
+                        this.reanchorPageDepthCacheState(cacheLevels);
+                        this.m_casterCacheEntries = casterEntries;
+                        this.m_casterPageAttribution = attribution.attribution;
+                        return;
+                    }
+                    submittedLevels = this.buildSubmittedLevels(levels, cacheLevels, merged);
+                    drawnPageCount = merged.dirtyPageCount;
+                    // Only a real caster change counts as caster-driven: a frame whose flat
+                    // signature flapped on RTE noise but whose epsilon diff is unchanged is
+                    // a pure structural drawing (allocation coverage), same as the branch
+                    // above.
+                    if (!diff.unchanged) {
+                        this.m_lastCasterDirtyPageCount = merged.dirtyPageCount;
+                        this.m_casterPartialDrawCount++;
+                    }
+                }
             }
         } else if (state === null) {
             this.m_pageDepthSkipMiss = "no-state";
@@ -1250,10 +1352,7 @@ export class VirtualShadowMapView {
             this.markRenderedPagesDirty(pass, submittedLevels);
             // UE order: UpdateHZB runs at the END of the page-depth rendering
             // (VirtualShadowMapArray.cpp:4383-4385), from the GPU-produced hzbArgs.
-            this.m_renderer.compute(
-                hzbBuild.buildPerPage.kernel,
-                hzbBuild.buildPerPage.dispatch
-            );
+            this.m_renderer.compute(hzbBuild.buildPerPage.kernel, hzbBuild.buildPerPage.dispatch);
             this.m_renderer.compute(
                 hzbBuild.buildPerPageTop.kernel,
                 hzbBuild.buildPerPageTop.dispatch
@@ -1264,6 +1363,12 @@ export class VirtualShadowMapView {
             this.m_hzbCullResults = null;
             this.m_hzbCullRecords = null;
             this.m_cacheManager?.invalidateHZBContents();
+        }
+        // Static cache baselines advance on every non-skipped outcome (full or partial):
+        // the next frame's caster diff compares against what this frame actually drew.
+        if (casterEntries !== null && attribution !== null) {
+            this.m_casterCacheEntries = casterEntries;
+            this.m_casterPageAttribution = attribution.attribution;
         }
         this.m_pageDepthCacheState = {
             composedMatrices: new Map(
@@ -1281,15 +1386,51 @@ export class VirtualShadowMapView {
     }
 
     /**
+     * Builds the per-level caster dirty input from the entry diff: a changed caster
+     * invalidates the union of its previous and current attribution rectangles (UE
+     * invalidates both the pages it leaves and the ones it enters); a removed caster
+     * invalidates its previous rectangle; a degenerate level invalidation marks the level
+     * for a full redraw.
+     */
+    private buildCasterDirtyInput(
+        cacheLevels: IVirtualShadowMapPageDepthCacheLevel[],
+        diff: {
+            changed: ReadonlySet<number>;
+            removed: ReadonlySet<number>;
+            unchanged: boolean;
+        },
+        attribution: IVsmCasterAttributionResult
+    ): Map<number, IVsmCasterDirtyInput> {
+        const input = new Map<number, IVsmCasterDirtyInput>();
+        if (diff.unchanged) return input;
+        const keys = new Set<number>();
+        for (const key of diff.changed) keys.add(key);
+        for (const key of diff.removed) keys.add(key);
+        for (const level of cacheLevels) {
+            if (attribution.degenerateLevels.has(level.handleId)) {
+                input.set(level.handleId, { rects: [], full: true });
+                continue;
+            }
+            const rects: VsmCasterPageRect[] = [];
+            for (const key of keys) {
+                const currentRect = attribution.attribution.get(key)?.get(level.handleId);
+                if (currentRect !== undefined && currentRect !== null) rects.push(currentRect);
+                const previousRect = this.m_casterPageAttribution.get(key)?.get(level.handleId);
+                if (previousRect !== undefined && previousRect !== null) rects.push(previousRect);
+            }
+            if (rects.length > 0) input.set(level.handleId, { rects, full: false });
+        }
+        return input;
+    }
+
+    /**
      * Re-anchors the provenance matrices to the current frame's window after a pure snap-pan
      * skip: the pool content now covers every kept page's CURRENT virtual address (the
      * address offsets compensated the window move), so recording this frame's matrices makes
      * the next settled frame's exact-skip predicate compare equal instead of re-deriving the
      * compensated-pan analysis every frame.
      */
-    private reanchorPageDepthCacheState(
-        cacheLevels: IVirtualShadowMapPageDepthCacheLevel[]
-    ): void {
+    private reanchorPageDepthCacheState(cacheLevels: IVirtualShadowMapPageDepthCacheLevel[]): void {
         const state = this.m_pageDepthCacheState;
         if (state === null) return;
         state.composedMatrices = new Map(
@@ -1354,7 +1495,7 @@ export class VirtualShadowMapView {
         let min = Infinity;
         let max = -1;
         for (const level of levels) {
-            for (const [,, physicalX, physicalY] of level.allocatedPages) {
+            for (const [, , physicalX, physicalY] of level.allocatedPages) {
                 const physicalIndex = physicalY * rowPages + physicalX;
                 if (physicalIndex >= maxPhysicalPages) continue;
                 values[physicalIndex] = 1; // slice 0: dynamic dirty
@@ -1520,8 +1661,8 @@ export class VirtualShadowMapView {
                 // frames). UE culls per instance, so one bad verdict costs one building; until
                 // per-instance draw culling exists, instanced casters stay unculled.
                 if (
-                    (caster.object as unknown as { isInstancedMesh?: boolean })
-                        .isInstancedMesh === true
+                    (caster.object as unknown as { isInstancedMesh?: boolean }).isInstancedMesh ===
+                    true
                 ) {
                     continue;
                 }
@@ -1719,10 +1860,7 @@ export class VirtualShadowMapView {
             }
             this.m_allocationPredictionFrame = latestFrame;
             const state = this.m_pageDepthCacheState;
-            if (
-                state !== null &&
-                !allocationsCoveredBySnapshot(forwarded, state.allocations)
-            ) {
+            if (state !== null && !allocationsCoveredBySnapshot(forwarded, state.allocations)) {
                 this.m_deferredPageDepthAllocations = true;
                 // The readback is async: the camera usually stopped while it was in flight and
                 // the render loop is idle. Ask for one more frame so the deferred full VSM
@@ -1735,7 +1873,11 @@ export class VirtualShadowMapView {
             .then(() => {
                 const latest = this.m_lastSubmission?.frameIndex ?? -1;
                 this.m_allocationReadbackInFlight = false;
-                if (latest > targetFrameIndex && this.m_lastFrameData !== null && !this.m_disposed) {
+                if (
+                    latest > targetFrameIndex &&
+                    this.m_lastFrameData !== null &&
+                    !this.m_disposed
+                ) {
                     // This frame's own scheduleAllocationReadback call was dropped while the
                     // readback was in flight; converge the mirror to the latest page table.
                     this.scheduleAllocationReadback(this.m_lastFrameData, latest);
@@ -1821,16 +1963,11 @@ export class VirtualShadowMapView {
                     const physicalIndex = page[3] * physicalPagesX + page[2];
                     if (physicalIndex < 0 || physicalIndex >= values.length) continue;
                     values[physicalIndex] =
-                        levelBase +
-                        page[1] * VSM_LEVEL0_DIM_PAGES_XY +
-                        page[0] +
-                        1;
+                        levelBase + page[1] * VSM_LEVEL0_DIM_PAGES_XY + page[0] + 1;
                 }
             }
         }
-        flushStorageAttribute(this.m_renderer, attribute, [
-            { start: 0, count: values.length }
-        ]);
+        flushStorageAttribute(this.m_renderer, attribute, [{ start: 0, count: values.length }]);
     }
 
     /** Runs the readiness gate on the page table, right before PropagateMappedMips. */
@@ -2033,15 +2170,13 @@ function explainSkipMiss(
         if (matrix.length !== current.length) return `matrixLen:${level.handleId}`;
         for (let i = 0; i < current.length; ++i) {
             const difference = matrix[i] - current[i];
-            if (
-                i >= 12
-                    ? Math.abs(difference) > VSM_WORLD_TRANSLATION_EPSILON
-                    : difference !== 0
-            ) {
+            if (i >= 12 ? Math.abs(difference) > VSM_WORLD_TRANSLATION_EPSILON : difference !== 0) {
                 return `matrix:${level.handleId}:e${i}:prev=${matrix[i]}:now=${current[i]}`;
             }
         }
-        if (!allocationCoveredByState(level.allocatedPages, state.allocations.get(level.handleId))) {
+        if (
+            !allocationCoveredByState(level.allocatedPages, state.allocations.get(level.handleId))
+        ) {
             return `alloc:${level.handleId}`;
         }
     }
@@ -2114,7 +2249,12 @@ function projectSphereToVirtualPixels(
         if (depth > nearest) nearest = depth;
     }
     // Entirely outside the level's canvas: this level never draws the caster, no request.
-    if (maxX < 0 || maxY < 0 || minX > VSM_VIRTUAL_CANVAS_TEXELS || minY > VSM_VIRTUAL_CANVAS_TEXELS) {
+    if (
+        maxX < 0 ||
+        maxY < 0 ||
+        minX > VSM_VIRTUAL_CANVAS_TEXELS ||
+        minY > VSM_VIRTUAL_CANVAS_TEXELS
+    ) {
         return null;
     }
     // A caster whose bounds dwarf the level's canvas (an InstancedMesh union projected into a
@@ -2283,7 +2423,7 @@ function allocationsCoveredBySnapshot(
 ): boolean {
     const keys = new Set<number>();
     const pack = (handle: number, page: VsmAllocatedPage): number =>
-        ((((handle * 128 + page[0]) * 128 + page[1]) * 1024 + page[2]) * 1024 + page[3]);
+        (((handle * 128 + page[0]) * 128 + page[1]) * 1024 + page[2]) * 1024 + page[3];
     for (const [handle, pages] of snapshot) {
         for (const page of pages) keys.add(pack(handle, page));
     }
@@ -2388,7 +2528,10 @@ function computeStaticFrameKey(
             b = foldStaticNumber(b, world[15 - i]);
         }
         a = foldStaticInt(a, mesh.geometry ? mesh.geometry.id : -1);
-        const material = mesh.material as IMaterialStaticFields | IMaterialStaticFields[] | undefined;
+        const material = mesh.material as
+            | IMaterialStaticFields
+            | IMaterialStaticFields[]
+            | undefined;
         const foldMaterial = (entry: IMaterialStaticFields | undefined): void => {
             if (entry === undefined || entry === null) {
                 a = foldStaticInt(a, -1);

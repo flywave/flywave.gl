@@ -247,7 +247,7 @@ function makeNextData(
     for (const handle of [LEVEL_A, LEVEL_B]) {
         const override = overrides[handle];
         data[handle] = {
-            flags: (override?.keep ?? true) ? 1 : 0,
+            flags: override?.keep ?? true ? 1 : 0,
             nextVirtualShadowMapId: handle,
             pageAddressOffset: [override?.offsetX ?? 0, override?.offsetY ?? 0]
         };

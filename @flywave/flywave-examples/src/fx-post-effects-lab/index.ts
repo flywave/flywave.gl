@@ -283,7 +283,10 @@ function applyLabState(mapView: MapView, state: ILabState): void {
             sepia: { ...state.sepia },
             autoExposure: { ...state.autoExposure },
             localExposure: { ...state.localExposure },
-            fsr: { ...state.fsr, dynamicResolution: { ...state.fsr.dynamicResolution } } satisfies FsrTheme
+            fsr: {
+                ...state.fsr,
+                dynamicResolution: { ...state.fsr.dynamicResolution }
+            } satisfies FsrTheme
         }
     });
     mapView.update();
@@ -382,7 +385,10 @@ function setupLabGui(mapView: MapView): void {
 
     const fsrFolder = gui.addFolder("FSR (temporal upscaler, default)");
     // The fixed ratio only applies while dynamic resolution is off.
-    fsrFolder.add(state.fsr, "ratio", [1.0, 1.3, 1.5, 1.7, 2.0, 3.0]).name("ratio (fixed)").onChange(apply);
+    fsrFolder
+        .add(state.fsr, "ratio", [1.0, 1.3, 1.5, 1.7, 2.0, 3.0])
+        .name("ratio (fixed)")
+        .onChange(apply);
     fsrFolder.add(state.fsr, "sharpness", 0, 1, 0.05).name("sharpness").onChange(apply);
     fsrFolder.open();
 
@@ -391,19 +397,10 @@ function setupLabGui(mapView: MapView): void {
     const dyn = state.fsr.dynamicResolution;
     const dynFolder = gui.addFolder("Dynamic resolution (UE r.DynamicRes)");
     dynFolder.add(dyn, "enabled").name("enabled").onChange(apply);
-    dynFolder
-        .add(dyn, "frameTimeBudgetMs", 5, 50, 0.1)
-        .name("frame budget (ms)")
-        .onChange(apply);
+    dynFolder.add(dyn, "frameTimeBudgetMs", 5, 50, 0.1).name("frame budget (ms)").onChange(apply);
     dynFolder.add(dyn, "targetedHeadRoom", 0, 0.5, 0.01).name("headroom").onChange(apply);
-    dynFolder
-        .add(dyn, "minResolutionFraction", 0.25, 1, 0.01)
-        .name("min scale")
-        .onChange(apply);
-    dynFolder
-        .add(dyn, "maxResolutionFraction", 0.25, 1, 0.01)
-        .name("max scale")
-        .onChange(apply);
+    dynFolder.add(dyn, "minResolutionFraction", 0.25, 1, 0.01).name("min scale").onChange(apply);
+    dynFolder.add(dyn, "maxResolutionFraction", 0.25, 1, 0.01).name("max scale").onChange(apply);
     const dynReadout = dynFolder.add(DYNAMIC_RES_READOUT, "text").name("render scale");
     dynReadout.domElement.style.pointerEvents = "none";
     dynamicResReadoutController = dynReadout;

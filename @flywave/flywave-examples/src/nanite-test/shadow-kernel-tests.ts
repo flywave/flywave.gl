@@ -89,10 +89,7 @@ function pageWpoOffset(
 import { SKIPPED, type NaniteTestCase, type NaniteTestContext } from "./unit-test-types";
 
 type ShadowSystem = {
-    runMirrorCutForTest: (
-        asset: unknown,
-        views: readonly MirrorView[]
-    ) => { decisions: Int8Array };
+    runMirrorCutForTest: (asset: unknown, views: readonly MirrorView[]) => { decisions: Int8Array };
 };
 
 function shadowSystem(): ShadowSystem | null {
@@ -137,7 +134,9 @@ async function snapshotShadowPipelines(
 ): Promise<ShadowPipelineSnapshot[]> {
     const inputs = pipelines.map(pipeline => pipeline.cullInputs());
     const full = pipelines.map(pipeline => pipeline.cullInputsForTest());
-    const readbacks = await Promise.all(pipelines.map(pipeline => pipeline.readbackForTest(renderer as never)));
+    const readbacks = await Promise.all(
+        pipelines.map(pipeline => pipeline.readbackForTest(renderer as never))
+    );
     return pipelines.map((pipeline, i) => ({
         pipeline,
         inputs: inputs[i],
@@ -180,13 +179,15 @@ const HARDWARE_EDGE_PX = 32;
  */
 async function waitForStableShadowCameras(maxFrames = 60): Promise<void> {
     const signature = (): string => {
-        const lights = (
-            (window as unknown as {
+        const lights = ((
+            window as unknown as {
                 naniteTest?: {
                     mapView?: { m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } } };
                 };
-            }).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []
-        ) as Array<{ shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } } }>;
+            }
+        ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []) as Array<{
+            shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } };
+        }>;
         return lights
             .map(light => light.shadow.camera.projectionMatrix.elements[5].toFixed(9))
             .join(",");
@@ -203,7 +204,7 @@ async function waitForStableShadowCameras(maxFrames = 60): Promise<void> {
 
 const shadowCutCase: NaniteTestCase = {
     name: "shadowCut: every cluster a shadow view's GPU cut draws is a drawn cluster of the CPU mirror cut under the same shadow view; view = ortho + depth clamp, LOD target = main target × 2^NaniteLODBias (UE per-shadow-view FPackedView)",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
         if (!shadow) return SKIPPED;
         const view = shadow.lastView;
@@ -212,7 +213,8 @@ const shadowCutCase: NaniteTestCase = {
         if (!system) return "nanite system not reachable";
         const assets = pageAssets();
         const mainEdgePx =
-            ctx.pipelines.find(pipeline => pipeline.cullInputs())?.cullInputs()?.view.hardwareEdgePx ?? null;
+            ctx.pipelines.find(pipeline => pipeline.cullInputs())?.cullInputs()?.view
+                .hardwareEdgePx ?? null;
         // 级联投影稳态：行表的 k 来自 prepare 时的相机，快照时相机还在漂（closestObjectSize
         // 钳制瞬态）会让两者错位——先等稳态再快照
         await waitForStableShadowCameras();
@@ -222,15 +224,15 @@ const shadowCutCase: NaniteTestCase = {
         // 多视图合批（UE FMultiViewDim）：行 = (实例 × 视图)，每行的 ViewToPixels 用【自己级联】的
         // 相机（合并灯表 → shadow 相机）；旧版逐视图路径没有灯表 → 全部行用当前钩子的单相机
         type CascadeCam = { projectionMatrix: { elements: ArrayLike<number> } };
-        const mergedLights = (
-            (
-                window as unknown as {
-                    naniteTest?: {
-                        mapView?: { m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } } };
-                    };
-                }
-            ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? null
-        ) as Array<{ shadow: { camera: CascadeCam } }> | null;
+        const mergedLights = ((
+            window as unknown as {
+                naniteTest?: {
+                    mapView?: { m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } } };
+                };
+            }
+        ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? null) as Array<{
+            shadow: { camera: CascadeCam };
+        }> | null;
         const cascadeCameras: CascadeCam[] =
             mergedLights && mergedLights.length > 0
                 ? mergedLights.map(light => light.shadow.camera)
@@ -238,93 +240,117 @@ const shadowCutCase: NaniteTestCase = {
         // FPackedView::UpdateLODScales（NaniteShared.cpp:195）：ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSizeY。
         // 期望值取【prepare 时】管线自己记录的逐视图 k（锚点）：CSM 级联范围随 closestObjectSize
         // 逐帧重推导，快照时刻的相机投影可能与 prepare 时不同（瞬态），锚点才是"计算时用的参数"。
-        const kExpectedFor = (pipeline: GpuCutPipeline, rows: { viewId: Uint32Array }, row: number): number =>
-            pipeline.preparedViewKs[rows.viewId[row]] ?? 0;
+        const kExpectedFor = (
+            pipeline: GpuCutPipeline,
+            rows: { viewId: Uint32Array },
+            row: number
+        ): number => pipeline.preparedViewKs[rows.viewId[row]] ?? 0;
         // 漂移重试：closestObjectSize 钳制瞬态会让 prepare 时锚点与快照时相机错位——失效重跑
         // prepare（锚点随当前相机更新）后再校验；收敛后仍漂 = 真 bug
         const checkOnce = async (): Promise<string | null> => {
-        let snapshots = await snapshotShadowPipelines(shadow.pipelines, ctx.renderer);
-        let drifted = false;
-        let checked = 0;
-        let mismatch = 0;
-        let first = "";
-        let perPipelineDrift = "";
-        for (const { pipeline, inputs, full, readback } of snapshots) {
-            if (!inputs || !full || inputs.count === 0) continue;
-            // Initializer.Flags = ShouldClampToNearPlane() ? 0 : NANITE_VIEW_FLAG_NEAR_CLIP（级联 = 深度钳制）
-            if (inputs.view.ortho !== 1) {
-                return `shadow view is not flagged orthographic (ortho = ${inputs.view.ortho})`;
-            }
-            if (inputs.view.nearClip !== false) {
-                return "shadow view has near clipping enabled — cascade views must clamp to the near plane (UE ShouldClampToNearPlane)";
-            }
-            // MinPixelsPerEdgeHW 不乘 MaxPixelsPerEdgeMultipler：与主视图同值（含台架的纯软件档 +∞）
-            if (mainEdgePx === null) {
-                return "no main-view pipeline to read the hardware routing threshold from";
-            }
-            if (inputs.view.hardwareEdgePx !== mainEdgePx) {
-                return `hardware routing threshold in the shadow view is ${inputs.view.hardwareEdgePx}px but the main view's is ${mainEdgePx}px — UE keeps MinPixelsPerEdgeHW (default ${HARDWARE_EDGE_PX}) out of the shadow LOD multiplier`;
-            }
-            for (let i = 0; i < inputs.count; i++) {
-                const target = full.k[i] / inputs.kOverTarget(i);
-                if (!(Math.abs(target - expectedTarget) <= 1e-6 * expectedTarget)) {
-                    return `instance ${i}: shadow LOD target ${target} ≠ main target × 2^bias = ${expectedTarget}`;
+            let snapshots = await snapshotShadowPipelines(shadow.pipelines, ctx.renderer);
+            let drifted = false;
+            let checked = 0;
+            let mismatch = 0;
+            let first = "";
+            let perPipelineDrift = "";
+            for (const { pipeline, inputs, full, readback } of snapshots) {
+                if (!inputs || !full || inputs.count === 0) continue;
+                // Initializer.Flags = ShouldClampToNearPlane() ? 0 : NANITE_VIEW_FLAG_NEAR_CLIP（级联 = 深度钳制）
+                if (inputs.view.ortho !== 1) {
+                    return `shadow view is not flagged orthographic (ortho = ${inputs.view.ortho})`;
                 }
-                const anchorK = kExpectedFor(pipeline, full, i);
-                if (!(Math.abs(full.k[i] - anchorK) <= 1e-6 * Math.max(1e-9, anchorK))) {
-                    // 行 k 与锚点不一致 = 行/视图映射错位（真 bug）
-                    return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ the prepared anchor ${anchorK} for that view — row/view mapping mismatch`;
+                if (inputs.view.nearClip !== false) {
+                    return "shadow view has near clipping enabled — cascade views must clamp to the near plane (UE ShouldClampToNearPlane)";
                 }
-                const liveK = 0.5 * (cascadeCameras[full.viewId[i]] ?? view.camera).projectionMatrix.elements[5] * view.height;
-                if (Math.abs(anchorK - liveK) > 1e-6 * Math.max(1e-9, liveK)) {
-                    // 锚点与当前相机不一致 = closestObjectSize 钳制瞬态（级联范围逐帧重推导还没收敛）
-                    drifted = true;
-                    perPipelineDrift = `anchor ${anchorK.toFixed(2)} vs live ${liveK.toFixed(2)} m·px (view ${full.viewId[i]}, prepare viewSize ${inputs.view.viewSize[0]}x${inputs.view.viewSize[1]}, snapshot ${view.width}x${view.height})`;
-                    break;
+                // MinPixelsPerEdgeHW 不乘 MaxPixelsPerEdgeMultipler：与主视图同值（含台架的纯软件档 +∞）
+                if (mainEdgePx === null) {
+                    return "no main-view pipeline to read the hardware routing threshold from";
                 }
-            }
-            if (drifted) break;
-            const resource = pipeline.resource;
-            const asset = assets.find(candidate => candidate.resource === resource);
-            if (!asset) return "shadow pipeline resource not found among the page's meshes";
-            for (const [instanceId, clusters] of drawnClusters({ pipeline, inputs, full, readback })) {
-                const instanceView: MirrorView = {
-                    viewForward: inputs.view.viewForward,
-                    nearPlane: inputs.view.near,
-                    minScale: inputs.minScale(instanceId),
-                    maxScale: inputs.maxScale(instanceId),
-                    model: inputs.model(instanceId),
-                    kOverTarget: inputs.kOverTarget(instanceId),
-                    ortho: inputs.view.ortho > 0.5
-                };
-                const result = system.runMirrorCutForTest(asset, [instanceView]);
-                for (const c of clusters) {
-                    checked++;
-                    if (result.decisions[c] !== 1) {
-                        mismatch++;
-                        if (!first) {
-                            const verdict = ["pruned", "drawn", "descend", "unreached"][
-                                result.decisions[c] === -1 ? 3 : result.decisions[c]
-                            ];
-                            first = `instance ${instanceId} cluster ${c} (page ${resource.clusterPageOf(c)}, level ${resource.clusterMisc(c)[0]}): the shadow cut drew it but the mirror cut says ${verdict}`;
+                if (inputs.view.hardwareEdgePx !== mainEdgePx) {
+                    return `hardware routing threshold in the shadow view is ${inputs.view.hardwareEdgePx}px but the main view's is ${mainEdgePx}px — UE keeps MinPixelsPerEdgeHW (default ${HARDWARE_EDGE_PX}) out of the shadow LOD multiplier`;
+                }
+                for (let i = 0; i < inputs.count; i++) {
+                    const target = full.k[i] / inputs.kOverTarget(i);
+                    if (!(Math.abs(target - expectedTarget) <= 1e-6 * expectedTarget)) {
+                        return `instance ${i}: shadow LOD target ${target} ≠ main target × 2^bias = ${expectedTarget}`;
+                    }
+                    const anchorK = kExpectedFor(pipeline, full, i);
+                    if (!(Math.abs(full.k[i] - anchorK) <= 1e-6 * Math.max(1e-9, anchorK))) {
+                        // 行 k 与锚点不一致 = 行/视图映射错位（真 bug）
+                        return `instance ${i} (view ${full.viewId[i]}): ViewToPixels ${full.k[i]} ≠ the prepared anchor ${anchorK} for that view — row/view mapping mismatch`;
+                    }
+                    const liveK =
+                        0.5 *
+                        (cascadeCameras[full.viewId[i]] ?? view.camera).projectionMatrix
+                            .elements[5] *
+                        view.height;
+                    if (Math.abs(anchorK - liveK) > 1e-6 * Math.max(1e-9, liveK)) {
+                        // 锚点与当前相机不一致 = closestObjectSize 钳制瞬态（级联范围逐帧重推导还没收敛）
+                        drifted = true;
+                        perPipelineDrift = `anchor ${anchorK.toFixed(2)} vs live ${liveK.toFixed(
+                            2
+                        )} m·px (view ${full.viewId[i]}, prepare viewSize ${
+                            inputs.view.viewSize[0]
+                        }x${inputs.view.viewSize[1]}, snapshot ${view.width}x${view.height})`;
+                        break;
+                    }
+                }
+                if (drifted) break;
+                const resource = pipeline.resource;
+                const asset = assets.find(candidate => candidate.resource === resource);
+                if (!asset) return "shadow pipeline resource not found among the page's meshes";
+                for (const [instanceId, clusters] of drawnClusters({
+                    pipeline,
+                    inputs,
+                    full,
+                    readback
+                })) {
+                    const instanceView: MirrorView = {
+                        viewForward: inputs.view.viewForward,
+                        nearPlane: inputs.view.near,
+                        minScale: inputs.minScale(instanceId),
+                        maxScale: inputs.maxScale(instanceId),
+                        model: inputs.model(instanceId),
+                        kOverTarget: inputs.kOverTarget(instanceId),
+                        ortho: inputs.view.ortho > 0.5
+                    };
+                    const result = system.runMirrorCutForTest(asset, [instanceView]);
+                    for (const c of clusters) {
+                        checked++;
+                        if (result.decisions[c] !== 1) {
+                            mismatch++;
+                            if (!first) {
+                                const verdict = ["pruned", "drawn", "descend", "unreached"][
+                                    result.decisions[c] === -1 ? 3 : result.decisions[c]
+                                ];
+                                first = `instance ${instanceId} cluster ${c} (page ${resource.clusterPageOf(
+                                    c
+                                )}, level ${
+                                    resource.clusterMisc(c)[0]
+                                }): the shadow cut drew it but the mirror cut says ${verdict}`;
+                            }
                         }
                     }
                 }
             }
-        }
-        if (drifted) {
-            return `DRIFT: cascade extents transient not converged (${perPipelineDrift})`;
-        }
-        if (checked === 0) return "the shadow view drew no cluster";
-        if (mismatch > 0) {
-            return `${mismatch} of ${checked} shadow-drawn clusters are not drawn clusters of the mirror cut — first: ${first}`;
-        }
-        return null;
+            if (drifted) {
+                return `DRIFT: cascade extents transient not converged (${perPipelineDrift})`;
+            }
+            if (checked === 0) return "the shadow view drew no cluster";
+            if (mismatch > 0) {
+                return `${mismatch} of ${checked} shadow-drawn clusters are not drawn clusters of the mirror cut — first: ${first}`;
+            }
+            return null;
         };
         // 钳制瞬态（closestObjectSize 逐帧重推导）会让锚点与快照时相机错位：失效重跑 prepare
         // （锚点随当前相机更新）后重试；收敛后仍漂 = 真 bug
         let outcome = await checkOnce();
-        for (let attempt = 0; outcome !== null && outcome.startsWith("DRIFT") && attempt < 4; attempt++) {
+        for (
+            let attempt = 0;
+            outcome !== null && outcome.startsWith("DRIFT") && attempt < 4;
+            attempt++
+        ) {
             for (const pipeline of shadow.pipelines) pipeline.invalidateCut();
             await waitForStableShadowCameras();
             await new Promise(resolve => requestAnimationFrame(resolve));
@@ -356,7 +382,12 @@ function multiply(a: ArrayLike<number>, b: ArrayLike<number>): number[] {
 }
 
 /** 列主序 4×4 矩阵 × 列向量 (x, y, z, 1) → 裁剪位置 */
-function project(m: ArrayLike<number>, x: number, y: number, z: number): [number, number, number, number] {
+function project(
+    m: ArrayLike<number>,
+    x: number,
+    y: number,
+    z: number
+): [number, number, number, number] {
     return [
         m[0] * x + m[4] * y + m[8] * z + m[12],
         m[1] * x + m[5] * y + m[9] * z + m[13],
@@ -383,7 +414,7 @@ const DEPTH_TOL = 2e-5;
 
 const shadowDepthCase: NaniteTestCase = {
     name: "shadowDepth: the shadow view's depth-only raster buffer (UE EOutputBufferMode::DepthOnly) holds, at pixel centres covered by opaque software-visible triangles, a surface at least as near as that triangle — never empty, never farther (reversed-Z)",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
         if (!shadow || !shadow.lastView || !shadow.depth) return SKIPPED;
         const rasters = shadow.rasters.filter(candidate => candidate.hasDispatched);
@@ -410,7 +441,10 @@ const shadowDepthCase: NaniteTestCase = {
 
         // 与 NaniteSoftwareRaster.onScenePass 同一份视/投影：投影 = 阴影相机当帧 projectionMatrix，
         // 视 = matrixWorldInverse
-        const viewProjection = multiply(camera.projectionMatrix.elements, camera.matrixWorldInverse.elements);
+        const viewProjection = multiply(
+            camera.projectionMatrix.elements,
+            camera.matrixWorldInverse.elements
+        );
         const viewport: [number, number] = [width, height];
         const random = makeRandom(20261205);
         let sampled = 0;
@@ -427,7 +461,9 @@ const shadowDepthCase: NaniteTestCase = {
             const positions = resource.positions();
             const records: Array<ReturnType<typeof unpackVisibleClusterWords>> = [];
             for (let k = 0; k + 1 < readback.software.length; k += 2) {
-                records.push(unpackVisibleClusterWords(readback.software[k], readback.software[k + 1]));
+                records.push(
+                    unpackVisibleClusterWords(readback.software[k], readback.software[k + 1])
+                );
             }
             // 随机打乱后顺序取用，直到三角形预算用完
             for (let i = records.length - 1; i > 0; i--) {
@@ -445,7 +481,10 @@ const shadowDepthCase: NaniteTestCase = {
                 const indices = resource.clusterIndices(c);
                 const triMaterials = resource.clusterTriMaterials(c);
                 const arenaBase = resource.clusterArenaBase(c);
-                const model = full.model.subarray(record.instanceId * 16, record.instanceId * 16 + 16);
+                const model = full.model.subarray(
+                    record.instanceId * 16,
+                    record.instanceId * 16 + 16
+                );
                 for (let t = 0; t < indexCount / 3 && triangles < MAX_TRIANGLES; t++) {
                     const material = materials[triMaterials[t]];
                     // 只用不透明材质（alphaMode 缺省 = OPAQUE，同 NaniteResolveMaterial 的口径）：
@@ -455,20 +494,35 @@ const shadowDepthCase: NaniteTestCase = {
                     for (let k = 0; k < 3; k++) {
                         const v = arenaBase + indices[t * 3 + k];
                         // TranslatedWorld = LocalToTranslatedWorld × pos（+ WPO）；clip = TranslatedWorldToClip × TranslatedWorld
-                        const world = project(model, positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]);
-                        const wpoOffset = wpoOn ? pageWpoOffset(record.instanceId, [world[0], world[1], world[2]]) : null;
+                        const world = project(
+                            model,
+                            positions[v * 3],
+                            positions[v * 3 + 1],
+                            positions[v * 3 + 2]
+                        );
+                        const wpoOffset = wpoOn
+                            ? pageWpoOffset(record.instanceId, [world[0], world[1], world[2]])
+                            : null;
                         if (wpoOffset === "missing") {
                             return `instance ${record.instanceId} cluster ${c} carries NANITE_CULLING_FLAG_ENABLE_WPO but the page exposes no CPU twin of its WPO hook (naniteTest.wpo.offsetOf)`;
                         }
                         const wx = world[0] + (wpoOffset ? wpoOffset[0] : 0);
                         const wy = world[1] + (wpoOffset ? wpoOffset[1] : 0);
                         const wz = world[2] + (wpoOffset ? wpoOffset[2] : 0);
-                        verts.push(subpixelCoordinates(project(viewProjection, wx, wy, wz), viewport));
+                        verts.push(
+                            subpixelCoordinates(project(viewProjection, wx, wy, wz), viewport)
+                        );
                     }
                     // 与光栅内核同一套纯函数（NaniteRasterizerTriangle.ts 的 CPU 孪生）：顶点变换 →
                     // CalculateSubpixelCoordinates → SetupTriangle → RasterizeTri_Adaptive
                     // （UE SetupTriangle<!NANITE_TWO_SIDED>：单面材质剔除背面）
-                    const tri = setupTriangleCpu(verts[0], verts[1], verts[2], material.doubleSided !== true, viewport);
+                    const tri = setupTriangleCpu(
+                        verts[0],
+                        verts[1],
+                        verts[2],
+                        material.doubleSided !== true,
+                        viewport
+                    );
                     if (!tri.valid) continue;
                     const covered: Array<[number, number, number]> = [];
                     rasterizeTriAdaptive(
@@ -478,7 +532,9 @@ const shadowDepthCase: NaniteTestCase = {
                             covered.push([
                                 x,
                                 y,
-                                tri.depthPlane[0] + tri.depthPlane[1] * cBary[1] + tri.depthPlane[2] * cBary[2]
+                                tri.depthPlane[0] +
+                                    tri.depthPlane[1] * cBary[1] +
+                                    tri.depthPlane[2] * cBary[2]
                             ]);
                         },
                         false,
@@ -486,7 +542,11 @@ const shadowDepthCase: NaniteTestCase = {
                     );
                     triangles++;
                     const stride = Math.max(1, Math.floor(covered.length / SAMPLES_PER_TRIANGLE));
-                    for (let k = 0; k < covered.length && k / stride < SAMPLES_PER_TRIANGLE; k += stride) {
+                    for (
+                        let k = 0;
+                        k < covered.length && k / stride < SAMPLES_PER_TRIANGLE;
+                        k += stride
+                    ) {
                         const [x, y, triangleDepth] = covered[k];
                         if (x < 0 || y < 0 || x >= width || y >= height) continue;
                         const stored = storedDepth[y * width + x];
@@ -494,7 +554,15 @@ const shadowDepthCase: NaniteTestCase = {
                         if (stored <= 0 || stored < triangleDepth - DEPTH_TOL) {
                             violations++;
                             if (!first) {
-                                first = `pixel (${x}, ${y}) of instance ${record.instanceId} cluster ${c} triangle ${t} (depth ${triangleDepth.toFixed(6)}, ${covered.length} covered pixels) holds ${stored <= 0 ? "no surface" : `a farther surface ${stored.toFixed(6)}`}`;
+                                first = `pixel (${x}, ${y}) of instance ${
+                                    record.instanceId
+                                } cluster ${c} triangle ${t} (depth ${triangleDepth.toFixed(6)}, ${
+                                    covered.length
+                                } covered pixels) holds ${
+                                    stored <= 0
+                                        ? "no surface"
+                                        : `a farther surface ${stored.toFixed(6)}`
+                                }`;
                             }
                         }
                     }
@@ -525,7 +593,7 @@ const EMIT_TOL = 4e-6;
 
 const shadowEmitCase: NaniteTestCase = {
     name: "shadowEmit: every pixel the shadow view's depth-only raster covers is emitted into the shadow map with the same depth (UE NaniteEmitShadow.usf: DepthInt != 0 → OutDepth = DeviceZ, else discard)",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
         if (!shadow || !shadow.lastView || !shadow.depth) return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
@@ -613,7 +681,10 @@ const shadowEmitCase: NaniteTestCase = {
             .mul(uint(height))
             .add(uint(int(floor(screenCoordinate.x))));
         // bitcast 的返回类型在 @types/three 里是 BitcastNode（无标量类型参数），按语义收窄成 float
-        const deviceZ = bitcast(depth.depthRead.element(pixel), "float") as unknown as Node<"float">;
+        const deviceZ = bitcast(
+            depth.depthRead.element(pixel),
+            "float"
+        ) as unknown as Node<"float">;
         const compareRun = sampleShadowMap([
             sub(deviceZ, uTolerance),
             add(deviceZ, uTolerance),
@@ -686,4 +757,8 @@ const shadowEmitCase: NaniteTestCase = {
     }
 };
 
-export const shadowKernelCases: readonly NaniteTestCase[] = [shadowCutCase, shadowDepthCase, shadowEmitCase];
+export const shadowKernelCases: readonly NaniteTestCase[] = [
+    shadowCutCase,
+    shadowDepthCase,
+    shadowEmitCase
+];

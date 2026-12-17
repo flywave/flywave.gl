@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { generateJitterSequence } from './halton';
+import { generateJitterSequence } from "./halton";
 
 /**
  * Computes the jitter phase count for a given upscale ratio, following the

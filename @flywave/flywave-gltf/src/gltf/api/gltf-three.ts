@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
-import { FlywaveStandardMaterial } from "@flywave/flywave-materials";
+import { applyAlphaCutoutMipsToTexture, FlywaveStandardMaterial } from "@flywave/flywave-materials";
 import {
     type Camera,
     type InstancedBufferAttribute,
@@ -235,11 +235,9 @@ function createDefaultMaterial(
     // glTF 2.0 规范:MASK 未指定 alphaCutoff 时默认 0.5(兜底 0 = 永不
     // 裁剪,半透明边缘像素全部漏出 → 植被叶片黑边)
     const alphaTest = gltfMaterial.alphaCutoff ?? (gltfMaterial.alphaMode === "MASK" ? 0.5 : 0);
-    // Masked (alpha-tested) content keeps its coverage at distance when the
-    // material can fade the cutoff with the sampled mip level; give it the
-    // base color texture + UV channel it needs (see FlywaveStandardMaterial).
-    const baseColorInfo = gltfMaterial.pbrMetallicRoughness?.baseColorTexture;
-    const baseColorTexture = baseColorInfo ? textureMap.get(baseColorInfo.texture.id) : undefined;
+    // Masked (alpha-tested) content keeps its coverage at distance via the
+    // base color texture's cutout mip chain (RGB dilation + alpha coverage
+    // scaling, applied in applyPbrProperties); the material keeps a fixed cutoff.
     // FlywaveStandardMaterial extends MeshStandardNodeMaterial and applies the
     // engine's per-pixel SSAO factor to the final lit output (sky/background
     // pixels never pass through a material, so they are exempt by construction).
@@ -250,15 +248,7 @@ function createDefaultMaterial(
         alphaTest,
         depthWrite: gltfMaterial.alphaMode !== "BLEND",
         roughness: 1.0,
-        metalness: 1.0,
-        ...(gltfMaterial.alphaMode === "MASK" && baseColorTexture
-            ? {
-                  alphaCoverage: {
-                      texture: baseColorTexture,
-                      uvChannel: baseColorInfo?.texCoord ?? 0
-                  }
-              }
-            : {})
+        metalness: 1.0
     });
 
     applyPbrProperties(gltfMaterial, material, textureMap);
@@ -319,6 +309,14 @@ function applyPbrProperties(
         if (source) {
             const texture = withColorSpace(source, SRGBColorSpace);
             material.map = withTexCoordChannel(texture, pbr.baseColorTexture.texCoord);
+            if (gltfMaterial.alphaMode === "MASK") {
+                // UE-style cutout mip chain: dilate RGB into transparent texels and
+                // scale mip channels to preserve alpha coverage at a fixed cutoff.
+                applyAlphaCutoutMipsToTexture(material.map, {
+                    srgb: material.map.colorSpace === SRGBColorSpace,
+                    dilateMinAlpha: material.alphaTest
+                });
+            }
             // glTF MASK cutout relies solely on the baseColor texture's own
             // alpha channel × alphaTest. Do NOT also assign alphaMap: in the
             // WebGPU/TSL pipeline opacity composes as `opacity × alphaMap`

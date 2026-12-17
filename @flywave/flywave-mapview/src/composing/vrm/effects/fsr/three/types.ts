@@ -1,11 +1,11 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import type { Texture } from 'three';
+import type { Texture } from "three";
 import type {
     DispatchInputs as CoreDispatchInputs,
     GuideDispatchInputs as CoreGuideDispatchInputs,
-    TemporalGuides as CoreTemporalGuides,
-} from '../core/types';
+    TemporalGuides as CoreTemporalGuides
+} from "../core/types";
 
 export {
     DebugView,
@@ -15,8 +15,8 @@ export {
     type DepthMode,
     type UpscalePath,
     type UpscalerConfig,
-    type UpscalerDeviceLike,
-} from '../core/types';
+    type UpscalerDeviceLike
+} from "../core/types";
 
 /**
  * Per-frame inputs consumed by {@link Upscaler.dispatch}. All textures are

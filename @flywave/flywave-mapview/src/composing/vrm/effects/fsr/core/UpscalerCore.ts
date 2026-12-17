@@ -1,9 +1,9 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
 import { historyWeightClampUniforms } from "./historyWeightClamp";
-import { ComputePass } from './internal/ComputePass';
-import { notReadyError } from './initializationError';
-import { ConstantsBuffer } from './internal/ConstantsBuffer';
+import { ComputePass } from "./internal/ComputePass";
+import { notReadyError } from "./initializationError";
+import { ConstantsBuffer } from "./internal/ConstantsBuffer";
 // this port always meters via the taps form (see _everyTexelWanted). The
 // every-texel machinery below stays structurally intact but is inert: the
 // constructor forces the 'taps' metering, so the construction path here can
@@ -14,11 +14,11 @@ type EveryTexelExposure = {
     resize(width: number, height: number): Promise<void> | void;
     encodePass(encoder: unknown, params: unknown): void;
 };
-import { GpuTimer } from './internal/GpuTimer';
-import { JitterSequence } from './math/jitter';
-import { getQualityModeRatio, getRenderResolution } from './math/resolution';
-import { ACCUMULATE_SHADER } from './shaders/accumulate';
-import { BLIT_SHADER } from './shaders/blit';
+import { GpuTimer } from "./internal/GpuTimer";
+import { JitterSequence } from "./math/jitter";
+import { getQualityModeRatio, getRenderResolution } from "./math/resolution";
+import { ACCUMULATE_SHADER } from "./shaders/accumulate";
+import { BLIT_SHADER } from "./shaders/blit";
 import {
     FLAG_AUTO_EXPOSURE,
     FLAG_EXTERNAL_EXPOSURE,
@@ -30,16 +30,20 @@ import {
     FLAG_RESET,
     FLAG_REVERSED_DEPTH,
     FLAG_SHADING_CHANGE,
-    FLAG_SHADING_PRIME,
-} from './shaders/common';
-import { DEBUG_SHADER } from './shaders/debug';
-import { EASU_SHADER } from './shaders/easu';
-import { GENERATE_REACTIVE_SHADER } from './shaders/generateReactive';
-import { LUMINANCE_PYRAMID_SHADER } from './shaders/luminancePyramid';
-import { RCAS_SHADER } from './shaders/rcas';
-import { DEPTH_CLIP_SHADER, RECONSTRUCT_LINEAR_SHADER, RECONSTRUCT_SHADER } from './shaders/reconstruct';
+    FLAG_SHADING_PRIME
+} from "./shaders/common";
+import { DEBUG_SHADER } from "./shaders/debug";
+import { EASU_SHADER } from "./shaders/easu";
+import { GENERATE_REACTIVE_SHADER } from "./shaders/generateReactive";
+import { LUMINANCE_PYRAMID_SHADER } from "./shaders/luminancePyramid";
+import { RCAS_SHADER } from "./shaders/rcas";
+import {
+    DEPTH_CLIP_SHADER,
+    RECONSTRUCT_LINEAR_SHADER,
+    RECONSTRUCT_SHADER
+} from "./shaders/reconstruct";
 import { DEFAULT_RUNTIME_SETTINGS } from "./settings";
-import { SHADING_CHANGE_SHADER } from './shaders/shadingChange';
+import { SHADING_CHANGE_SHADER } from "./shaders/shadingChange";
 import {
     DebugView,
     QualityMode,
@@ -52,9 +56,14 @@ import {
     type RuntimeSettings,
     type TemporalGuides,
     type UpscalePath,
-    type UpscalerDeviceLike,
-} from './types';
-import { createDeviceTextureAllocator, type CoreTexture, type CoreTextureFormat, type TextureAllocator } from './textures';
+    type UpscalerDeviceLike
+} from "./types";
+import {
+    createDeviceTextureAllocator,
+    type CoreTexture,
+    type CoreTextureFormat,
+    type TextureAllocator
+} from "./textures";
 
 const EMPTY_TIMINGS: ReadonlyMap<string, number> = new Map();
 
@@ -63,14 +72,19 @@ const EMPTY_TIMINGS: ReadonlyMap<string, number> = new Map();
 function isPerspective(camera: FrameCamera): boolean {
     if (camera.perspective !== undefined) return camera.perspective;
     if (camera.projection) return camera.projection[15] === 0;
-    throw new Error('@pmndrs/upscaler: FrameCamera needs `perspective` or a `projection` matrix.');
+    throw new Error("@pmndrs/upscaler: FrameCamera needs `perspective` or a `projection` matrix.");
 }
 
 // Formats a linear-depth input may have: float formats bind to the variant's
 // `texture_2d<f32>` (read with textureLoad only, so unfilterable r32float is
 // fine). Normalized formats would bind too but can't hold a view distance.
 const LINEAR_DEPTH_FORMATS: ReadonlySet<string> = new Set([
-    'r16float', 'r32float', 'rg16float', 'rg32float', 'rgba16float', 'rgba32float',
+    "r16float",
+    "r32float",
+    "rg16float",
+    "rg32float",
+    "rgba16float",
+    "rgba32float"
 ]);
 
 /**
@@ -83,19 +97,23 @@ const LINEAR_DEPTH_FORMATS: ReadonlySet<string> = new Set([
  * @internal
  */
 export function depthInputError(format: GPUTextureFormat, mode: DepthMode): string | null {
-    const hardware = format.startsWith('depth');
-    if (mode === 'linear') {
+    const hardware = format.startsWith("depth");
+    if (mode === "linear") {
         if (LINEAR_DEPTH_FORMATS.has(format)) return null;
-        return `@pmndrs/upscaler: depthMode 'linear' expects a float color texture holding view distance ` +
+        return (
+            `@pmndrs/upscaler: depthMode 'linear' expects a float color texture holding view distance ` +
             `in .r (r32float recommended), got '${format}'` +
-            (hardware ? " — a hardware depth texture needs depthMode 'hardware'." : '.');
+            (hardware ? " — a hardware depth texture needs depthMode 'hardware'." : ".")
+        );
     }
     // Hardware mode only names the likely mistake — a single-channel float
     // (linear depth with the mode left at its default); anything else keeps
     // the pre-depthMode behaviour exactly.
-    if (format !== 'r32float' && format !== 'r16float') return null;
-    return `@pmndrs/upscaler: the depth input is '${format}', not a depth texture — ` +
-        "linear view depth needs depthMode: 'linear' (device depth in a float texture is not supported).";
+    if (format !== "r32float" && format !== "r16float") return null;
+    return (
+        `@pmndrs/upscaler: the depth input is '${format}', not a depth texture — ` +
+        "linear view depth needs depthMode: 'linear' (device depth in a float texture is not supported)."
+    );
 }
 
 /** Construction options for {@link UpscalerCore}. */
@@ -131,7 +149,12 @@ export interface UpscalerCoreOptions<THandle = GPUTexture> {
 }
 
 /** Bench-only exposure metering forms (EveryTexelExposure, NEXT-STEPS §17). */
-type ExposureMetering = 'taps' | 'every-texel' | 'every-texel-no-deadband' | 'every-quad' | 'every-quad-no-deadband';
+type ExposureMetering =
+    | "taps"
+    | "every-texel"
+    | "every-texel-no-deadband"
+    | "every-quad"
+    | "every-quad-no-deadband";
 
 // Auto-exposure meters every render texel up to this many (2^19 = 524,288,
 // ≈960×540), and the 1024 bilinear taps above (NEXT-STEPS §17). The taps' jitter
@@ -162,8 +185,11 @@ export function everyTexelGate(width: number, height: number): boolean {
  */
 export function everyTexelSupported(device: UpscalerDeviceLike): boolean {
     const limits = device.limits;
-    return limits.maxComputeInvocationsPerWorkgroup >= 256 &&
-        limits.maxComputeWorkgroupSizeX >= 256 && limits.maxBindGroups >= 2;
+    return (
+        limits.maxComputeInvocationsPerWorkgroup >= 256 &&
+        limits.maxComputeWorkgroupSizeX >= 256 &&
+        limits.maxBindGroups >= 2
+    );
 }
 
 /**
@@ -212,7 +238,7 @@ export type UpscalerCoreInternalOptions<THandle = GPUTexture> = UpscalerCoreOpti
  * An optional temporal stage that can turn on after dispatching started.
  * @internal
  */
-export type OptionalPass = 'shadingChange' | 'everyTexel' | 'debug';
+export type OptionalPass = "shadingChange" | "everyTexel" | "debug";
 
 /** Which optional stages ran on a frame. @internal */
 export interface OptionalPassState {
@@ -238,7 +264,7 @@ export interface OptionalPassState {
  */
 export function optionalPassTransition(
     previous: OptionalPassState,
-    next: OptionalPassState,
+    next: OptionalPassState
 ): { primeShading: boolean } {
     return { primeShading: next.shading && !previous.shading };
 }
@@ -321,8 +347,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _shadingChangePass!: ComputePass;
     private _debugPass!: ComputePass;
 
-    private _path: UpscalePath = 'temporal';
-    private _depthMode: DepthMode = 'hardware';
+    private _path: UpscalePath = "temporal";
+    private _depthMode: DepthMode = "hardware";
     private _displayWidth = 0;
     private _displayHeight = 0;
     private _renderWidth = 0;
@@ -431,7 +457,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         shadingSignal: null,
         exposure: null,
         locks: null,
-        history: null,
+        history: null
     };
     private _guides: TemporalGuides<THandle> | null = null;
     // Ping-pong halves most recently written, so the guides getters resolve
@@ -447,7 +473,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     constructor(options: UpscalerCoreInternalOptions<THandle>) {
         this._device = options.device;
         // Without an allocator the handles are the GPUTextures themselves.
-        this._allocate = options.allocateTexture ??
+        this._allocate =
+            options.allocateTexture ??
             (createDeviceTextureAllocator(options.device) as unknown as TextureAllocator<THandle>);
         this._motionScale = options.motionScale ?? [0.5, -0.5];
         // A per-instance copy: callers mutate `settings` in place (the node's
@@ -464,7 +491,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._depthClipShader = options._depthClipShader ?? null;
         this._exposureShader = options._exposureShader ?? null;
         // Vendored adaptation: forced to the 1024-tap metering (no @pmndrs/downsampler dependency).
-        this._exposureMetering = 'taps';
+        this._exposureMetering = "taps";
         this._accumulateShader = options._accumulateShader ?? null;
         this._crossFrameReconstruct = options._crossFrameReconstruct ?? null;
         this._reprojectData = options._reprojectData ?? null;
@@ -474,7 +501,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     /** Baseline device capability only; does not compile or allocate anything. */
     static isSupported(device: UpscalerDeviceLike): boolean {
         const limits = device.limits;
-        return limits.maxBindGroups >= 1 &&
+        return (
+            limits.maxBindGroups >= 1 &&
             limits.maxBindingsPerBindGroup >= 13 &&
             limits.maxSampledTexturesPerShaderStage >= 9 &&
             limits.maxStorageTexturesPerShaderStage >= 3 &&
@@ -482,9 +510,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             limits.maxUniformBuffersPerShaderStage >= 1 &&
             limits.maxSamplersPerShaderStage >= 1 &&
             limits.maxUniformBufferBindingSize >= ConstantsBuffer.SIZE &&
-            limits.maxComputeWorkgroupSizeX >= 8 && limits.maxComputeWorkgroupSizeY >= 8 &&
+            limits.maxComputeWorkgroupSizeX >= 8 &&
+            limits.maxComputeWorkgroupSizeY >= 8 &&
             limits.maxComputeInvocationsPerWorkgroup >= 64 &&
-            limits.maxComputeWorkgroupStorageSize >= 1280;
+            limits.maxComputeWorkgroupStorageSize >= 1280
+        );
     }
 
     /**
@@ -505,8 +535,11 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     /** Mandatory passes are ready; newly requested optional passes may still be preparing. */
     get isReady(): boolean {
-        return this._initialized && !this._deviceLost &&
-            this._mandatoryPasses().every(name => this._passes.has(name));
+        return (
+            this._initialized &&
+            !this._deviceLost &&
+            this._mandatoryPasses().every(name => this._passes.has(name))
+        );
     }
 
     /** The debug view actually used by the most recent frame (None while preparing). */
@@ -522,17 +555,21 @@ export class UpscalerCore<THandle = GPUTexture> {
         void device.lost.then(() => {
             if (generation === this._generation) this._deviceLost = true;
         });
-        this._constantsEarly = new ConstantsBuffer(device, 'upscale-constants-early');
-        this._constantsLate = new ConstantsBuffer(device, 'upscale-constants-late');
+        this._constantsEarly = new ConstantsBuffer(device, "upscale-constants-early");
+        this._constantsLate = new ConstantsBuffer(device, "upscale-constants-late");
         if (this._gpuTiming) this._timer = new GpuTimer(device);
         this._linearSampler = device.createSampler({
-            label: 'upscale-linear-clamp', magFilter: 'linear', minFilter: 'linear',
-            addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge',
+            label: "upscale-linear-clamp",
+            magFilter: "linear",
+            minFilter: "linear",
+            addressModeU: "clamp-to-edge",
+            addressModeV: "clamp-to-edge"
         });
         if (this._crossFrameReconstruct?.cameraCompensated) {
             this._reprojectBuffer = device.createBuffer({
-                label: 'upscale-reproject', size: 32,
-                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+                label: "upscale-reproject",
+                size: 32,
+                usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
             });
         }
         this._jitter = new JitterSequence(this._ratio);
@@ -540,29 +577,37 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _mandatoryPasses(): string[] {
-        if (this._path === 'bilinear') return ['blit'];
-        if (this._path === 'spatial') return ['easu', 'spatialRcas', 'blit'];
-        const reconstruct = this._depthMode === 'linear' ? 'reconstructLinear' : 'reconstruct';
-        const geometry = this._crossFrameReconstruct ? [reconstruct] : [reconstruct, 'depthClip'];
-        return this._path === 'guides' ? geometry :
-            [...geometry, 'accumulate', 'exposure', 'generateReactive', 'rcas', 'blit'];
+        if (this._path === "bilinear") return ["blit"];
+        if (this._path === "spatial") return ["easu", "spatialRcas", "blit"];
+        const reconstruct = this._depthMode === "linear" ? "reconstructLinear" : "reconstruct";
+        const geometry = this._crossFrameReconstruct ? [reconstruct] : [reconstruct, "depthClip"];
+        return this._path === "guides"
+            ? geometry
+            : [...geometry, "accumulate", "exposure", "generateReactive", "rcas", "blit"];
     }
 
     // Whether this configuration meters every texel: the temporal path on a
     // device with 256-invocation workgroups, not failed before, and the render
     // within the size gate (or a bench `_exposureMetering` forcing it).
     private _everyTexelWanted(): boolean {
-        if (this._path !== 'temporal' || this._everyTexelFailed || this._exposureMetering === 'taps') return false;
+        if (
+            this._path !== "temporal" ||
+            this._everyTexelFailed ||
+            this._exposureMetering === "taps"
+        )
+            return false;
         if (!everyTexelSupported(this._device)) return false;
-        return this._exposureMetering !== null || everyTexelGate(this._renderWidth, this._renderHeight);
+        return (
+            this._exposureMetering !== null || everyTexelGate(this._renderWidth, this._renderHeight)
+        );
     }
 
     // Compiles (once) and sizes the every-texel metering when wanted. Never
     // rejects: a failure warns once and leaves the taps for this instance.
     private _prepareEveryTexel(): Promise<void> {
-        const forced = this._exposureMetering !== null && this._exposureMetering !== 'taps';
+        const forced = this._exposureMetering !== null && this._exposureMetering !== "taps";
         if (forced && !everyTexelSupported(this._device)) {
-            this._everyTexelFail(new Error('the device lacks 256-invocation workgroups'));
+            this._everyTexelFail(new Error("the device lacks 256-invocation workgroups"));
         }
         if (!this._everyTexelWanted()) return Promise.resolve();
         const generation = this._generation;
@@ -574,7 +619,8 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._everyTexelRequest = Promise.resolve(null);
         }
         // Called every frame: one promise per render size, not per frame.
-        const width = this._renderWidth, height = this._renderHeight;
+        const width = this._renderWidth,
+            height = this._renderHeight;
         const key = `${width}x${height}`;
         if (this._everyTexelPreparation?.key === key) return this._everyTexelPreparation.promise;
         const promise = this._everyTexelRequest
@@ -591,8 +637,11 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._everyTexelFailed = true;
         this._everyTexelExposure?.dispose();
         this._everyTexelExposure = null;
-        console.warn('@pmndrs/upscaler: every-texel exposure metering is unavailable; ' +
-            'metering with the 1024 taps for this instance.', error);
+        console.warn(
+            "@pmndrs/upscaler: every-texel exposure metering is unavailable; " +
+                "metering with the 1024 taps for this instance.",
+            error
+        );
     }
 
     private _requestPass(name: string, retry: boolean): Promise<void> {
@@ -605,91 +654,136 @@ export class UpscalerCore<THandle = GPUTexture> {
         const existing = this._requests.get(name);
         if (existing) return existing;
         const shaders: Record<string, [string, string]> = {
-            blit: ['blit', BLIT_SHADER], easu: ['easu', EASU_SHADER],
-            rcas: ['rcas', this._rcasShader],
-            spatialRcas: ['rcas', this._spatialRcasShader ?? this._rcasShader],
-            reconstruct: ['reconstruct', this._crossFrameReconstruct?.shader ?? RECONSTRUCT_SHADER],
-            reconstructLinear: ['reconstruct-linear', RECONSTRUCT_LINEAR_SHADER],
-            depthClip: ['depth-clip', this._depthClipShader ?? DEPTH_CLIP_SHADER],
-            accumulate: ['accumulate', this._accumulateShader ?? ACCUMULATE_SHADER],
-            exposure: ['exposure', this._exposureShader ?? LUMINANCE_PYRAMID_SHADER],
-            generateReactive: ['gen-reactive', GENERATE_REACTIVE_SHADER],
-            shadingChange: ['shading-change', this._shadingChangeShader ?? SHADING_CHANGE_SHADER],
-            debug: ['debug', DEBUG_SHADER],
+            blit: ["blit", BLIT_SHADER],
+            easu: ["easu", EASU_SHADER],
+            rcas: ["rcas", this._rcasShader],
+            spatialRcas: ["rcas", this._spatialRcasShader ?? this._rcasShader],
+            reconstruct: ["reconstruct", this._crossFrameReconstruct?.shader ?? RECONSTRUCT_SHADER],
+            reconstructLinear: ["reconstruct-linear", RECONSTRUCT_LINEAR_SHADER],
+            depthClip: ["depth-clip", this._depthClipShader ?? DEPTH_CLIP_SHADER],
+            accumulate: ["accumulate", this._accumulateShader ?? ACCUMULATE_SHADER],
+            exposure: ["exposure", this._exposureShader ?? LUMINANCE_PYRAMID_SHADER],
+            generateReactive: ["gen-reactive", GENERATE_REACTIVE_SHADER],
+            shadingChange: ["shading-change", this._shadingChangeShader ?? SHADING_CHANGE_SHADER],
+            debug: ["debug", DEBUG_SHADER]
         };
         const [label, code] = shaders[name];
         const generation = this._generation;
-        const request = ComputePass.create(this._device, label, code).then(pass => {
-            if (generation !== this._generation || this._deviceLost) {
-                throw new Error('@pmndrs/upscaler: preparation cancelled by disposal or device loss.');
-            }
-            this._passes.set(name, pass);
-            switch (name) {
-                case 'blit': this._blitPass = pass; break;
-                case 'easu': this._easuPass = pass; break;
-                case 'rcas': this._rcasPass = pass; break;
-                case 'spatialRcas': this._spatialRcasPass = pass; break;
-                case 'reconstruct': this._reconstructPass = pass; break;
-                case 'reconstructLinear': this._reconstructLinearPass = pass; break;
-                case 'depthClip': this._depthClipPass = pass; break;
-                case 'accumulate': this._accumulatePass = pass; break;
-                case 'exposure': this._exposurePass = pass; break;
-                case 'generateReactive': this._generateReactivePass = pass; break;
-                case 'shadingChange': this._shadingChangePass = pass; break;
-                case 'debug': this._debugPass = pass; break;
-            }
-        }).catch(error => {
-            if (generation === this._generation && !this._failures.has(name)) {
-                this._failures.set(name, error);
-                console.error('@pmndrs/upscaler: failed to prepare ' + label, error);
-            }
-            throw error;
-        });
+        const request = ComputePass.create(this._device, label, code)
+            .then(pass => {
+                if (generation !== this._generation || this._deviceLost) {
+                    throw new Error(
+                        "@pmndrs/upscaler: preparation cancelled by disposal or device loss."
+                    );
+                }
+                this._passes.set(name, pass);
+                switch (name) {
+                    case "blit":
+                        this._blitPass = pass;
+                        break;
+                    case "easu":
+                        this._easuPass = pass;
+                        break;
+                    case "rcas":
+                        this._rcasPass = pass;
+                        break;
+                    case "spatialRcas":
+                        this._spatialRcasPass = pass;
+                        break;
+                    case "reconstruct":
+                        this._reconstructPass = pass;
+                        break;
+                    case "reconstructLinear":
+                        this._reconstructLinearPass = pass;
+                        break;
+                    case "depthClip":
+                        this._depthClipPass = pass;
+                        break;
+                    case "accumulate":
+                        this._accumulatePass = pass;
+                        break;
+                    case "exposure":
+                        this._exposurePass = pass;
+                        break;
+                    case "generateReactive":
+                        this._generateReactivePass = pass;
+                        break;
+                    case "shadingChange":
+                        this._shadingChangePass = pass;
+                        break;
+                    case "debug":
+                        this._debugPass = pass;
+                        break;
+                }
+            })
+            .catch(error => {
+                if (generation === this._generation && !this._failures.has(name)) {
+                    this._failures.set(name, error);
+                    console.error("@pmndrs/upscaler: failed to prepare " + label, error);
+                }
+                throw error;
+            });
         this._requests.set(name, request);
         return request;
     }
 
     private _queuePreparation(retry: boolean): Promise<void> {
         const names = this._mandatoryPasses();
-        if (this._path === 'temporal') {
-            if (this.settings.detectShadingChanges) names.push('shadingChange');
-            if (this.settings.debugView !== DebugView.None) names.push('debug');
+        if (this._path === "temporal") {
+            if (this.settings.detectShadingChanges) names.push("shadingChange");
+            if (this.settings.debugView !== DebugView.None) names.push("debug");
         }
         // The every-texel metering rides along (prepare() waits for it, so a
         // prepared frame 0 already uses it) but never rejects or gates isReady.
         return Promise.all([
-            ...names.filter(name => !this._passes.has(name)).map(name => this._requestPass(name, retry)),
-            this._prepareEveryTexel(),
+            ...names
+                .filter(name => !this._passes.has(name))
+                .map(name => this._requestPass(name, retry)),
+            this._prepareEveryTexel()
         ]).then(() => {});
     }
 
     private _startDispatch(): void {
         if (!this.isReady) {
-            throw notReadyError(this, 'Upscaler', this._deviceLost ? 'device-lost' : 'preparing');
+            throw notReadyError(this, "Upscaler", this._deviceLost ? "device-lost" : "preparing");
         }
         // Automatic preparation handles rejection here; explicit prepare() still rejects.
         void this._queuePreparation(false).catch(() => {});
         const held = (pass: OptionalPass) => this._holdOptionalPass?.(pass) === true;
-        const shading = this._path === 'temporal' && this.settings.detectShadingChanges &&
-            this._passes.has('shadingChange') && !held('shadingChange');
-        const debug = this._path === 'temporal' && this.settings.debugView !== DebugView.None &&
-            this._passes.has('debug') && !held('debug');
-        const everyTexel = this._everyTexelWanted() && this._everyTexelExposure?.ready === true && !held('everyTexel');
+        const shading =
+            this._path === "temporal" &&
+            this.settings.detectShadingChanges &&
+            this._passes.has("shadingChange") &&
+            !held("shadingChange");
+        const debug =
+            this._path === "temporal" &&
+            this.settings.debugView !== DebugView.None &&
+            this._passes.has("debug") &&
+            !held("debug");
+        const everyTexel =
+            this._everyTexelWanted() &&
+            this._everyTexelExposure?.ready === true &&
+            !held("everyTexel");
         // An optional pass that turns on mid-history (a late compile — seconds
         // on Windows/DXC — or a runtime toggle) never restarts history: a
         // restart there is a full-frame pop at an unpredictable frame
         // (NEXT-STEPS §18). The detector primes instead; the debug view and the
         // metering form need nothing.
         const transition = optionalPassTransition(
-            { shading: this._shadingEncoded, debug: this._debugActive, everyTexel: this._everyTexelActive },
-            { shading, debug, everyTexel },
+            {
+                shading: this._shadingEncoded,
+                debug: this._debugActive,
+                everyTexel: this._everyTexelActive
+            },
+            { shading, debug, everyTexel }
         );
         this._shadingPrime = transition.primeShading;
         this._debugActive = debug;
         this._everyTexelActive = everyTexel;
         this._effectiveSettings = {
-            ...this.settings, detectShadingChanges: shading,
-            debugView: debug ? this.settings.debugView : DebugView.None,
+            ...this.settings,
+            detectShadingChanges: shading,
+            debugView: debug ? this.settings.debugView : DebugView.None
         };
     }
 
@@ -704,13 +798,19 @@ export class UpscalerCore<THandle = GPUTexture> {
         // A new pass graph: samples still in flight from the old one must not
         // land in gpuTimings after it.
         this._timer?.reset();
-        this._path = config.path ?? 'temporal';
-        const depthMode = config.depthMode ?? 'hardware';
-        if (depthMode !== 'hardware' && depthMode !== 'linear') {
-            throw new Error(`@pmndrs/upscaler: unknown depthMode '${String(depthMode)}' (expected 'hardware' or 'linear').`);
+        this._path = config.path ?? "temporal";
+        const depthMode = config.depthMode ?? "hardware";
+        if (depthMode !== "hardware" && depthMode !== "linear") {
+            throw new Error(
+                `@pmndrs/upscaler: unknown depthMode '${String(
+                    depthMode
+                )}' (expected 'hardware' or 'linear').`
+            );
         }
-        if (depthMode === 'linear' && this._crossFrameReconstruct) {
-            throw new Error("@pmndrs/upscaler: the bench cross-frame reconstruct identities read hardware depth only.");
+        if (depthMode === "linear" && this._crossFrameReconstruct) {
+            throw new Error(
+                "@pmndrs/upscaler: the bench cross-frame reconstruct identities read hardware depth only."
+            );
         }
         this._depthMode = depthMode;
         this._jitterEnabled = config.jitter ?? true;
@@ -728,7 +828,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._ratio =
                 config.customUpscaleRatio ??
                 getQualityModeRatio(config.qualityMode ?? QualityMode.Quality);
-            const render = getRenderResolution(this._displayWidth, this._displayHeight, this._ratio);
+            const render = getRenderResolution(
+                this._displayWidth,
+                this._displayHeight,
+                this._ratio
+            );
             this._renderWidth = render.width;
             this._renderHeight = render.height;
         }
@@ -865,7 +969,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private get _jittering(): boolean {
-        return this._initialized && this._path === 'temporal' && this._jitterEnabled;
+        return this._initialized && this._path === "temporal" && this._jitterEnabled;
     }
 
     private _readJitter(out: { x: number; y: number }, previous: boolean): JitterOffset {
@@ -888,13 +992,13 @@ export class UpscalerCore<THandle = GPUTexture> {
      */
     get output(): THandle {
         if (!this._output) {
-            if (this._path === 'guides') {
+            if (this._path === "guides") {
                 throw new Error(
                     "@pmndrs/upscaler: the 'guides' path produces no upscaled output — " +
-                        'consume the guides bundle instead (upscaler.guides).',
+                        "consume the guides bundle instead (upscaler.guides)."
                 );
             }
-            throw new Error('@pmndrs/upscaler: configure() must run before outputTexture is used.');
+            throw new Error("@pmndrs/upscaler: configure() must run before outputTexture is used.");
         }
         return this._output.handle;
     }
@@ -909,8 +1013,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     get guides(): TemporalGuides<THandle> {
         if (!this._guides) {
             throw new Error(
-                '@pmndrs/upscaler: guides are only available on the temporal or guides ' +
-                    'paths, after configure().',
+                "@pmndrs/upscaler: guides are only available on the temporal or guides " +
+                    "paths, after configure()."
             );
         }
         return this._guides;
@@ -1004,7 +1108,7 @@ export class UpscalerCore<THandle = GPUTexture> {
      */
     dispatch(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageFrame(inputs, camera);
-        const encoder = this._device.createCommandEncoder({ label: 'upscale' });
+        const encoder = this._device.createCommandEncoder({ label: "upscale" });
         this._timer?.beginFrame(this._frameIndex);
         this._encodeFrame(encoder, inputs);
         this._timer?.resolve(encoder);
@@ -1022,7 +1126,11 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatch}
      * @param camera - As {@link dispatch}
      */
-    encode(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
+    encode(
+        encoder: GPUCommandEncoder,
+        inputs: DispatchInputs<GPUTexture>,
+        camera: FrameCamera
+    ): void {
         this._stageFrame(inputs, camera);
         this._encodeFrame(encoder, inputs);
         this._endFrame();
@@ -1030,43 +1138,43 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     private _stageFrame(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._startDispatch();
-        if (this._path === 'guides') {
+        if (this._path === "guides") {
             throw new Error(
-                "@pmndrs/upscaler: the 'guides' path has no upscale — drive it with dispatchGuides().",
+                "@pmndrs/upscaler: the 'guides' path has no upscale — drive it with dispatchGuides()."
             );
         }
         if (this._guidesPending) {
             throw new Error(
-                '@pmndrs/upscaler: a split frame is in flight — finish it with dispatchUpscale() ' +
-                    'instead of dispatch().',
+                "@pmndrs/upscaler: a split frame is in flight — finish it with dispatchUpscale() " +
+                    "instead of dispatch()."
             );
         }
         if (!this._output || !this._outputGPU) {
-            throw new Error('@pmndrs/upscaler: configure() must run before dispatch().');
+            throw new Error("@pmndrs/upscaler: configure() must run before dispatch().");
         }
         this._frameUndispatched = false;
 
         // Only the temporal path encodes the guides stage.
-        if (this._path === 'temporal') this._writeConstants(this._constantsEarly, inputs, camera);
+        if (this._path === "temporal") this._writeConstants(this._constantsEarly, inputs, camera);
         this._writeConstants(this._constantsLate, inputs, camera);
     }
 
     private _encodeFrame(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>): void {
         const colorGPU = inputs.color;
-        this._checkMsaa(colorGPU, 'color');
+        this._checkMsaa(colorGPU, "color");
         switch (this._path) {
-            case 'bilinear':
+            case "bilinear":
                 this._encodeBlit(
                     encoder,
                     colorGPU.createView(),
                     this._exposure![0].createView(),
-                    colorGPU.createView(),
+                    colorGPU.createView()
                 );
                 break;
-            case 'spatial':
+            case "spatial":
                 this._encodeSpatial(encoder, colorGPU);
                 break;
-            case 'temporal':
+            case "temporal":
                 this._encodeTemporal(encoder, colorGPU, inputs);
                 break;
         }
@@ -1076,7 +1184,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._frameIndex++;
         this._pendingReset = false;
         this._frameResetSignal = null;
-        if (this._path === 'temporal') {
+        if (this._path === "temporal") {
             this._historyIndex = 1 - this._historyIndex;
             this._depthIndex = 1 - this._depthIndex;
         }
@@ -1097,13 +1205,13 @@ export class UpscalerCore<THandle = GPUTexture> {
      */
     dispatchGuides(inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageGuides(inputs, camera);
-        const encoder = this._device.createCommandEncoder({ label: 'upscale-guides' });
+        const encoder = this._device.createCommandEncoder({ label: "upscale-guides" });
         this._timer?.beginFrame(this._frameIndex);
         this._encodeGuides(encoder, inputs);
         this._timer?.resolve(encoder);
         this._device.queue.submit([encoder.finish()]);
         // On the temporal path dispatchUpscale's submit finishes this frame.
-        this._timer?.readback(this._path === 'guides');
+        this._timer?.readback(this._path === "guides");
         this._endGuides();
     }
 
@@ -1115,7 +1223,11 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatchGuides}
      * @param camera - As {@link dispatchGuides}
      */
-    encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
+    encodeGuides(
+        encoder: GPUCommandEncoder,
+        inputs: GuideDispatchInputs<GPUTexture>,
+        camera: FrameCamera
+    ): void {
         this._stageGuides(inputs, camera);
         this._encodeGuides(encoder, inputs);
         this._endGuides();
@@ -1123,17 +1235,17 @@ export class UpscalerCore<THandle = GPUTexture> {
 
     private _stageGuides(inputs: GuideDispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._startDispatch();
-        if (this._path !== 'temporal' && this._path !== 'guides') {
+        if (this._path !== "temporal" && this._path !== "guides") {
             throw new Error(
-                `@pmndrs/upscaler: dispatchGuides() requires the temporal or guides path (got '${this._path}').`,
+                `@pmndrs/upscaler: dispatchGuides() requires the temporal or guides path (got '${this._path}').`
             );
         }
         if (!this._dilatedMotion) {
-            throw new Error('@pmndrs/upscaler: configure() must run before dispatchGuides().');
+            throw new Error("@pmndrs/upscaler: configure() must run before dispatchGuides().");
         }
         if (this._guidesPending) {
             throw new Error(
-                '@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale().',
+                "@pmndrs/upscaler: dispatchGuides() already ran this frame — finish with dispatchUpscale()."
             );
         }
         this._frameUndispatched = false;
@@ -1141,7 +1253,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     }
 
     private _endGuides(): void {
-        if (this._path === 'guides') {
+        if (this._path === "guides") {
             // The frame ends here — there is no late stage.
             this._frameIndex++;
             this._pendingReset = false;
@@ -1162,9 +1274,9 @@ export class UpscalerCore<THandle = GPUTexture> {
      */
     dispatchUpscale(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
         this._stageUpscale(inputs, camera);
-        const encoder = this._device.createCommandEncoder({ label: 'upscale-late' });
+        const encoder = this._device.createCommandEncoder({ label: "upscale-late" });
         this._timer?.beginFrame(this._frameIndex);
-        this._checkMsaa(inputs.color, 'color');
+        this._checkMsaa(inputs.color, "color");
         this._encodeLate(encoder, inputs.color, inputs);
         this._timer?.resolve(encoder);
         this._device.queue.submit([encoder.finish()]);
@@ -1179,27 +1291,34 @@ export class UpscalerCore<THandle = GPUTexture> {
      * @param inputs - As {@link dispatchUpscale}
      * @param camera - As {@link dispatchUpscale}
      */
-    encodeUpscale(encoder: GPUCommandEncoder, inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
+    encodeUpscale(
+        encoder: GPUCommandEncoder,
+        inputs: DispatchInputs<GPUTexture>,
+        camera: FrameCamera
+    ): void {
         this._stageUpscale(inputs, camera);
-        this._checkMsaa(inputs.color, 'color');
+        this._checkMsaa(inputs.color, "color");
         this._encodeLate(encoder, inputs.color, inputs);
         this._endUpscale();
     }
 
     private _stageUpscale(inputs: DispatchInputs<GPUTexture>, camera: FrameCamera): void {
-        if (!this.isReady) throw new Error("@pmndrs/upscaler: await init() (or prepare()) before dispatchUpscale().");
-        if (this._path !== 'temporal') {
+        if (!this.isReady)
             throw new Error(
-                `@pmndrs/upscaler: dispatchUpscale() requires the temporal path (got '${this._path}').`,
+                "@pmndrs/upscaler: await init() (or prepare()) before dispatchUpscale()."
+            );
+        if (this._path !== "temporal") {
+            throw new Error(
+                `@pmndrs/upscaler: dispatchUpscale() requires the temporal path (got '${this._path}').`
             );
         }
         if (!this._guidesPending) {
             throw new Error(
-                '@pmndrs/upscaler: call dispatchGuides() first (or use the all-in-one dispatch()).',
+                "@pmndrs/upscaler: call dispatchGuides() first (or use the all-in-one dispatch())."
             );
         }
         if (!this._output || !this._outputGPU) {
-            throw new Error('@pmndrs/upscaler: configure() must run before dispatchUpscale().');
+            throw new Error("@pmndrs/upscaler: configure() must run before dispatchUpscale().");
         }
 
         // Staged from this call's inputs so color-dependent flags — reactive,
@@ -1249,7 +1368,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         encoder: GPUCommandEncoder,
         input: GPUTextureView,
         exposure: GPUTextureView,
-        alpha: GPUTextureView,
+        alpha: GPUTextureView
     ): void {
         const bindGroup = this._blitPass.createBindGroup([
             { buffer: this._constantsLate.buffer },
@@ -1257,11 +1376,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._linearSampler,
             exposure,
             this._outputView(),
-            alpha,
+            alpha
         ]);
         const pass = encoder.beginComputePass({
-            label: 'upscale-blit',
-            timestampWrites: this._timer?.passDescriptor('blit'),
+            label: "upscale-blit",
+            timestampWrites: this._timer?.passDescriptor("blit")
         });
         this._blitPass.dispatch(pass, bindGroup, this._displayWidth, this._displayHeight);
         pass.end();
@@ -1272,11 +1391,11 @@ export class UpscalerCore<THandle = GPUTexture> {
         const easuBindGroup = this._easuPass.createBindGroup([
             { buffer: this._constantsLate.buffer },
             colorGPU.createView(),
-            this._easuOutput!.createView(),
+            this._easuOutput!.createView()
         ]);
         const easuPass = encoder.beginComputePass({
-            label: 'upscale-easu',
-            timestampWrites: this._timer?.passDescriptor('easu'),
+            label: "upscale-easu",
+            timestampWrites: this._timer?.passDescriptor("easu")
         });
         this._easuPass.dispatch(easuPass, easuBindGroup, this._displayWidth, this._displayHeight);
         easuPass.end();
@@ -1288,14 +1407,14 @@ export class UpscalerCore<THandle = GPUTexture> {
                 encoder,
                 this._easuOutput!.createView(),
                 exposureView,
-                this._easuOutput!.createView(),
+                this._easuOutput!.createView()
             );
         } else {
             this._encodeBlit(
                 encoder,
                 this._easuOutput!.createView(),
                 exposureView,
-                this._easuOutput!.createView(),
+                this._easuOutput!.createView()
             );
         }
     }
@@ -1303,10 +1422,12 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _encodeTemporal(
         encoder: GPUCommandEncoder,
         colorGPU: GPUTexture,
-        inputs: DispatchInputs<GPUTexture>,
+        inputs: DispatchInputs<GPUTexture>
     ): void {
         if (!inputs.depth || !inputs.velocity) {
-            throw new Error('@pmndrs/upscaler: the temporal path requires depth and velocity inputs.');
+            throw new Error(
+                "@pmndrs/upscaler: the temporal path requires depth and velocity inputs."
+            );
         }
         // The frame's two stages (docs/temporal-guides.md): geometry guides
         // need only depth + velocity; everything after needs the beauty color.
@@ -1315,7 +1436,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._encodeGuides(encoder, {
             depth: inputs.depth,
             velocity: inputs.velocity,
-            resetTexture: inputs.resetTexture,
+            resetTexture: inputs.resetTexture
         });
         this._encodeLate(encoder, colorGPU, inputs);
     }
@@ -1323,18 +1444,21 @@ export class UpscalerCore<THandle = GPUTexture> {
     // Early stage — reconstruct (dilate + previous-depth scatter) then depth
     // clip. Produces the signal-agnostic geometry guides: dilated depth/motion,
     // disocclusion.
-    private _encodeGuides(encoder: GPUCommandEncoder, inputs: GuideDispatchInputs<GPUTexture>): void {
+    private _encodeGuides(
+        encoder: GPUCommandEncoder,
+        inputs: GuideDispatchInputs<GPUTexture>
+    ): void {
         const depthGPU = inputs.depth;
         const velocityGPU = inputs.velocity;
-        this._checkMsaa(depthGPU, 'depth');
-        this._checkMsaa(velocityGPU, 'velocity');
+        this._checkMsaa(depthGPU, "depth");
+        this._checkMsaa(velocityGPU, "velocity");
         const depthError = depthInputError(depthGPU.format, this._depthMode);
         if (depthError) throw new Error(depthError);
         // Stencil-less depth formats bind directly; combined formats need a
         // depth-only view for texture_depth_2d. (A linear-depth input is a
         // float color format, never a stencil one.)
         const depthView = depthGPU.createView(
-            depthGPU.format.includes('stencil') ? { aspect: 'depth-only' } : undefined,
+            depthGPU.format.includes("stencil") ? { aspect: "depth-only" } : undefined
         );
         const depthCur = this._dilatedDepth![this._depthIndex];
         const depthPrev = this._dilatedDepth![1 - this._depthIndex];
@@ -1361,18 +1485,19 @@ export class UpscalerCore<THandle = GPUTexture> {
         //* Reconstruct — dilate (nearest-depth motion/depth over 3×3) and
         //* scatter this frame's depth to each pixel's previous position.
         // Same bindings in both depth modes; only binding 1's type differs.
-        const reconstruct = this._depthMode === 'linear' ? this._reconstructLinearPass : this._reconstructPass;
+        const reconstruct =
+            this._depthMode === "linear" ? this._reconstructLinearPass : this._reconstructPass;
         const reconstructBindGroup = reconstruct.createBindGroup([
             { buffer: this._constantsEarly.buffer },
             depthView,
             velocityGPU.createView(),
             depthCur.createView(),
             this._dilatedMotion!.createView(),
-            { buffer: scatterBuffer },
+            { buffer: scatterBuffer }
         ]);
         const reconstructPass = encoder.beginComputePass({
-            label: 'upscale-reconstruct',
-            timestampWrites: this._timer?.passDescriptor('reconstruct'),
+            label: "upscale-reconstruct",
+            timestampWrites: this._timer?.passDescriptor("reconstruct")
         });
         reconstruct.dispatch(reconstructPass, reconstructBindGroup, w, h);
         reconstructPass.end();
@@ -1386,11 +1511,11 @@ export class UpscalerCore<THandle = GPUTexture> {
             { buffer: scatterBuffer },
             this._masks!.createView(),
             { buffer: nextScatterBuffer },
-            (this._frameResetSignal ?? this._reactiveDummy!).createView(),
+            (this._frameResetSignal ?? this._reactiveDummy!).createView()
         ]);
         const depthClipPass = encoder.beginComputePass({
-            label: 'upscale-depth-clip',
-            timestampWrites: this._timer?.passDescriptor('depthClip'),
+            label: "upscale-depth-clip",
+            timestampWrites: this._timer?.passDescriptor("depthClip")
         });
         this._depthClipPass.dispatch(depthClipPass, depthClipBindGroup, w, h);
         depthClipPass.end();
@@ -1403,7 +1528,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         depthView: GPUTextureView,
         velocityGPU: GPUTexture,
         depthPrev: GPUTexture,
-        depthCur: GPUTexture,
+        depthCur: GPUTexture
     ): void {
         const entries: GPUBindingResource[] = [
             { buffer: this._constantsEarly.buffer },
@@ -1412,7 +1537,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             depthPrev.createView(),
             depthCur.createView(),
             this._dilatedMotion!.createView(),
-            this._masks!.createView(),
+            this._masks!.createView()
         ];
         if (this._reprojectBuffer) {
             this._writeReproject();
@@ -1420,8 +1545,8 @@ export class UpscalerCore<THandle = GPUTexture> {
         }
         const bindGroup = this._reconstructPass.createBindGroup(entries);
         const pass = encoder.beginComputePass({
-            label: 'upscale-reconstruct',
-            timestampWrites: this._timer?.passDescriptor('reconstruct'),
+            label: "upscale-reconstruct",
+            timestampWrites: this._timer?.passDescriptor("reconstruct")
         });
         this._reconstructPass.dispatch(pass, bindGroup, this._renderWidth, this._renderHeight);
         pass.end();
@@ -1439,7 +1564,7 @@ export class UpscalerCore<THandle = GPUTexture> {
     private _encodeLate(
         encoder: GPUCommandEncoder,
         colorGPU: GPUTexture,
-        inputs: DispatchInputs<GPUTexture>,
+        inputs: DispatchInputs<GPUTexture>
     ): void {
         const depthCur = this._dilatedDepth![this._depthIndex];
         const historyIn = this._history![this._historyIndex];
@@ -1461,9 +1586,9 @@ export class UpscalerCore<THandle = GPUTexture> {
                 const incoming = inputs.reactive;
                 if (incoming === this._reactiveGenerated) {
                     throw new Error(
-                        '@pmndrs/upscaler: `reactive` must not be the generated mask itself ' +
-                            '(guides.reactive) while `reactiveOpaqueColor` is set — the generator ' +
-                            'writes that texture. Pass one of the two, not both.',
+                        "@pmndrs/upscaler: `reactive` must not be the generated mask itself " +
+                            "(guides.reactive) while `reactiveOpaqueColor` is set — the generator " +
+                            "writes that texture. Pass one of the two, not both."
                     );
                 }
                 incomingView = incoming.createView();
@@ -1474,17 +1599,17 @@ export class UpscalerCore<THandle = GPUTexture> {
                 opaqueGPU.createView(),
                 colorGPU.createView(),
                 this._reactiveGenerated!.createView(),
-                incomingView,
+                incomingView
             ]);
             const genPass = encoder.beginComputePass({
-                label: 'upscale-gen-reactive',
-                timestampWrites: this._timer?.passDescriptor('genReactive'),
+                label: "upscale-gen-reactive",
+                timestampWrites: this._timer?.passDescriptor("genReactive")
             });
             this._generateReactivePass.dispatch(
                 genPass,
                 genBindGroup,
                 this._renderWidth,
-                this._renderHeight,
+                this._renderHeight
             );
             genPass.end();
             reactiveView = this._reactiveGenerated!.createView();
@@ -1509,10 +1634,14 @@ export class UpscalerCore<THandle = GPUTexture> {
         // GPU reset signal — this call's, else the guides stage's; the zero
         // dummy reads as "no reset". Every metering form binds it: the shared
         // epilogue folds it into the exposure texel's .a.
-        const resetSignalView = (inputs.resetTexture ?? this._frameResetSignal ?? this._reactiveDummy!).createView();
+        const resetSignalView = (
+            inputs.resetTexture ??
+            this._frameResetSignal ??
+            this._reactiveDummy!
+        ).createView();
         const exposurePass = encoder.beginComputePass({
-            label: 'upscale-exposure',
-            timestampWrites: this._timer?.passDescriptor('exposure'),
+            label: "upscale-exposure",
+            timestampWrites: this._timer?.passDescriptor("exposure")
         });
         // Metering is unused when a fixed or app-supplied exposure overrides
         // it; the taps form then publishes without metering (issue #98).
@@ -1528,7 +1657,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                 next: exposureCur.createView(),
                 external: externalExposureView,
                 host: hostPreExposureView,
-                reset: resetSignalView,
+                reset: resetSignalView
             });
         } else {
             const exposureBindGroup = this._exposurePass.createBindGroup([
@@ -1539,7 +1668,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                 exposureCur.createView(),
                 externalExposureView,
                 hostPreExposureView,
-                resetSignalView,
+                resetSignalView
             ]);
             // One workgroup performs the whole reduction (see luminancePyramid.ts).
             this._exposurePass.dispatch(exposurePass, exposureBindGroup, 8, 8);
@@ -1560,7 +1689,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                     { texture: shadingMemoryIn },
                     new Uint8Array(shadingMemoryIn.width * shadingMemoryIn.height * 16),
                     { bytesPerRow: shadingMemoryIn.width * 16 },
-                    { width: shadingMemoryIn.width, height: shadingMemoryIn.height },
+                    { width: shadingMemoryIn.width, height: shadingMemoryIn.height }
                 );
             }
             const shadingLumaIn = this._shadingLumaHistory![this._historyIndex];
@@ -1576,11 +1705,11 @@ export class UpscalerCore<THandle = GPUTexture> {
                 this._shadingSignal!.createView(),
                 this._masks!.createView(),
                 shadingMemoryIn.createView(),
-                this._shadingBlockMemory![1 - this._historyIndex].createView(),
+                this._shadingBlockMemory![1 - this._historyIndex].createView()
             ]);
             const shadingPass = encoder.beginComputePass({
-                label: 'upscale-shading-change',
-                timestampWrites: this._timer?.passDescriptor('shadingChange'),
+                label: "upscale-shading-change",
+                timestampWrites: this._timer?.passDescriptor("shadingChange")
             });
             // Half-resolution grid: one thread per 2×2 render block (the pass
             // covers a 16×16 render tile per workgroup — see shadingChange.ts).
@@ -1588,7 +1717,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                 shadingPass,
                 shadingBindGroup,
                 Math.max(1, Math.ceil(this._renderWidth / 2)),
-                Math.max(1, Math.ceil(this._renderHeight / 2)),
+                Math.max(1, Math.ceil(this._renderHeight / 2))
             );
             shadingPass.end();
             shadingSignalView = this._shadingSignal!.createView();
@@ -1609,17 +1738,17 @@ export class UpscalerCore<THandle = GPUTexture> {
             exposureCur.createView(),
             reactiveView,
             exposurePrev.createView(),
-            shadingSignalView,
+            shadingSignalView
         ]);
         const accumulatePass = encoder.beginComputePass({
-            label: 'upscale-accumulate',
-            timestampWrites: this._timer?.passDescriptor('accumulate'),
+            label: "upscale-accumulate",
+            timestampWrites: this._timer?.passDescriptor("accumulate")
         });
         this._accumulatePass.dispatch(
             accumulatePass,
             accumulateBindGroup,
             this._displayWidth,
-            this._displayHeight,
+            this._displayHeight
         );
         accumulatePass.end();
 
@@ -1635,17 +1764,17 @@ export class UpscalerCore<THandle = GPUTexture> {
                 exposureCur.createView(),
                 colorGPU.createView(),
                 reactiveView,
-                this._outputView(),
+                this._outputView()
             ]);
             const debugPass = encoder.beginComputePass({
-                label: 'upscale-debug',
-                timestampWrites: this._timer?.passDescriptor('output'),
+                label: "upscale-debug",
+                timestampWrites: this._timer?.passDescriptor("output")
             });
             this._debugPass.dispatch(
                 debugPass,
                 debugBindGroup,
                 this._displayWidth,
-                this._displayHeight,
+                this._displayHeight
             );
             debugPass.end();
         } else if (this._effectiveSettings.sharpness > 0) {
@@ -1653,14 +1782,14 @@ export class UpscalerCore<THandle = GPUTexture> {
                 encoder,
                 historyOut.createView(),
                 exposureCur.createView(),
-                locksOut.createView(),
+                locksOut.createView()
             );
         } else {
             this._encodeBlit(
                 encoder,
                 historyOut.createView(),
                 exposureCur.createView(),
-                locksOut.createView(),
+                locksOut.createView()
             );
         }
     }
@@ -1670,19 +1799,19 @@ export class UpscalerCore<THandle = GPUTexture> {
         encoder: GPUCommandEncoder,
         input: GPUTextureView,
         exposure: GPUTextureView,
-        alpha: GPUTextureView,
+        alpha: GPUTextureView
     ): void {
-        const rcasPass = this._path === 'spatial' ? this._spatialRcasPass : this._rcasPass;
+        const rcasPass = this._path === "spatial" ? this._spatialRcasPass : this._rcasPass;
         const bindGroup = rcasPass.createBindGroup([
             { buffer: this._constantsLate.buffer },
             input,
             exposure,
             this._outputView(),
-            alpha,
+            alpha
         ]);
         const pass = encoder.beginComputePass({
-            label: 'upscale-rcas',
-            timestampWrites: this._timer?.passDescriptor('rcas'),
+            label: "upscale-rcas",
+            timestampWrites: this._timer?.passDescriptor("rcas")
         });
         rcasPass.dispatch(pass, bindGroup, this._displayWidth, this._displayHeight);
         pass.end();
@@ -1700,7 +1829,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         console.warn(
             `@pmndrs/upscaler: the ${label} input is multisampled (sampleCount=${tex.sampleCount}). ` +
                 `FSR does its own anti-aliasing — feed it an aliased, single-sample, jittered ` +
-                `render with MSAA disabled. Multisampled inputs are not supported.`,
+                `render with MSAA disabled. Multisampled inputs are not supported.`
         );
     }
 
@@ -1724,8 +1853,8 @@ export class UpscalerCore<THandle = GPUTexture> {
     // between the two input types.
     private _writeConstants(
         c: ConstantsBuffer,
-        inputs: Omit<DispatchInputs<GPUTexture>, 'color'>,
-        camera: FrameCamera,
+        inputs: Omit<DispatchInputs<GPUTexture>, "color">,
+        camera: FrameCamera
     ): void {
         c.setRenderSize(this._renderWidth, this._renderHeight);
         c.setDisplaySize(this._displayWidth, this._displayHeight);
@@ -1762,7 +1891,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             flags |= FLAG_RESET;
         }
         if (isPerspective(camera)) flags |= FLAG_PERSPECTIVE;
-        if (this._path === 'temporal') flags |= FLAG_INPUT_REINHARD;
+        if (this._path === "temporal") flags |= FLAG_INPUT_REINHARD;
         if (this._effectiveSettings.lockThinFeatures) flags |= FLAG_LOCKS;
         if (this._effectiveSettings.autoExposure) flags |= FLAG_AUTO_EXPOSURE;
         // A priming frame runs the detector to seed it, and accumulate does
@@ -1784,13 +1913,13 @@ export class UpscalerCore<THandle = GPUTexture> {
         w: number,
         h: number,
         format: GPUTextureFormat,
-        extraUsage = 0,
+        extraUsage = 0
     ): GPUTexture {
         return this._device.createTexture({
             label: `upscale-${label}`,
             size: { width: w, height: h },
             format,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | extraUsage,
+            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | extraUsage
         });
     }
 
@@ -1801,7 +1930,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         label: string,
         w: number,
         h: number,
-        format: CoreTextureFormat,
+        format: CoreTextureFormat
     ): CoreTexture<THandle> {
         return this._allocate({ label: `upscale-${label}`, width: w, height: h, format });
     }
@@ -1816,19 +1945,19 @@ export class UpscalerCore<THandle = GPUTexture> {
         const rh = this._capacityHeight;
         const dw = this._displayWidth;
         const dh = this._displayHeight;
-        const guidesOnly = this._path === 'guides';
+        const guidesOnly = this._path === "guides";
 
         if (!guidesOnly) {
             // Allocated like the guides so the caller samples it as an
             // ordinary engine texture.
-            this._output = this._createSharedTexture('output', dw, dh, 'rgba16float');
+            this._output = this._createSharedTexture("output", dw, dh, "rgba16float");
             this._outputGPU = this._output.gpu;
 
             // Exposure is a 1×1 value read by every output path (blit/rcas), so
             // it is allocated for all upscaling paths even though only the
             // temporal path computes it — the others bind [0] unused.
-            const exposure0 = this._createSharedTexture('exposure-0', 1, 1, 'rgba16float');
-            const exposure1 = this._createSharedTexture('exposure-1', 1, 1, 'rgba16float');
+            const exposure0 = this._createSharedTexture("exposure-0", 1, 1, "rgba16float");
+            const exposure1 = this._createSharedTexture("exposure-1", 1, 1, "rgba16float");
             this._guideTex.exposure = [exposure0, exposure1];
             this._exposure = [exposure0.gpu, exposure1.gpu];
         }
@@ -1837,32 +1966,27 @@ export class UpscalerCore<THandle = GPUTexture> {
         // passes no mask or reset signal. Every path allocates it: the guides
         // path's depth clip binds it for an absent reset signal.
         this._reactiveDummy = this._device.createTexture({
-            label: 'upscale-reactive-dummy',
+            label: "upscale-reactive-dummy",
             size: { width: 1, height: 1 },
-            format: 'r8unorm',
-            usage: GPUTextureUsage.TEXTURE_BINDING,
+            format: "r8unorm",
+            usage: GPUTextureUsage.TEXTURE_BINDING
         });
 
-        if (this._path === 'spatial') {
-            this._easuOutput = this._createTexture('easu-output', dw, dh, 'rgba16float');
+        if (this._path === "spatial") {
+            this._easuOutput = this._createTexture("easu-output", dw, dh, "rgba16float");
         }
 
         //* Geometry guide set — the temporal front-end, also the whole of the
         //* guides path.
-        if (this._path === 'temporal' || guidesOnly) {
-            const depth0 = this._createSharedTexture('dilated-depth-0', rw, rh, 'r32float');
-            const depth1 = this._createSharedTexture('dilated-depth-1', rw, rh, 'r32float');
+        if (this._path === "temporal" || guidesOnly) {
+            const depth0 = this._createSharedTexture("dilated-depth-0", rw, rh, "r32float");
+            const depth1 = this._createSharedTexture("dilated-depth-1", rw, rh, "r32float");
             this._guideTex.dilatedDepth = [depth0, depth1];
             this._dilatedDepth = [depth0.gpu, depth1.gpu];
-            const motion = this._createSharedTexture('dilated-motion', rw, rh, 'rgba16float');
+            const motion = this._createSharedTexture("dilated-motion", rw, rh, "rgba16float");
             this._guideTex.dilatedMotion = motion;
             this._dilatedMotion = motion.gpu;
-            const masks = this._createSharedTexture(
-                'masks',
-                rw,
-                rh,
-                'rgba8unorm',
-            );
+            const masks = this._createSharedTexture("masks", rw, rh, "rgba8unorm");
             this._guideTex.masks = masks;
             this._masks = masks.gpu;
             // Both start empty (+inf bits); afterwards each frame's depth
@@ -1873,7 +1997,7 @@ export class UpscalerCore<THandle = GPUTexture> {
                         label: `upscale-reconstructed-depth-${index}`,
                         size: rw * rh * 4,
                         usage: GPUBufferUsage.STORAGE,
-                        mappedAtCreation: true,
+                        mappedAtCreation: true
                     });
                     new Uint32Array(buffer.getMappedRange()).fill(0x7f800000);
                     buffer.unmap();
@@ -1884,29 +2008,29 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._latestDepthWrite = this._depthIndex;
         }
 
-        if (this._path === 'temporal') {
-            const history0 = this._createSharedTexture('history-0', dw, dh, 'rgba16float');
-            const history1 = this._createSharedTexture('history-1', dw, dh, 'rgba16float');
+        if (this._path === "temporal") {
+            const history0 = this._createSharedTexture("history-0", dw, dh, "rgba16float");
+            const history1 = this._createSharedTexture("history-1", dw, dh, "rgba16float");
             this._guideTex.history = [history0, history1];
             this._history = [history0.gpu, history1.gpu];
-            const locks0 = this._createSharedTexture('locks-0', dw, dh, 'rgba16float');
-            const locks1 = this._createSharedTexture('locks-1', dw, dh, 'rgba16float');
+            const locks0 = this._createSharedTexture("locks-0", dw, dh, "rgba16float");
+            const locks1 = this._createSharedTexture("locks-1", dw, dh, "rgba16float");
             this._guideTex.locks = [locks0, locks1];
             this._locks = [locks0.gpu, locks1.gpu];
-            const reactiveGen = this._createSharedTexture('reactive-gen', rw, rh, 'rgba8unorm');
+            const reactiveGen = this._createSharedTexture("reactive-gen", rw, rh, "rgba8unorm");
             this._guideTex.reactiveGenerated = reactiveGen;
             this._reactiveGenerated = reactiveGen.gpu;
             this._latestHistoryWrite = this._historyIndex;
             //* Shading-change detector state (shadingChange.ts)
             this._shadingLumaHistory = [
-                this._createTexture('shading-luma-0', rw, rh, 'r32float'),
-                this._createTexture('shading-luma-1', rw, rh, 'r32float'),
+                this._createTexture("shading-luma-0", rw, rh, "r32float"),
+                this._createTexture("shading-luma-1", rw, rh, "r32float")
             ];
             const shadingSignal = this._createSharedTexture(
-                'shading-signal',
+                "shading-signal",
                 Math.max(1, Math.ceil(rw / 2)),
                 Math.max(1, Math.ceil(rh / 2)),
-                'r32float',
+                "r32float"
             );
             this._guideTex.shadingSignal = shadingSignal;
             this._shadingSignal = shadingSignal.gpu;
@@ -1918,15 +2042,25 @@ export class UpscalerCore<THandle = GPUTexture> {
             const memoryHeight = Math.max(1, Math.ceil(rh / 4) + Math.ceil(rh / 8));
             this._shadingBlockMemory = [
                 // COPY_DST: zeroed by queue.writeTexture when it goes stale.
-                this._createTexture('shading-memory-0', memoryWidth, memoryHeight, 'rgba32uint', GPUTextureUsage.COPY_DST),
-                this._createTexture('shading-memory-1', memoryWidth, memoryHeight, 'rgba32uint', GPUTextureUsage.COPY_DST),
+                this._createTexture(
+                    "shading-memory-0",
+                    memoryWidth,
+                    memoryHeight,
+                    "rgba32uint",
+                    GPUTextureUsage.COPY_DST
+                ),
+                this._createTexture(
+                    "shading-memory-1",
+                    memoryWidth,
+                    memoryHeight,
+                    "rgba32uint",
+                    GPUTextureUsage.COPY_DST
+                )
             ];
             this._shadingMemoryStale = false;
-
         }
 
-        this._guides =
-            this._path === 'temporal' || guidesOnly ? this._buildGuides() : null;
+        this._guides = this._path === "temporal" || guidesOnly ? this._buildGuides() : null;
     }
 
     // The bundle resolves through getters so ping-ponged products always point
@@ -1963,7 +2097,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             },
             get history() {
                 return upscaler._guideTex.history?.[upscaler._latestHistoryWrite].handle ?? null;
-            },
+            }
         };
     }
 
@@ -1980,10 +2114,10 @@ export class UpscalerCore<THandle = GPUTexture> {
         guideTex.masks?.destroy();
         guideTex.reactiveGenerated?.destroy();
         guideTex.shadingSignal?.destroy();
-        guideTex.dilatedDepth?.forEach((t) => t.destroy());
-        guideTex.exposure?.forEach((t) => t.destroy());
-        guideTex.locks?.forEach((t) => t.destroy());
-        guideTex.history?.forEach((t) => t.destroy());
+        guideTex.dilatedDepth?.forEach(t => t.destroy());
+        guideTex.exposure?.forEach(t => t.destroy());
+        guideTex.locks?.forEach(t => t.destroy());
+        guideTex.history?.forEach(t => t.destroy());
         this._guideTex = {
             dilatedMotion: null,
             dilatedDepth: null,
@@ -1992,14 +2126,14 @@ export class UpscalerCore<THandle = GPUTexture> {
             shadingSignal: null,
             exposure: null,
             locks: null,
-            history: null,
+            history: null
         };
         this._guides = null;
         this._guidesPending = false;
         this._history = null;
         this._locks = null;
         this._dilatedDepth = null;
-        this._reconstructedDepth?.forEach((buffer) => buffer.destroy());
+        this._reconstructedDepth?.forEach(buffer => buffer.destroy());
         this._reconstructedDepth = null;
         this._dilatedMotion = null;
         this._masks = null;
@@ -2009,11 +2143,11 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._reactiveDummy?.destroy();
         this._reactiveDummy = null;
         if (this._shadingLumaHistory) {
-            this._shadingLumaHistory.forEach((texture) => texture.destroy());
+            this._shadingLumaHistory.forEach(texture => texture.destroy());
             this._shadingLumaHistory = null;
         }
         if (this._shadingBlockMemory) {
-            this._shadingBlockMemory.forEach((texture) => texture.destroy());
+            this._shadingBlockMemory.forEach(texture => texture.destroy());
             this._shadingBlockMemory = null;
         }
     }

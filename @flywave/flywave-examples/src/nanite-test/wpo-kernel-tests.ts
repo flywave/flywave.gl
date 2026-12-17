@@ -25,10 +25,7 @@ import {
     type GpuCutPipeline,
     type NaniteInstanceWpo
 } from "@flywave/flywave.gl";
-import {
-    compileWindSway,
-    windSwayMaxExtent
-} from "@flywave/flywave.gl";
+import { compileWindSway, windSwayMaxExtent } from "@flywave/flywave.gl";
 import { SKIPPED, type NaniteTestCase, type NaniteTestContext } from "./unit-test-types";
 
 type CutReadback = Awaited<ReturnType<GpuCutPipeline["readbackForTest"]>>;
@@ -52,22 +49,118 @@ function wpoEnabled(entry: NaniteInstanceWpo | null): boolean {
 function invert4(m: ArrayLike<number>): number[] {
     const a = Array.from(m);
     const o = new Array<number>(16).fill(0);
-    o[0] = a[5] * a[10] * a[15] - a[5] * a[11] * a[14] - a[9] * a[6] * a[15] + a[9] * a[7] * a[14] + a[13] * a[6] * a[11] - a[13] * a[7] * a[10];
-    o[4] = -a[4] * a[10] * a[15] + a[4] * a[11] * a[14] + a[8] * a[6] * a[15] - a[8] * a[7] * a[14] - a[12] * a[6] * a[11] + a[12] * a[7] * a[10];
-    o[8] = a[4] * a[9] * a[15] - a[4] * a[11] * a[13] - a[8] * a[5] * a[15] + a[8] * a[7] * a[13] + a[12] * a[5] * a[11] - a[12] * a[7] * a[9];
-    o[12] = -a[4] * a[9] * a[14] + a[4] * a[10] * a[13] + a[8] * a[5] * a[14] - a[8] * a[6] * a[13] - a[12] * a[5] * a[10] + a[12] * a[6] * a[9];
-    o[1] = -a[1] * a[10] * a[15] + a[1] * a[11] * a[14] + a[9] * a[2] * a[15] - a[9] * a[3] * a[14] - a[13] * a[2] * a[11] + a[13] * a[3] * a[10];
-    o[5] = a[0] * a[10] * a[15] - a[0] * a[11] * a[14] - a[8] * a[2] * a[15] + a[8] * a[3] * a[14] + a[12] * a[2] * a[11] - a[12] * a[3] * a[10];
-    o[9] = -a[0] * a[9] * a[15] + a[0] * a[11] * a[13] + a[8] * a[1] * a[15] - a[8] * a[3] * a[13] - a[12] * a[1] * a[11] + a[12] * a[3] * a[9];
-    o[13] = a[0] * a[9] * a[14] - a[0] * a[10] * a[13] - a[8] * a[1] * a[14] + a[8] * a[2] * a[13] + a[12] * a[1] * a[10] - a[12] * a[2] * a[9];
-    o[2] = a[1] * a[6] * a[15] - a[1] * a[7] * a[14] - a[5] * a[2] * a[15] + a[5] * a[3] * a[14] + a[13] * a[2] * a[7] - a[13] * a[3] * a[6];
-    o[6] = -a[0] * a[6] * a[15] + a[0] * a[7] * a[14] + a[4] * a[2] * a[15] - a[4] * a[3] * a[14] - a[12] * a[2] * a[7] + a[12] * a[3] * a[6];
-    o[10] = a[0] * a[5] * a[15] - a[0] * a[7] * a[13] - a[4] * a[1] * a[15] + a[4] * a[3] * a[13] + a[12] * a[1] * a[7] - a[12] * a[3] * a[5];
-    o[14] = -a[0] * a[5] * a[14] + a[0] * a[6] * a[13] + a[4] * a[1] * a[14] - a[4] * a[2] * a[13] - a[12] * a[1] * a[6] + a[12] * a[2] * a[5];
-    o[3] = -a[1] * a[6] * a[11] + a[1] * a[7] * a[10] + a[5] * a[2] * a[11] - a[5] * a[3] * a[10] - a[9] * a[2] * a[7] + a[9] * a[3] * a[6];
-    o[7] = a[0] * a[6] * a[11] - a[0] * a[7] * a[10] - a[4] * a[2] * a[11] + a[4] * a[3] * a[10] + a[8] * a[2] * a[7] - a[8] * a[3] * a[6];
-    o[11] = -a[0] * a[5] * a[11] + a[0] * a[7] * a[9] + a[4] * a[1] * a[11] - a[4] * a[3] * a[9] - a[8] * a[1] * a[7] + a[8] * a[3] * a[5];
-    o[15] = a[0] * a[5] * a[10] - a[0] * a[6] * a[9] - a[4] * a[1] * a[10] + a[4] * a[2] * a[9] + a[8] * a[1] * a[6] - a[8] * a[2] * a[5];
+    o[0] =
+        a[5] * a[10] * a[15] -
+        a[5] * a[11] * a[14] -
+        a[9] * a[6] * a[15] +
+        a[9] * a[7] * a[14] +
+        a[13] * a[6] * a[11] -
+        a[13] * a[7] * a[10];
+    o[4] =
+        -a[4] * a[10] * a[15] +
+        a[4] * a[11] * a[14] +
+        a[8] * a[6] * a[15] -
+        a[8] * a[7] * a[14] -
+        a[12] * a[6] * a[11] +
+        a[12] * a[7] * a[10];
+    o[8] =
+        a[4] * a[9] * a[15] -
+        a[4] * a[11] * a[13] -
+        a[8] * a[5] * a[15] +
+        a[8] * a[7] * a[13] +
+        a[12] * a[5] * a[11] -
+        a[12] * a[7] * a[9];
+    o[12] =
+        -a[4] * a[9] * a[14] +
+        a[4] * a[10] * a[13] +
+        a[8] * a[5] * a[14] -
+        a[8] * a[6] * a[13] -
+        a[12] * a[5] * a[10] +
+        a[12] * a[6] * a[9];
+    o[1] =
+        -a[1] * a[10] * a[15] +
+        a[1] * a[11] * a[14] +
+        a[9] * a[2] * a[15] -
+        a[9] * a[3] * a[14] -
+        a[13] * a[2] * a[11] +
+        a[13] * a[3] * a[10];
+    o[5] =
+        a[0] * a[10] * a[15] -
+        a[0] * a[11] * a[14] -
+        a[8] * a[2] * a[15] +
+        a[8] * a[3] * a[14] +
+        a[12] * a[2] * a[11] -
+        a[12] * a[3] * a[10];
+    o[9] =
+        -a[0] * a[9] * a[15] +
+        a[0] * a[11] * a[13] +
+        a[8] * a[1] * a[15] -
+        a[8] * a[3] * a[13] -
+        a[12] * a[1] * a[11] +
+        a[12] * a[3] * a[9];
+    o[13] =
+        a[0] * a[9] * a[14] -
+        a[0] * a[10] * a[13] -
+        a[8] * a[1] * a[14] +
+        a[8] * a[2] * a[13] +
+        a[12] * a[1] * a[10] -
+        a[12] * a[2] * a[9];
+    o[2] =
+        a[1] * a[6] * a[15] -
+        a[1] * a[7] * a[14] -
+        a[5] * a[2] * a[15] +
+        a[5] * a[3] * a[14] +
+        a[13] * a[2] * a[7] -
+        a[13] * a[3] * a[6];
+    o[6] =
+        -a[0] * a[6] * a[15] +
+        a[0] * a[7] * a[14] +
+        a[4] * a[2] * a[15] -
+        a[4] * a[3] * a[14] -
+        a[12] * a[2] * a[7] +
+        a[12] * a[3] * a[6];
+    o[10] =
+        a[0] * a[5] * a[15] -
+        a[0] * a[7] * a[13] -
+        a[4] * a[1] * a[15] +
+        a[4] * a[3] * a[13] +
+        a[12] * a[1] * a[7] -
+        a[12] * a[3] * a[5];
+    o[14] =
+        -a[0] * a[5] * a[14] +
+        a[0] * a[6] * a[13] +
+        a[4] * a[1] * a[14] -
+        a[4] * a[2] * a[13] -
+        a[12] * a[1] * a[6] +
+        a[12] * a[2] * a[5];
+    o[3] =
+        -a[1] * a[6] * a[11] +
+        a[1] * a[7] * a[10] +
+        a[5] * a[2] * a[11] -
+        a[5] * a[3] * a[10] -
+        a[9] * a[2] * a[7] +
+        a[9] * a[3] * a[6];
+    o[7] =
+        a[0] * a[6] * a[11] -
+        a[0] * a[7] * a[10] -
+        a[4] * a[2] * a[11] +
+        a[4] * a[3] * a[10] +
+        a[8] * a[2] * a[7] -
+        a[8] * a[3] * a[6];
+    o[11] =
+        -a[0] * a[5] * a[11] +
+        a[0] * a[7] * a[9] +
+        a[4] * a[1] * a[11] -
+        a[4] * a[3] * a[9] -
+        a[8] * a[1] * a[7] +
+        a[8] * a[3] * a[5];
+    o[15] =
+        a[0] * a[5] * a[10] -
+        a[0] * a[6] * a[9] -
+        a[4] * a[1] * a[10] +
+        a[4] * a[2] * a[9] +
+        a[8] * a[1] * a[6] -
+        a[8] * a[2] * a[5];
     let det = a[0] * o[0] + a[1] * o[4] + a[2] * o[8] + a[3] * o[12];
     if (det === 0) return o;
     det = 1 / det;
@@ -80,13 +173,21 @@ function mul4(a: ArrayLike<number>, b: ArrayLike<number>): number[] {
     for (let col = 0; col < 4; col++) {
         for (let row = 0; row < 4; row++) {
             out[col * 4 + row] =
-                a[row] * b[col * 4] + a[4 + row] * b[col * 4 + 1] + a[8 + row] * b[col * 4 + 2] + a[12 + row] * b[col * 4 + 3];
+                a[row] * b[col * 4] +
+                a[4 + row] * b[col * 4 + 1] +
+                a[8 + row] * b[col * 4 + 2] +
+                a[12 + row] * b[col * 4 + 3];
         }
     }
     return out;
 }
 
-function transformPoint(m: ArrayLike<number>, x: number, y: number, z: number): [number, number, number] {
+function transformPoint(
+    m: ArrayLike<number>,
+    x: number,
+    y: number,
+    z: number
+): [number, number, number] {
     return [
         m[0] * x + m[4] * y + m[8] * z + m[12],
         m[1] * x + m[5] * y + m[9] * z + m[13],
@@ -98,9 +199,16 @@ function transformPoint(m: ArrayLike<number>, x: number, y: number, z: number): 
  * 球与视锥是否相交。vp = 视 × 投影（列主序），裁剪体 x/y ∈ [−1, 1]、z ∈ [0, 1]（WebGPU，reversed 与否
  * 不影响平面）：六个平面取自齐次坐标的行组合，逐平面判 dot(n, c) + d ≥ −r·|n|。
  */
-function sphereIntersectsFrustum(center: [number, number, number], radius: number, vp: ArrayLike<number>): boolean {
+function sphereIntersectsFrustum(
+    center: [number, number, number],
+    radius: number,
+    vp: ArrayLike<number>
+): boolean {
     const row = (r: number): number[] => [vp[r], vp[4 + r], vp[8 + r], vp[12 + r]];
-    const r0 = row(0), r1 = row(1), r2 = row(2), r3 = row(3);
+    const r0 = row(0),
+        r1 = row(1),
+        r2 = row(2),
+        r3 = row(3);
     const planes: number[][] = [
         r3.map((v, k) => v + r0[k]), // x ≥ −1
         r3.map((v, k) => v - r0[k]), // x ≤ 1
@@ -124,13 +232,15 @@ function sphereIntersectsFrustum(center: [number, number, number], radius: numbe
 
 const wpoFlagsCase: NaniteTestCase = {
     name: "wpoFlags: NANITE_CULLING_FLAG_ENABLE_WPO on every visible-cluster record == the instance's WPO switch (primitive evaluates WPO and is not distance-disabled; UE NaniteInstanceCulling.usf:429-432)",
-    run: async (ctx) => {
+    run: async ctx => {
         if (pageWpoAmplitude() === null) return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
         if (ctx.pipelines.length === 0) return "no pipeline";
         // 一个批次：全部管线的实例表 WPO 输入（CPU 侧）+ 可见簇记录回读
         const wpoTables = ctx.pipelines.map(pipeline => pipeline.instanceWpoForTest());
-        const readbacks = await Promise.all(ctx.pipelines.map(pipeline => pipeline.readbackForTest(renderer)));
+        const readbacks = await Promise.all(
+            ctx.pipelines.map(pipeline => pipeline.readbackForTest(renderer))
+        );
         let checked = 0;
         let flagged = 0;
         let enabledInstances = 0;
@@ -150,7 +260,11 @@ const wpoFlagsCase: NaniteTestCase = {
                     if (expected !== actual) {
                         mismatch++;
                         if (!first) {
-                            first = `pipeline ${p} instance ${record.instanceId} cluster ${record.clusterIndex}: flag ${actual ? "set" : "clear"} but the instance ${expected ? "evaluates" : "does not evaluate"} WPO`;
+                            first = `pipeline ${p} instance ${record.instanceId} cluster ${
+                                record.clusterIndex
+                            }: flag ${actual ? "set" : "clear"} but the instance ${
+                                expected ? "evaluates" : "does not evaluate"
+                            } WPO`;
                         }
                     }
                 }
@@ -165,7 +279,8 @@ const wpoFlagsCase: NaniteTestCase = {
         if (flagged === 0) {
             return `${enabledInstances} instances evaluate WPO but none of ${checked} visible-cluster records carries NANITE_CULLING_FLAG_ENABLE_WPO`;
         }
-        if (mismatch > 0) return `${mismatch} of ${checked} records disagree with the instance WPO switch — first: ${first}`;
+        if (mismatch > 0)
+            return `${mismatch} of ${checked} records disagree with the instance WPO switch — first: ${first}`;
         return null;
     }
 };
@@ -179,7 +294,9 @@ type Plane = { n: [number, number, number]; d: number };
 /** 视锥的四个侧面（单位法线朝内）：x ∈ [−1, 1] → r3 ± r0；y ∈ [−1, 1] → r3 ± r1 */
 function frustumSidePlanes(vp: ArrayLike<number>): Plane[] {
     const row = (r: number): number[] => [vp[r], vp[4 + r], vp[8 + r], vp[12 + r]];
-    const r0 = row(0), r1 = row(1), r3 = row(3);
+    const r0 = row(0),
+        r1 = row(1),
+        r3 = row(3);
     const normalize = (p: number[]): Plane => {
         const len = Math.hypot(p[0], p[1], p[2]);
         return { n: [p[0] / len, p[1] / len, p[2] / len], d: p[3] / len };
@@ -230,7 +347,7 @@ interface Snapshot {
 
 const wpoBoundsCase: NaniteTestCase = {
     name: "wpoBounds: instances placed just outside the frustum are drawn exactly when their WPO moves the geometry back in (UE Bounds.BoxExtent += LocalWPOExtent, NaniteClusterCulling.usf:168-169) and never when the primitive does not evaluate WPO",
-    run: async (ctx) => {
+    run: async ctx => {
         const amplitude = pageWpoAmplitude();
         if (amplitude === null) return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
@@ -247,9 +364,12 @@ const wpoBoundsCase: NaniteTestCase = {
                 };
             }
         ).naniteTest?.mapView?.m_naniteSystem?.m_backend;
-        const pipeline = ctx.pipelines.find(candidate => (candidate.instanceWpoForTest().some(wpoEnabled)));
+        const pipeline = ctx.pipelines.find(candidate =>
+            candidate.instanceWpoForTest().some(wpoEnabled)
+        );
         if (!pipeline) return "no pipeline has an instance that evaluates WPO";
-        if (!backend?.pipelineInstances) return "render backend does not expose pipelineInstances()";
+        if (!backend?.pipelineInstances)
+            return "render backend does not expose pipelineInstances()";
         const meta = pipeline.resource.meta;
         const min = meta.boundsMin;
         const max = meta.boundsMax;
@@ -258,7 +378,11 @@ const wpoBoundsCase: NaniteTestCase = {
             (min[1] + max[1]) / 2,
             (min[2] + max[2]) / 2
         ];
-        const radiusLocal = Math.hypot(max[0] - centerLocal[0], max[1] - centerLocal[1], max[2] - centerLocal[2]);
+        const radiusLocal = Math.hypot(
+            max[0] - centerLocal[0],
+            max[1] - centerLocal[1],
+            max[2] - centerLocal[2]
+        );
 
         /** 一个批次：实例表输入（CPU 侧）+ 可见簇记录回读；视 × 投影 = uvp₀ × model₀⁻¹ */
         const snapshot = async (): Promise<Snapshot> => {
@@ -279,7 +403,10 @@ const wpoBoundsCase: NaniteTestCase = {
                 wpo,
                 meshes: backend.pipelineInstances(pipeline),
                 drawn,
-                vp: mul4(Array.from(full.uvpRows.subarray(0, 16)), invert4(full.model.subarray(0, 16)))
+                vp: mul4(
+                    Array.from(full.uvpRows.subarray(0, 16)),
+                    invert4(full.model.subarray(0, 16))
+                )
             };
         };
         const instanceCenter = (snap: Snapshot, i: number): [number, number, number] =>
@@ -287,9 +414,21 @@ const wpoBoundsCase: NaniteTestCase = {
         const instanceRadius = (snap: Snapshot, i: number): number =>
             radiusLocal *
             Math.max(
-                Math.hypot(snap.full.model[i * 16], snap.full.model[i * 16 + 1], snap.full.model[i * 16 + 2]),
-                Math.hypot(snap.full.model[i * 16 + 4], snap.full.model[i * 16 + 5], snap.full.model[i * 16 + 6]),
-                Math.hypot(snap.full.model[i * 16 + 8], snap.full.model[i * 16 + 9], snap.full.model[i * 16 + 10])
+                Math.hypot(
+                    snap.full.model[i * 16],
+                    snap.full.model[i * 16 + 1],
+                    snap.full.model[i * 16 + 2]
+                ),
+                Math.hypot(
+                    snap.full.model[i * 16 + 4],
+                    snap.full.model[i * 16 + 5],
+                    snap.full.model[i * 16 + 6]
+                ),
+                Math.hypot(
+                    snap.full.model[i * 16 + 8],
+                    snap.full.model[i * 16 + 9],
+                    snap.full.model[i * 16 + 10]
+                )
             );
 
         const before = await snapshot();
@@ -307,7 +446,8 @@ const wpoBoundsCase: NaniteTestCase = {
             position: Vector3;
             worldPositionOffset: boolean;
         };
-        const moved: Array<{ mesh: MovedMesh; original: [number, number, number]; plane: Plane }> = [];
+        const moved: Array<{ mesh: MovedMesh; original: [number, number, number]; plane: Plane }> =
+            [];
         /** 实例的模型矩阵（RTE 世界 ← 局部，列主序 16） */
         const modelOf = (snap: Snapshot, i: number): ArrayLike<number> =>
             snap.full.model.subarray(i * 16, i * 16 + 16);
@@ -315,7 +455,11 @@ const wpoBoundsCase: NaniteTestCase = {
          * 把实例沿世界方向 w 挪（w = 相机相对的世界系，与实例表同帧）：实例的 position 在父节点（锚点）
          * 坐标系里，经 parent.worldToLocal 换算——不能拿实例自身的旋转去换（它带随机朝向）
          */
-        const moveWorld = (mesh: MovedMesh, origin: [number, number, number], w: [number, number, number]): void => {
+        const moveWorld = (
+            mesh: MovedMesh,
+            origin: [number, number, number],
+            w: [number, number, number]
+        ): void => {
             const target = new Vector3(origin[0] + w[0], origin[1] + w[1], origin[2] + w[2]);
             const parent = mesh as unknown as { parent: { worldToLocal(v: Vector3): Vector3 } };
             parent.parent.worldToLocal(target);
@@ -336,14 +480,23 @@ const wpoBoundsCase: NaniteTestCase = {
                     (RAISE * model[9]) / sz,
                     (RAISE * model[10]) / sz
                 ];
-                const raised: [number, number, number] = [center[0] + up[0], center[1] + up[1], center[2] + up[2]];
+                const raised: [number, number, number] = [
+                    center[0] + up[0],
+                    center[1] + up[1],
+                    center[2] + up[2]
+                ];
                 // 最近的视锥面
                 let plane = planes[0];
                 for (const candidate of planes) {
-                    if (signedDistance(candidate, raised) < signedDistance(plane, raised)) plane = candidate;
+                    if (signedDistance(candidate, raised) < signedDistance(plane, raised))
+                        plane = candidate;
                 }
                 const m = signedDistance(plane, raised) + radius + EDGE_MARGIN;
-                const worldShift: [number, number, number] = [-plane.n[0] * m, -plane.n[1] * m, -plane.n[2] * m];
+                const worldShift: [number, number, number] = [
+                    -plane.n[0] * m,
+                    -plane.n[1] * m,
+                    -plane.n[2] * m
+                ];
                 const final: [number, number, number] = [
                     raised[0] + worldShift[0],
                     raised[1] + worldShift[1],
@@ -359,11 +512,21 @@ const wpoBoundsCase: NaniteTestCase = {
                 ) {
                     continue;
                 }
-                moved.push({ mesh, original: [mesh.position.x, mesh.position.y, mesh.position.z], plane });
-                moveWorld(mesh, transformPoint(model, 0, 0, 0), [worldShift[0] + up[0], worldShift[1] + up[1], worldShift[2] + up[2]]);
+                moved.push({
+                    mesh,
+                    original: [mesh.position.x, mesh.position.y, mesh.position.z],
+                    plane
+                });
+                moveWorld(mesh, transformPoint(model, 0, 0, 0), [
+                    worldShift[0] + up[0],
+                    worldShift[1] + up[1],
+                    worldShift[2] + up[2]
+                ]);
             }
             if (moved.length < 2) {
-                console.info(`wpoBounds skipped: only ${moved.length} instance can be placed outside a single frustum plane`);
+                console.info(
+                    `wpoBounds skipped: only ${moved.length} instance can be placed outside a single frustum plane`
+                );
                 return SKIPPED;
             }
             // 实例矩阵变了 → 视图指纹变 → 下一帧割重跑
@@ -377,9 +540,12 @@ const wpoBoundsCase: NaniteTestCase = {
             let favorable = 0;
             for (const { mesh } of moved) {
                 // 事实判定：网格自己的世界矩阵（渲染器写入实例表的同一份）→ 球心 / 半径 / 到四个面的距离
-                (mesh as unknown as { updateWorldMatrix(a: boolean, b: boolean): void }).updateWorldMatrix(true, false);
-                const matrixWorld = (mesh as unknown as { matrixWorld: { elements: ArrayLike<number> } })
-                    .matrixWorld.elements;
+                (
+                    mesh as unknown as { updateWorldMatrix(a: boolean, b: boolean): void }
+                ).updateWorldMatrix(true, false);
+                const matrixWorld = (
+                    mesh as unknown as { matrixWorld: { elements: ArrayLike<number> } }
+                ).matrixWorld.elements;
                 const center = transformPoint(matrixWorld, ...centerLocal);
                 const radius =
                     radiusLocal *
@@ -393,14 +559,20 @@ const wpoBoundsCase: NaniteTestCase = {
                 if (distances.some(d => d < -(radius + amplitude))) continue;
                 const i = after.meshes.indexOf(mesh);
                 if (i < 0) {
-                    return `an instance whose WPO-expanded bounds (radius ${radius.toFixed(1)} + ${amplitude}) intersect the frustum (plane distances ${distances.map(d => d.toFixed(1)).join(", ")}) was not submitted to the pipeline`;
+                    return `an instance whose WPO-expanded bounds (radius ${radius.toFixed(
+                        1
+                    )} + ${amplitude}) intersect the frustum (plane distances ${distances
+                        .map(d => d.toFixed(1))
+                        .join(", ")}) was not submitted to the pipeline`;
                 }
                 if (!wpoEnabled(after.wpo[i] ?? null)) {
                     return `moved instance (table index ${i}) does not evaluate WPO — is ?wpodist= excluding it?`;
                 }
                 const d0 = Math.min(...distances);
                 if (!(d0 < -radius + EDGE_MARGIN * 2)) {
-                    mismatch ||= `table instance ${i} did not end up outside the frustum (signed distance ${d0.toFixed(2)} vs radius ${radius.toFixed(2)})`;
+                    mismatch ||= `table instance ${i} did not end up outside the frustum (signed distance ${d0.toFixed(
+                        2
+                    )} vs radius ${radius.toFixed(2)})`;
                     continue;
                 }
                 // 静态钩子：沿"相机 → 顶点"的径向，偶数实例向外（+）、奇数实例向内（−），幅度 amp；
@@ -409,20 +581,32 @@ const wpoBoundsCase: NaniteTestCase = {
                 const sign = staticShiftSign(i);
                 const movedBackIn = planes.every(
                     (plane, k) =>
-                        distances[k] + sign * amplitude * ((center[0] * plane.n[0] + center[1] * plane.n[1] + center[2] * plane.n[2]) / length) >=
+                        distances[k] +
+                            sign *
+                                amplitude *
+                                ((center[0] * plane.n[0] +
+                                    center[1] * plane.n[1] +
+                                    center[2] * plane.n[2]) /
+                                    length) >=
                         -radius
                 );
                 if (!movedBackIn) continue;
                 favorable++;
                 if (!after.drawn.has(i)) {
-                    mismatch ||= `table instance ${i}: WPO moves the geometry back into the frustum (nearest plane distance ${d0.toFixed(2)} vs radius ${radius.toFixed(2)}) but it is not drawn — the WPO-expanded bounds did not let it in`;
+                    mismatch ||= `table instance ${i}: WPO moves the geometry back into the frustum (nearest plane distance ${d0.toFixed(
+                        2
+                    )} vs radius ${radius.toFixed(
+                        2
+                    )}) but it is not drawn — the WPO-expanded bounds did not let it in`;
                 } else {
                     favorableMeshes.push(mesh);
                 }
             }
             if (mismatch) return mismatch;
             if (favorable === 0) {
-                console.info("wpoBounds skipped: all moved instances have their WPO pointing away from the frustum");
+                console.info(
+                    "wpoBounds skipped: all moved instances have their WPO pointing away from the frustum"
+                );
                 return SKIPPED;
             }
             // 图元不求值 WPO（UE PRIMITIVE_SCENE_DATA_FLAG_EVALUATE_WORLD_POSITION_OFFSET 关）= 不外扩：
@@ -446,7 +630,8 @@ const wpoBoundsCase: NaniteTestCase = {
             }
             return null;
         } finally {
-            for (const { mesh, original } of moved) mesh.position.set(original[0], original[1], original[2]);
+            for (const { mesh, original } of moved)
+                mesh.position.set(original[0], original[1], original[2]);
             await waitFrames(2);
         }
     }
@@ -460,16 +645,19 @@ const wpoBoundsCase: NaniteTestCase = {
  */
 const windSwayCase: NaniteTestCase = {
     name: "windSway: the engine-native wind preset (UE SpeedTree GlobalWind port) — the analytic maxExtent covers the worst-case displacement of the f64 twin across random params/vertices/times, and declaring mesh.windSway wires the wind graph automatically",
-    run: async (ctx) => {
+    run: async ctx => {
         // ---- 1) 解析上界覆盖 f64 孪生（同式复算，含 TrigApproximate/CubicSmooth/TriangleWave）----
         const trigApproxScalar = (x: number): number => {
-            const wave = Math.abs((((x + 0.5) % 1) + 1) % 1 * 2 - 1); // TriangleWave（fract 半径内）
+            const wave = Math.abs(((((x + 0.5) % 1) + 1) % 1) * 2 - 1); // TriangleWave（fract 半径内）
             const smooth = wave * wave * (3 - 2 * wave); // CubicSmooth
             return (smooth - 0.5) * 2;
         };
         let seed = 0x2f6a88c1;
         const random = (): number => {
-            seed = (Math.imul(seed ^ (seed >>> 15), seed | 1) ^ (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>> 0;
+            seed =
+                (Math.imul(seed ^ (seed >>> 15), seed | 1) ^
+                    (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>>
+                0;
             return seed / 4294967296;
         };
         let checked = 0;
@@ -504,11 +692,21 @@ const windSwayCase: NaniteTestCase = {
                 const tops = [bounds.max[2], bounds.max[2] * 0.8];
                 const worldZ = tops[v % tops.length];
                 const horizontal = random() < 0.5 ? bounds.max[0] : -bounds.min[0];
-                const world = [horizontal, bounds.max[1] * random(), worldZ] as [number, number, number];
-                const translation = [random() * 5000, random() * 5000, 0] as [number, number, number];
+                const world = [horizontal, bounds.max[1] * random(), worldZ] as [
+                    number,
+                    number,
+                    number
+                ];
+                const translation = [random() * 5000, random() * 5000, 0] as [
+                    number,
+                    number,
+                    number
+                ];
                 // fAdjust = max(vPos.z − 0.25h, 0)/h)^w（h = 满摆高度；UE WindGlobal.z = 1/h）
-                const fAdjust =
-                    Math.pow(Math.max(worldZ - 0.25 * wind.fullSwayHeight, 0) / wind.fullSwayHeight, shapeExponent);
+                const fAdjust = Math.pow(
+                    Math.max(worldZ - 0.25 * wind.fullSwayHeight, 0) / wind.fullSwayHeight,
+                    shapeExponent
+                );
                 const instX = translation[0] / 1024;
                 const instY = translation[1] / 1024;
                 const vOscX = trigApproxScalar(instX + wind.phase);
@@ -528,7 +726,11 @@ const windSwayCase: NaniteTestCase = {
                 const offY = Math.abs(vy * k - world[1]);
                 const offZ = Math.abs(vz * k - world[2]);
                 if (offX > extent[0] + 1e-4 || offY > extent[1] + 1e-4 || offZ > extent[2] + 1e-4) {
-                    return `sample ${sample}: displacement [${offX.toFixed(4)}, ${offY.toFixed(4)}, ${offZ.toFixed(4)}] exceeds the analytic maxExtent [${extent.map(e => e.toFixed(4)).join(", ")}]`;
+                    return `sample ${sample}: displacement [${offX.toFixed(4)}, ${offY.toFixed(
+                        4
+                    )}, ${offZ.toFixed(4)}] exceeds the analytic maxExtent [${extent
+                        .map(e => e.toFixed(4))
+                        .join(", ")}]`;
                 }
                 checked++;
             }
@@ -547,4 +749,8 @@ const windSwayCase: NaniteTestCase = {
     }
 };
 
-export const wpoKernelCases: readonly NaniteTestCase[] = [wpoFlagsCase, wpoBoundsCase, windSwayCase];
+export const wpoKernelCases: readonly NaniteTestCase[] = [
+    wpoFlagsCase,
+    wpoBoundsCase,
+    windSwayCase
+];

@@ -106,7 +106,12 @@ export function plazaFrame(mapView: MapView): IPlazaFrame {
 }
 
 /** Plaza-local meters → geographic position (altitude defaults to the plaza top). */
-export function plazaGeo(mapView: MapView, x: number, y: number, altitude = PLATEAU_ALT): GeoCoordinates {
+export function plazaGeo(
+    mapView: MapView,
+    x: number,
+    y: number,
+    altitude = PLATEAU_ALT
+): GeoCoordinates {
     const { origin, east, north, up } = plazaFrame(mapView);
     const world = origin
         .clone()
@@ -260,7 +265,12 @@ export interface IRelief {
  * provider answers 0 for a missing tile, and the bench sits ~300 m above sea
  * level, so a non-positive sample means "no data yet".
  */
-export function terrainRelief(mapView: MapView, x: number, y: number, half: number): IRelief | null {
+export function terrainRelief(
+    mapView: MapView,
+    x: number,
+    y: number,
+    half: number
+): IRelief | null {
     const provider = mapView.elevationProvider;
     if (provider === undefined) {
         return null;
@@ -286,13 +296,17 @@ export function terrainRelief(mapView: MapView, x: number, y: number, half: numb
 }
 
 /** Box half-depth that holds a relief inside the box's full-weight zone, plus the mesh-LOD margin. */
-const boxDepth = (relief: IRelief): number => (relief.max - relief.min) / 2 / BOX_FULL_WEIGHT + BOX_MARGIN;
+const boxDepth = (relief: IRelief): number =>
+    (relief.max - relief.min) / 2 / BOX_FULL_WEIGHT + BOX_MARGIN;
 
 /**
  * The box a terrain decal needs for a relief: centered on the terrain's mid
  * height, deep enough to hold the whole relief.
  */
-export function terrainBox(relief: IRelief, half: number): { altitude: number; size: [number, number, number] } {
+export function terrainBox(
+    relief: IRelief,
+    half: number
+): { altitude: number; size: [number, number, number] } {
     return { altitude: (relief.min + relief.max) / 2, size: [boxDepth(relief), half, half] };
 }
 
@@ -300,7 +314,11 @@ export function terrainBox(relief: IRelief, half: number): { altitude: number; s
  * A decal on the natural terrain under `spec`'s footprint, with the box the
  * terrain calls for. `null` until the footprint's elevation data is loaded.
  */
-export function terrainDecal(mapView: MapView, spec: ITerrainDecalSpec, texture: string): IDecalDef | null {
+export function terrainDecal(
+    mapView: MapView,
+    spec: ITerrainDecalSpec,
+    texture: string
+): IDecalDef | null {
     const relief = terrainRelief(mapView, spec.x, spec.y, spec.half);
     if (relief === null) {
         return null;
@@ -353,9 +371,19 @@ export const VIEWS = {
      */
     overview: view({ target: { x: 120, y: 0, altitude: 640 }, width: 1250, tilt: 50, heading: 8 }),
     /** The plaza decals up close. */
-    plaza: view({ target: { x: 0, y: 0, altitude: PLATEAU_ALT }, distance: 640, tilt: 50, heading: 15 }),
+    plaza: view({
+        target: { x: 0, y: 0, altitude: PLATEAU_ALT },
+        distance: 640,
+        tilt: 50,
+        heading: 15
+    }),
     /** Terrain decal D over the gully. */
-    gully: view({ target: { x: 430, y: -60, altitude: 440 }, distance: 800, tilt: 52, heading: -25 }),
+    gully: view({
+        target: { x: 430, y: -60, altitude: 440 },
+        distance: 800,
+        tilt: 52,
+        heading: -25
+    }),
     /** Terrain decal E on the west slope. */
     slope: view({ target: { x: -360, y: 40, altitude: 355 }, distance: 650, tilt: 55, heading: 25 })
 };
@@ -376,7 +404,11 @@ export function applyView(mapView: MapView, view: IView): void {
     }
     const target = plazaGeo(mapView, view.target.x, view.target.y, view.target.altitude);
     mapView.lookAt({
-        target: { latitude: target.latitude, longitude: target.longitude, altitude: target.altitude },
+        target: {
+            latitude: target.latitude,
+            longitude: target.longitude,
+            altitude: target.altitude
+        },
         distance: view.distance ?? frameWidthDistance(mapView, view.width ?? 0),
         tilt: view.tilt,
         heading: view.heading

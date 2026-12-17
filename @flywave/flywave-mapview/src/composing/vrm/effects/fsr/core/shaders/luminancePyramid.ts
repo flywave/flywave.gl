@@ -1,12 +1,14 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_COLOR, WGSL_CONSTANTS } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_COLOR, WGSL_CONSTANTS } from "./common";
+import { assembleShader } from "./wgsl";
 
 // Exposure names the final reserved slot of the shared 96-byte layout.
 // Other passes keep it as padding; the writer always supplies 32 here.
-const EXPOSURE_CONSTANTS = WGSL_CONSTANTS.replace('_pad            : u32,    // offset 92',
-    'exposureTaps    : u32,    // offset 92 — fixed metering grid, uniform loop bound');
+const EXPOSURE_CONSTANTS = WGSL_CONSTANTS.replace(
+    "_pad            : u32,    // offset 92",
+    "exposureTaps    : u32,    // offset 92 — fixed metering grid, uniform loop bound"
+);
 
 // Bindings and tuning constants, shared by the production and frozen forms.
 const EXPOSURE_HEAD = /* wgsl */ `
@@ -141,7 +143,8 @@ const EXPOSURE_PUBLISH = /* wgsl */ `    // Meter host-invariantly (FSR2 divides
 export const LUMINANCE_PYRAMID_SHADER = assembleShader(
     EXPOSURE_CONSTANTS,
     WGSL_COLOR,
-    EXPOSURE_HEAD + /* wgsl */ `
+    EXPOSURE_HEAD +
+        /* wgsl */ `
 // Lanes per axis of the 8×8 workgroup that shares the metering grid.
 const EXPOSURE_LANES : u32 = 8u;
 // One partial log-sum per lane; the tree below folds them into slot 0.
@@ -204,7 +207,8 @@ fn main(
     if (lane != 0u) { return; }
     logSum = laneLogSums[0];
 
-` + EXPOSURE_PUBLISH,
+` +
+        EXPOSURE_PUBLISH
 );
 
 /**
@@ -220,7 +224,8 @@ fn main(
 export const LUMINANCE_PYRAMID_SERIAL_SHADER = assembleShader(
     EXPOSURE_CONSTANTS,
     WGSL_COLOR,
-    EXPOSURE_HEAD + /* wgsl */ `
+    EXPOSURE_HEAD +
+        /* wgsl */ `
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) gid : vec3u) {
     if (any(vec2f(gid.xy) >= C.displaySize)) { return; }
@@ -237,7 +242,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
             logSum = logSum + log2(max(luma(c), 1.0e-4));
         }
     }
-` + EXPOSURE_PUBLISH,
+` +
+        EXPOSURE_PUBLISH
 );
 
 //* Every-Texel Metering (NEXT-STEPS §17) ======================================
@@ -248,10 +254,15 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
 
 // The production head without the sampler: every texel is read with
 // textureLoad, so binding 2 has nothing to do.
-const EVERY_TEXEL_HEAD = EXPOSURE_HEAD.replace('@group(0) @binding(2) var linearSampler : sampler;\n', '');
-const TAP_AVERAGE = 'exp2(logSum / f32(EXPOSURE_TAPS * EXPOSURE_TAPS))';
+const EVERY_TEXEL_HEAD = EXPOSURE_HEAD.replace(
+    "@group(0) @binding(2) var linearSampler : sampler;\n",
+    ""
+);
+const TAP_AVERAGE = "exp2(logSum / f32(EXPOSURE_TAPS * EXPOSURE_TAPS))";
 if (EVERY_TEXEL_HEAD === EXPOSURE_HEAD || !EXPOSURE_PUBLISH.includes(TAP_AVERAGE)) {
-    throw new Error('luminancePyramid.ts: every-texel metering no longer matches the production head or epilogue.');
+    throw new Error(
+        "luminancePyramid.ts: every-texel metering no longer matches the production head or epilogue."
+    );
 }
 
 /**
@@ -261,8 +272,13 @@ if (EVERY_TEXEL_HEAD === EXPOSURE_HEAD || !EXPOSURE_PUBLISH.includes(TAP_AVERAGE
  * owns `@group(0)`. Binding numbers match production, minus the sampler (2).
  */
 // Vendored adaptation: replaceAll predates the repo's TS lib target.
-export const EXPOSURE_EVERY_TEXEL_BINDINGS = assembleShader(EXPOSURE_CONSTANTS, WGSL_COLOR, EVERY_TEXEL_HEAD)
-    .split('@group(0)').join('@group(1)');
+export const EXPOSURE_EVERY_TEXEL_BINDINGS = assembleShader(
+    EXPOSURE_CONSTANTS,
+    WGSL_COLOR,
+    EVERY_TEXEL_HEAD
+)
+    .split("@group(0)")
+    .join("@group(1)");
 
 /**
  * Every-texel metering, the scalar's `load`: channel x is the taps'
@@ -279,8 +295,13 @@ fn load(texel : vec2i, layer : u32) -> vec4f {
  * Every-quad metering, `@group(1)`: the production declarations with the
  * sampler (2) kept, for {@link EXPOSURE_EVERY_QUAD_LOAD}.
  */
-export const EXPOSURE_EVERY_QUAD_BINDINGS = assembleShader(EXPOSURE_CONSTANTS, WGSL_COLOR, EXPOSURE_HEAD)
-    .split('@group(0)').join('@group(1)');
+export const EXPOSURE_EVERY_QUAD_BINDINGS = assembleShader(
+    EXPOSURE_CONSTANTS,
+    WGSL_COLOR,
+    EXPOSURE_HEAD
+)
+    .split("@group(0)")
+    .join("@group(1)");
 
 /**
  * Every-quad metering, the scalar's `load` over a ⌈w/2⌉×⌈h/2⌉ grid: one
@@ -308,7 +329,7 @@ fn load(texel : vec2i, layer : u32) -> vec4f {
  * @returns WGSL defining `fn finish(value, weight)`
  */
 export function exposureEveryTexelFinish(deadband = true): string {
-    let body = EXPOSURE_PUBLISH.replace(TAP_AVERAGE, 'exp2(logAverage)');
-    if (!deadband) body = body.replace('> ADAPT_DEADBAND_STOPS', '> 0.0');
-    return '\nfn finish(value : vec4f, weight : f32) {\n    let logAverage = value.x;\n' + body;
+    let body = EXPOSURE_PUBLISH.replace(TAP_AVERAGE, "exp2(logAverage)");
+    if (!deadband) body = body.replace("> ADAPT_DEADBAND_STOPS", "> 0.0");
+    return "\nfn finish(value : vec4f, weight : f32) {\n    let logAverage = value.x;\n" + body;
 }

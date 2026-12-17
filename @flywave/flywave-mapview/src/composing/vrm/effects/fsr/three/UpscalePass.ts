@@ -1,12 +1,16 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import * as THREE from 'three/webgpu';
-import { mix, mrt, output, texture, uniform } from 'three/tsl';
+import * as THREE from "three/webgpu";
+import { mix, mrt, output, texture, uniform } from "three/tsl";
 
-import { Upscaler } from './Upscaler';
-import { resolveVelocitySource, type ResolvedVelocitySource, type VelocityNodeSource } from './velocitySource';
-import { getQualityModeRatio } from '../core/math/resolution';
-import { DebugView, QualityMode, type RuntimeSettings, type UpscalePath } from './types';
+import { Upscaler } from "./Upscaler";
+import {
+    resolveVelocitySource,
+    type ResolvedVelocitySource,
+    type VelocityNodeSource
+} from "./velocitySource";
+import { getQualityModeRatio } from "../core/math/resolution";
+import { DebugView, QualityMode, type RuntimeSettings, type UpscalePath } from "./types";
 
 /**
  * A GPU reset signal for {@link UpscalePass.setResetSignal}: the texture the
@@ -99,7 +103,7 @@ export class UpscalePass {
 
     private _rt: THREE.RenderTarget | null = null;
     private readonly _readyUniform = uniform(0);
-    private _path: UpscalePath = 'temporal';
+    private _path: UpscalePath = "temporal";
     private _reactive: THREE.Texture | null = null;
     private _reactiveOpaque: THREE.Texture | null = null;
     private _resetSignal: UpscalePassResetSignal | null = null;
@@ -138,7 +142,9 @@ export class UpscalePass {
     }
 
     /** Prepare after configuring; await before drawing. */
-    init(): Promise<void> { return this.upscaler.init(); }
+    init(): Promise<void> {
+        return this.upscaler.init();
+    }
 
     /** The render target the scene is drawn into (color [+ velocity], depth). */
     get renderTarget(): THREE.RenderTarget | null {
@@ -156,25 +162,25 @@ export class UpscalePass {
      * @param config - Display size, path and quality/ratio
      */
     configure(config: UpscalePassConfig): void {
-        if (config.path === 'guides') {
+        if (config.path === "guides") {
             throw new Error(
                 "@pmndrs/upscaler: UpscalePass presents an upscaled image — the 'guides' path " +
-                    'produces none. Drive Upscaler directly (configure + dispatchGuides).',
+                    "produces none. Drive Upscaler directly (configure + dispatchGuides)."
             );
         }
-        this._path = config.path ?? 'temporal';
+        this._path = config.path ?? "temporal";
         const ratio = config.ratio ?? getQualityModeRatio(config.quality ?? QualityMode.Quality);
 
         this.upscaler.configure({
             displayWidth: config.displayWidth,
             displayHeight: config.displayHeight,
             customUpscaleRatio: ratio,
-            path: this._path,
+            path: this._path
         });
 
         const rw = this.upscaler.renderWidth;
         const rh = this.upscaler.renderHeight;
-        const temporal = this._path === 'temporal';
+        const temporal = this._path === "temporal";
 
         this._rt?.dispose();
         const depthTexture = new THREE.DepthTexture(rw, rh);
@@ -183,13 +189,17 @@ export class UpscalePass {
             // Attachment count MUST match the MRT output count used in draw().
             count: temporal ? 2 : 1,
             type: THREE.HalfFloatType,
-            depthTexture,
+            depthTexture
         });
         // MRT routes node outputs to attachments BY TEXTURE NAME.
-        this._rt.textures[0].name = 'output';
-        if (temporal) this._rt.textures[1].name = 'velocity';
+        this._rt.textures[0].name = "output";
+        if (temporal) this._rt.textures[1].name = "velocity";
 
-        this._quadMaterial.colorNode = mix(texture(this._rt.textures[0]), texture(this.upscaler.outputTexture), this._readyUniform);
+        this._quadMaterial.colorNode = mix(
+            texture(this._rt.textures[0]),
+            texture(this.upscaler.outputTexture),
+            this._readyUniform
+        );
         this._quadMaterial.needsUpdate = true;
     }
 
@@ -204,11 +214,11 @@ export class UpscalePass {
     draw(
         scene: THREE.Scene,
         camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
-        deltaTime: number,
+        deltaTime: number
     ): void {
         const rt = this._rt;
         if (!rt) return;
-        const temporal = this._path === 'temporal';
+        const temporal = this._path === "temporal";
 
         this._readyUniform.value = this.upscaler.isReady ? 1 : 0;
         if (this.upscaler.isReady) this.upscaler.beginFrame(camera);
@@ -231,9 +241,9 @@ export class UpscalePass {
                 reactive: this._reactive ?? undefined,
                 reactiveOpaqueColor: this._reactiveOpaque ?? undefined,
                 resetTexture: temporal ? this._resetSignal?.texture : undefined,
-                deltaTime,
+                deltaTime
             },
-            camera,
+            camera
         );
     }
 
@@ -244,7 +254,7 @@ export class UpscalePass {
      * reaches the canvas as `v` encoded for that color space — not tone mapped.
      */
     present(): void {
-        if (this._path !== 'temporal' || this.upscaler.activeDebugView === DebugView.None) {
+        if (this._path !== "temporal" || this.upscaler.activeDebugView === DebugView.None) {
             this._quad.render(this._renderer);
             return;
         }
@@ -269,7 +279,7 @@ export class UpscalePass {
     renderScene(
         scene: THREE.Scene,
         camera: THREE.PerspectiveCamera | THREE.OrthographicCamera,
-        deltaTime: number,
+        deltaTime: number
     ): void {
         this.draw(scene, camera, deltaTime);
         this.present();

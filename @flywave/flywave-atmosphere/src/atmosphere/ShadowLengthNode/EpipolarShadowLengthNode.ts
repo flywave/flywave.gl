@@ -529,4 +529,3 @@ export class EpipolarShadowLengthNode extends Node {
         super.dispose();
     }
 }
-

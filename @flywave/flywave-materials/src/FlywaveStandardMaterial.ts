@@ -4,8 +4,9 @@
 // (TSL node types are intentionally loose — same convention as the other
 // effect/node files.)
 
-import { color, float, fwidth, log2, max, smoothstep, uv } from "three/tsl";
-import { MeshStandardNodeMaterial, type Texture } from "three/webgpu";
+import { color } from "three/tsl";
+import { MeshStandardNodeMaterial } from "three/webgpu";
+
 import { TwoSidedFoliageLightingModel } from "./TwoSidedFoliageLightingModel";
 
 /**
@@ -17,10 +18,11 @@ import { TwoSidedFoliageLightingModel } from "./TwoSidedFoliageLightingModel";
  * - **Screen-space AO** (`aoLightFactorNode`): the SSAO factor multiplies the
  *   final lit output (see `setupOutput`); sky/background pixels never pass
  *   through a material, so they are exempt by construction.
- * - **Masked-alpha coverage** (`alphaCoverage`): masked (alpha-tested) foliage
- *   and cutouts keep their coverage at distance instead of vanishing once the
- *   sampled mip level averages per-texel alpha below the cutoff (see
- *   `createMipFadeAlphaTestNode`).
+ * - **Masked-alpha coverage** is a texture-side property: `AlphaCutoutTexture`
+ *   dilates RGB into transparent texels and builds a coverage-preserving mip
+ *   chain (UE `bDoScaleMipsForAlphaCoverage` / `AlphaCoverageThresholds`).
+ *   The material keeps a fixed opacity-mask clip value, matching UE's masked
+ *   shading path (no per-mip cutoff fade).
  *
  * The AO factor is an `isNode` material field, so it participates in the
  * render-object cache key (one graph rebuild when it first appears); the
@@ -79,13 +81,9 @@ export class FlywaveStandardMaterial extends MeshStandardNodeMaterial {
         if (FlywaveStandardMaterial.globalAoNode != null && this.aoLightFactorNode == null) {
             this.aoLightFactorNode = FlywaveStandardMaterial.globalAoNode;
         }
-        if (alphaCoverage && this.alphaTest > 0) {
-            this.alphaTestNode = createMipFadeAlphaTestNode(
-                this.alphaTest,
-                textureSizeOf(alphaCoverage.texture),
-                alphaCoverage.uvChannel ?? 0
-            );
-        }
+        // Legacy option kept for API compatibility: masked coverage is now
+        // preserved by the texture mip chain (see AlphaCutoutTexture).
+        void alphaCoverage;
     }
 
     setupOutput(builder, outputNode) {
@@ -121,35 +119,4 @@ export class FlywaveStandardMaterial extends MeshStandardNodeMaterial {
         // reuses a non-foliage program (and vice versa).
         return `${super.customProgramCacheKey()}:foliage=${this.foliage ? 1 : 0}`;
     }
-}
-
-/** Texture size (longest side) used to convert UV derivatives into a mip level. */
-function textureSizeOf(texture: Texture): number {
-    const image = texture?.image as { width?: number; height?: number } | null | undefined;
-    return Math.max(image?.width ?? 0, image?.height ?? 0, 1024);
-}
-
-/**
- * Mip-fade alpha test for masked materials (glTF `alphaMode: MASK`).
- *
- * GPU-generated mip chains average per-texel alpha into per-texel coverage, so
- * a hard `alphaTest` threshold discards entire foliage canopies once the mip
- * level is high enough: the averaged alpha drops below the cutoff and every
- * fragment is clipped, leaving distant trees bare (trunks survive — their
- * textures carry no alpha). Unreal solves this in the texture pipeline
- * (`bDoScaleMipsForAlphaCoverage`, scaling mip alpha so the covered-pixel
- * ratio of mip 0 is preserved); the runtime equivalent is to lower the
- * threshold as the sampled mip level rises, so covered texels survive the
- * cutoff at distance.
- *
- * Mip 0/1 keeps the glTF cutoff (crisp near-field edges); by mip 5 the
- * threshold is low enough for averaged coverage to pass. The numeric
- * `alphaTest` stays on the material for shadow/depth passes, which evaluate
- * only the value, not the node.
- */
-function createMipFadeAlphaTestNode(alphaTest: number, textureSize: number, uvChannel: number) {
-    const texelsPerPixel = fwidth(uv(uvChannel)).length().mul(float(textureSize));
-    const mipLevel = log2(max(texelsPerPixel, float(1)));
-    const fade = smoothstep(float(1), float(5), mipLevel);
-    return float(alphaTest).mul(max(float(1).sub(fade), float(0.1)));
 }

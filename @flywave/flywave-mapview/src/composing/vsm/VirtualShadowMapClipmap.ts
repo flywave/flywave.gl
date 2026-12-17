@@ -705,7 +705,7 @@ export class VirtualShadowMapClipmap {
                 }
             }
 
-if (this.Config.bHasPrefilteredDistant) {
+            if (this.Config.bHasPrefilteredDistant) {
                 // ensureMsgf(Config.bForceInvalidate && Config.bCullDynamicTightly, ...)
                 Level.DynamicDepthCullRange.X = Math.fround(
                     Level.ViewToClip.transformPosition({

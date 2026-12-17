@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_CONSTANTS, WGSL_TONEMAP } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_CONSTANTS, WGSL_TONEMAP } from "./common";
+import { assembleShader } from "./wgsl";
 
 /**
  * Builds the RCAS compute shader.
@@ -37,7 +37,7 @@ function createRcasShader(fsr315NumericParity: boolean, conditionedInput = false
     let fL = 0.5 * f.r + f.g + 0.5 * f.b;
     let hL = 0.5 * h.r + h.g + 0.5 * h.b;
 `
-        : '';
+        : "";
     const lowerLimiter = fsr315NumericParity
         ? /* wgsl */ `
     let lowerLimiterMultiplier = clamp(
@@ -46,8 +46,8 @@ function createRcasShader(fsr315NumericParity: boolean, conditionedInput = false
         1.0
     );
 `
-        : '';
-    const hitMinMultiplier = fsr315NumericParity ? ' * lowerLimiterMultiplier' : '';
+        : "";
+    const hitMinMultiplier = fsr315NumericParity ? " * lowerLimiterMultiplier" : "";
     const denoise = fsr315NumericParity
         ? /* wgsl */ `
         let mn = min(min(min(bL, dL), eL), min(fL, hL));
@@ -218,13 +218,13 @@ ${resolve}
 
     textureStore(outputColor, gid.xy, vec4f(pix, textureLoad(alphaSource, sp, 0).a));
 }
-`,
+`
     );
 }
 
-function createRcasExperimentShader(loadStrategy: 'hoisted' | 'tonemap-space'): string {
+function createRcasExperimentShader(loadStrategy: "hoisted" | "tonemap-space"): string {
     const base = createRcasShader(true);
-    if (loadStrategy === 'hoisted') {
+    if (loadStrategy === "hoisted") {
         // Same math as production, but the uniform 1×1 exposure load is hoisted
         // out of the tap function and the per-tap division folded to a multiply.
         return base
@@ -246,7 +246,7 @@ function createRcasExperimentShader(loadStrategy: 'hoisted' | 'tonemap-space'): 
         return tonemapInvert(c) * rcpExposure;
     }
     return c;
-}`,
+}`
             )
             .replace(
                 `    let sp = vec2i(gid.xy);`,
@@ -255,10 +255,10 @@ function createRcasExperimentShader(loadStrategy: 'hoisted' | 'tonemap-space'): 
     var rcpExposure = 1.0;
     if (hasFlag(FLAG_INPUT_REINHARD)) {
         rcpExposure = 1.0 / max(textureLoad(exposureTex, vec2i(0), 0).r, 1.0e-4);
-    }`,
+    }`
             )
-            .replace(/rcasLoad\(sp( \+ vec2i\(-?\d, -?\d\))?\)/g, (m) =>
-                m.replace(/\)$/, ', rcpExposure)'),
+            .replace(/rcasLoad\(sp( \+ vec2i\(-?\d, -?\d\))?\)/g, m =>
+                m.replace(/\)$/, ", rcpExposure)")
             );
     }
     // tonemap-space: sharpen the raw tonemapped history texels (bounded [0,1),
@@ -278,7 +278,7 @@ function createRcasExperimentShader(loadStrategy: 'hoisted' | 'tonemap-space'): 
             `fn rcasLoad(p : vec2i) -> vec3f {
     let clamped = clamp(p, vec2i(0), vec2i(C.displaySize) - 1);
     return textureLoad(inputColor, clamped, 0).rgb;
-}`,
+}`
         )
         .replace(
             `    let pix = (lobe * b + lobe * d + lobe * h + lobe * f + e) * rcpL;
@@ -291,7 +291,7 @@ function createRcasExperimentShader(loadStrategy: 'hoisted' | 'tonemap-space'): 
         pix = tonemapInvert(max(pix, vec3f(0.0))) / exposure;
     }
 
-    textureStore(outputColor, gid.xy, vec4f(pix, textureLoad(alphaSource, sp, 0).a));`,
+    textureStore(outputColor, gid.xy, vec4f(pix, textureLoad(alphaSource, sp, 0).a));`
         );
 }
 
@@ -320,7 +320,7 @@ export const RCAS_SHADER = createRcasShader(true, true);
  * the tap function (one 1×1 load + reciprocal per pixel instead of five
  * loads + divisions). Output is visually identical to {@link RCAS_SHADER}.
  */
-export const RCAS_HOISTED_EXPOSURE_SHADER = createRcasExperimentShader('hoisted');
+export const RCAS_HOISTED_EXPOSURE_SHADER = createRcasExperimentShader("hoisted");
 
 /**
  * Benchmark candidate: sharpens in invertible-tonemap space (plain per-tap
@@ -328,4 +328,4 @@ export const RCAS_HOISTED_EXPOSURE_SHADER = createRcasExperimentShader('hoisted'
  * the result. Output differs subtly from {@link RCAS_SHADER} — needs capture
  * validation before any adoption.
  */
-export const RCAS_TONEMAP_SPACE_SHADER = createRcasExperimentShader('tonemap-space');
+export const RCAS_TONEMAP_SPACE_SHADER = createRcasExperimentShader("tonemap-space");

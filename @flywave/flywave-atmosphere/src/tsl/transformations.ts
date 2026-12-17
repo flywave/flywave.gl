@@ -66,9 +66,7 @@ export const scenePassLoad = (node, webgl = false) => {
     // arithmetic in f32 and cast the texel explicitly for textureLoad.
     const passSize = vec2(node.size());
     const texel = viewportUV.mul(passSize).floor().clamp(vec2(0), passSize.sub(1));
-    return webgl
-        ? node.sample(texel.add(0.5).div(passSize))
-        : node.load(ivec2(texel));
+    return webgl ? node.sample(texel.add(0.5).div(passSize)) : node.load(ivec2(texel));
 };
 
 export const depthToViewZ = FnVar((depth, camera, near?, far?) => builder => {

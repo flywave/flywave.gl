@@ -222,8 +222,7 @@ export class DynamicResolutionHeuristic {
             s.maxConsecutiveOverBudgetFrameCount,
             2
         );
-        const canChangeResolution =
-            this.m_framesSinceChange >= s.minResolutionChangePeriod;
+        const canChangeResolution = this.m_framesSinceChange >= s.minResolutionChangePeriod;
 
         // New resolution fraction to use for this frame. Starts at the
         // current one, so an empty history keeps rendering at it.
@@ -254,9 +253,11 @@ export class DynamicResolutionHeuristic {
             // Number of frames browsed.
             let frameCount = 0;
 
-            for (let browsingFrameId = 0;
+            for (
+                let browsingFrameId = 0;
                 browsingFrameId < budgetHistorySize && carryOnBrowsingFrameHistory;
-                browsingFrameId++) {
+                browsingFrameId++
+            ) {
                 const entry = this.getPreviousFrameEntry(browsingFrameId);
                 const frameTimeMs = entry.frameTimeMs;
 
@@ -304,7 +305,13 @@ export class DynamicResolutionHeuristic {
             else {
                 // If scaling the resolution, look if this is above a threshold
                 // compared to the current one (`DoesResolutionChangeEnough`).
-                if (!this.doesResolutionChangeEnough(this.m_currentFraction, newFraction, canChangeResolution)) {
+                if (
+                    !this.doesResolutionChangeEnough(
+                        this.m_currentFraction,
+                        newFraction,
+                        canChangeResolution
+                    )
+                ) {
                     newFraction = this.m_currentFraction;
                 }
 
@@ -341,7 +348,7 @@ export class DynamicResolutionHeuristic {
     /** `GetPreviousFrameEntry`: the n-th most recent history entry. */
     private getPreviousFrameEntry(browsingFrameId: number): IFrameHistoryEntry {
         const size = Math.max(this.m_history.length, 1);
-        const index = ((this.m_previousFrameIndex - browsingFrameId) % size + size) % size;
+        const index = (((this.m_previousFrameIndex - browsingFrameId) % size) + size) % size;
         return this.m_history[index];
     }
 

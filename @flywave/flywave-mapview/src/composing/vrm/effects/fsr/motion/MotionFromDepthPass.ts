@@ -1,10 +1,10 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import * as THREE from 'three/webgpu';
+import * as THREE from "three/webgpu";
 
-import { CutDetector, type CutRequest, type CutResult } from './CutDetector';
-import { type CameraMatrices, MotionFromDepth } from './MotionFromDepth';
-import { createThreeTextureAllocator, getGPUTexture } from './motionThreeTextures';
+import { CutDetector, type CutRequest, type CutResult } from "./CutDetector";
+import { type CameraMatrices, MotionFromDepth } from "./MotionFromDepth";
+import { createThreeTextureAllocator, getGPUTexture } from "./motionThreeTextures";
 
 /** Options of {@link MotionFromDepthPass}. */
 export interface MotionFromDepthPassOptions {
@@ -37,9 +37,12 @@ export interface MotionFromDepthFrame {
      */
     motions?: THREE.Texture[];
     /** Cut detector thresholds (`CutRequest`). */
-    cut?: Pick<CutRequest, 'threshold' | 'minSurface' | 'depthTolerance'>;
+    cut?: Pick<CutRequest, "threshold" | "minSurface" | "depthTolerance">;
     /** GPU timestamps around motion from depth and the cut detector. */
-    timestampWrites?: { motion?: GPUComputePassTimestampWrites; cut?: GPUComputePassTimestampWrites };
+    timestampWrites?: {
+        motion?: GPUComputePassTimestampWrites;
+        cut?: GPUComputePassTimestampWrites;
+    };
 }
 
 /**
@@ -73,13 +76,23 @@ export class MotionFromDepthPass {
      * @param options - Whether to run cut detection
      */
     constructor(renderer: THREE.WebGPURenderer, options: MotionFromDepthPassOptions = {}) {
-        const backend = renderer.backend as unknown as { isWebGPUBackend?: boolean; device?: GPUDevice };
-        if (!backend.isWebGPUBackend || !backend.device) throw new Error('MotionFromDepthPass: needs an initialized WebGPURenderer on the WebGPU backend.');
-        if (renderer.logarithmicDepthBuffer) throw new Error('MotionFromDepthPass: a logarithmic depth buffer cannot be unprojected; use reversed depth instead.');
+        const backend = renderer.backend as unknown as {
+            isWebGPUBackend?: boolean;
+            device?: GPUDevice;
+        };
+        if (!backend.isWebGPUBackend || !backend.device)
+            throw new Error(
+                "MotionFromDepthPass: needs an initialized WebGPURenderer on the WebGPU backend."
+            );
+        if (renderer.logarithmicDepthBuffer)
+            throw new Error(
+                "MotionFromDepthPass: a logarithmic depth buffer cannot be unprojected; use reversed depth instead."
+            );
         this.renderer = renderer;
         const allocate = createThreeTextureAllocator(renderer);
         this.fromDepth = new MotionFromDepth(backend.device, allocate);
-        this.cutDetector = options.cutDetection === false ? null : new CutDetector(backend.device, allocate);
+        this.cutDetector =
+            options.cutDetection === false ? null : new CutDetector(backend.device, allocate);
     }
 
     /** Compiles the pipelines. */
@@ -113,7 +126,7 @@ export class MotionFromDepthPass {
     get linearDepth(): GPUTexture {
         // encode() ends the frame, which makes this frame's depth the "previous" one.
         const depth = this.fromDepth.previousLinearDepth;
-        if (!depth) throw new Error('MotionFromDepthPass: no frame encoded yet.');
+        if (!depth) throw new Error("MotionFromDepthPass: no frame encoded yet.");
         return depth;
     }
 
@@ -129,7 +142,7 @@ export class MotionFromDepthPass {
      */
     update(frame: MotionFromDepthFrame): void {
         const device = this.fromDepth.device;
-        const encoder = device.createCommandEncoder({ label: 'motion-from-depth' });
+        const encoder = device.createCommandEncoder({ label: "motion-from-depth" });
         this.encode(encoder, frame);
         device.queue.submit([encoder.finish()]);
     }
@@ -143,11 +156,16 @@ export class MotionFromDepthPass {
     encode(encoder: GPUCommandEncoder, frame: MotionFromDepthFrame): void {
         const depth = getGPUTexture(this.renderer, frame.depth);
         this.configure(depth.width, depth.height);
-        this.fromDepth.encode(encoder, depth, cameraMatrices(frame.camera, frame.projectionMatrix, this.renderer.getClearDepth()), frame.timestampWrites?.motion);
+        this.fromDepth.encode(
+            encoder,
+            depth,
+            cameraMatrices(frame.camera, frame.projectionMatrix, this.renderer.getClearDepth()),
+            frame.timestampWrites?.motion
+        );
         this.cutDetector?.encode(encoder, this.fromDepth, {
             ...frame.cut,
-            motions: frame.motions?.map((motion) => getGPUTexture(this.renderer, motion)),
-            timestampWrites: frame.timestampWrites?.cut,
+            motions: frame.motions?.map(motion => getGPUTexture(this.renderer, motion)),
+            timestampWrites: frame.timestampWrites?.cut
         });
         this.fromDepth.endFrame();
     }
@@ -158,7 +176,7 @@ export class MotionFromDepthPass {
      * @returns The verdict and its counts
      */
     readCut(): Promise<CutResult> {
-        if (!this.cutDetector) throw new Error('MotionFromDepthPass: cut detection is off.');
+        if (!this.cutDetector) throw new Error("MotionFromDepthPass: cut detection is off.");
         return this.cutDetector.read();
     }
 
@@ -181,12 +199,21 @@ export class MotionFromDepthPass {
  * @param backgroundDepth - The depth clear value (`renderer.getClearDepth()`: 0 with reversed depth)
  * @returns Column-major matrices for `MotionFromDepth.encode`
  */
-export function cameraMatrices(camera: THREE.Camera, projectionMatrix: THREE.Matrix4 | null | undefined, backgroundDepth: number): CameraMatrices {
+export function cameraMatrices(
+    camera: THREE.Camera,
+    projectionMatrix: THREE.Matrix4 | null | undefined,
+    backgroundDepth: number
+): CameraMatrices {
     const view = camera.matrixWorldInverse;
     return {
-        viewProjection: new THREE.Matrix4().multiplyMatrices(projectionMatrix ?? camera.projectionMatrix, view).elements,
-        inverseViewProjectionJittered: new THREE.Matrix4().multiplyMatrices(camera.projectionMatrix, view).invert().elements,
+        viewProjection: new THREE.Matrix4().multiplyMatrices(
+            projectionMatrix ?? camera.projectionMatrix,
+            view
+        ).elements,
+        inverseViewProjectionJittered: new THREE.Matrix4()
+            .multiplyMatrices(camera.projectionMatrix, view)
+            .invert().elements,
         view: view.elements,
-        backgroundDepth,
+        backgroundDepth
     };
 }

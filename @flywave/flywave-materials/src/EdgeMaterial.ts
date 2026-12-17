@@ -129,17 +129,19 @@ export class EdgeMaterial extends NodeMaterial {
         // cameraProjectionMatrix × modelViewMatrix bypassed that and the
         // edges never reached the screen inside MapView). With a reversed
         // depth buffer "towards the camera" is +z, so the offset flips sign.
-        this.vertexNode = Fn((_inputs: unknown, builder: { renderer: { reversedDepthBuffer?: boolean } }) => {
-            const clipPos = modelViewProjection.toVar();
-            const ndcDepth = clipPos.z.negate().div(clipPos.w);
-            const depthOffset = step(float(-1.0), ndcDepth).mul(EDGE_DEPTH_OFFSET);
-            if (builder.renderer.reversedDepthBuffer === true) {
-                clipPos.z.addAssign(depthOffset);
-            } else {
-                clipPos.z.subAssign(depthOffset);
+        this.vertexNode = Fn(
+            (_inputs: unknown, builder: { renderer: { reversedDepthBuffer?: boolean } }) => {
+                const clipPos = modelViewProjection.toVar();
+                const ndcDepth = clipPos.z.negate().div(clipPos.w);
+                const depthOffset = step(float(-1.0), ndcDepth).mul(EDGE_DEPTH_OFFSET);
+                if (builder.renderer.reversedDepthBuffer === true) {
+                    clipPos.z.addAssign(depthOffset);
+                } else {
+                    clipPos.z.subAssign(depthOffset);
+                }
+                return clipPos;
             }
-            return clipPos;
-        })();
+        )();
 
         // NOTE: the result is routed through `colorNode`, NOT `fragmentNode`.
         // In three r185 a custom fragmentNode bypasses the renderer's MRT

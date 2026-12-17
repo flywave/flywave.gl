@@ -183,7 +183,10 @@ export class StressField {
         const position = new THREE.Vector3()
             .addScaledVector(this.m_east, size * 0.5)
             .addScaledVector(this.m_north, size * 0.5)
-            .addScaledVector(up, this.groundHeight(size * 0.5, size * 0.5) - this.m_centerHeight + size * 0.5);
+            .addScaledVector(
+                up,
+                this.groundHeight(size * 0.5, size * 0.5) - this.m_centerHeight + size * 0.5
+            );
         mesh.position.copy(position);
         mesh.scale.set(size, size, size);
         this.m_cityGroup.add(mesh);

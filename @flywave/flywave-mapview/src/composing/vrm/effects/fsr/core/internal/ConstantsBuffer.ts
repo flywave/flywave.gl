@@ -24,14 +24,14 @@ export class ConstantsBuffer {
      * @param device - The device the buffer lives on
      * @param label - GPU debug label (also what tells the stage buffers apart)
      */
-    constructor(device: GPUDevice, label = 'upscale-constants') {
+    constructor(device: GPUDevice, label = "upscale-constants") {
         this._device = device;
         // Fixed 32×32 metering. A uniform loop bound keeps Windows shader compiles small.
         this._u32[23] = 32;
         this.buffer = device.createBuffer({
             label,
             size: ConstantsBuffer.SIZE,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
     }
 

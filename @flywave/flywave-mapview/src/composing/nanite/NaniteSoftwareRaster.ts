@@ -237,6 +237,16 @@ function isotropicMipLevel(ddx: Node, ddy: Node): Node {
     return log2(max(dot(ddx, ddx), dot(ddy, ddy)).max(1.0)).mul(0.5);
 }
 
+/**
+ * resolve 材质 masked alpha 判定的采样 mip：像素 mip 加 {@link MASK_ALPHA_MIP_BIAS} 级、
+ * 钳到贴图 mip 链顶。纯函数供表驱动单测锁定偏置语义（NaniteMaskAlphaMipTest）。
+ */
+export const MASK_ALPHA_MIP_BIAS = 2;
+
+export function resolveMaskAlphaMip(mip: number, mipMax: number): number {
+    return Math.min(mip + MASK_ALPHA_MIP_BIAS, mipMax);
+}
+
 /** 裁剪坐标 → 屏幕像素（WebGPU NDC y 向上、帧缓冲原点左上） */
 function clipToScreen(clip: Node, viewport: Node): Node {
     const invW = float(1.0).div(clip.w);
@@ -2223,9 +2233,16 @@ export class NaniteSoftwareRaster {
                 // UE 固定 OpacityMaskClipValue（mip 覆盖率由贴图 mip 链保持，不做 shader 阈值衰减）；
                 // 阈值是材质参数，走 uniform——不进着色器文本
                 const cutThr = uniform(definition.alphaCutoff ?? 0.5);
+                // alpha 判定的采样 mip 比颜色深 {@link MASK_ALPHA_MIP_BIAS} 级（钳到链顶）：
+                // 硬件隐式导数在亚像素三角形上饱和到顶层 mip（覆盖率缩放后的顶层纹素
+                // alpha ≥ 阈值 → 叶卡实心）。解析逐像素 mip 在中层（4–8）会采到"刚好过阈值"
+                // 的半混纹素——其 RGB 是叶绿+抗锯齿青边的混合 → 远景树冠灰绿发白（网眼观感，
+                // 同机位实测洗白像素 33%；纯 GLB 路径参照 5%）。深层纹素 = 覆盖率缩放后的
+                // 实心叶纹素，alpha 判定与硬件一致，颜色仍按像素 mip 取（近景细节不变）。
+                const aMip = min(mipVar.add(MASK_ALPHA_MIP_BIAS), mipMax).toVar();
                 material.alphaTestNode = Fn(() => {
                     const aFinal = texture(definition.map as never, uvFinalVar).level(
-                        mipVar as never
+                        aMip as never
                     ).a;
                     // 硬件语义：a <= 阈值丢弃（严格大于才通过）
                     return select(aFinal.lessThanEqual(cutThr), float(1), float(0));

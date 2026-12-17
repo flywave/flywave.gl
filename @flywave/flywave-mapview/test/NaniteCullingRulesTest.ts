@@ -72,34 +72,71 @@ describe("NaniteCullingRules (UE GetProjectedEdgeScales / SmallEnoughToDraw / Bo
     });
 
     describe("smallEnoughToDraw (NaniteClusterCulling.usf:287-312)", () => {
-        const base = { projectedEdgeScaleMin: 100, lodError: 0.5, edgeLength: 2, uniformScale: 1, maxScale: 1, lodScale: 1000, lodScaleHW: 31.25 };
+        const base = {
+            projectedEdgeScaleMin: 100,
+            lodError: 0.5,
+            edgeLength: 2,
+            uniformScale: 1,
+            maxScale: 1,
+            lodScale: 1000,
+            lodScaleHW: 31.25
+        };
 
         it("bVisible = pes > uniformScale · lodError · lodScale", () => {
-            assert.equal(smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 500.01 }).visible, true);
-            assert.equal(smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 499.99 }).visible, false);
+            assert.equal(
+                smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 500.01 }).visible,
+                true
+            );
+            assert.equal(
+                smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 499.99 }).visible,
+                false
+            );
         });
 
         it("routes to hardware when pes < maxScale · |edgeLength| · lodScaleHW (edge projects past MinPixelsPerEdgeHW)", () => {
             // 1 · 2 · 31.25 = 62.5
-            assert.equal(smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 62.49 }).useHardwareRaster, true);
-            assert.equal(smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 62.51 }).useHardwareRaster, false);
+            assert.equal(
+                smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 62.49 }).useHardwareRaster,
+                true
+            );
+            assert.equal(
+                smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 62.51 }).useHardwareRaster,
+                false
+            );
         });
 
         it("uses |edgeLength| (leaf clusters carry a negative EdgeLength as a marker)", () => {
-            assert.equal(smallEnoughToDraw({ ...base, edgeLength: -2, projectedEdgeScaleMin: 62.49 }).useHardwareRaster, true);
+            assert.equal(
+                smallEnoughToDraw({ ...base, edgeLength: -2, projectedEdgeScaleMin: 62.49 })
+                    .useHardwareRaster,
+                true
+            );
         });
 
         it("scales the hardware test with the instance's largest scale component and the LOD test with its smallest", () => {
             assert.equal(
-                smallEnoughToDraw({ ...base, maxScale: 2, projectedEdgeScaleMin: 124.9 }).useHardwareRaster,
+                smallEnoughToDraw({ ...base, maxScale: 2, projectedEdgeScaleMin: 124.9 })
+                    .useHardwareRaster,
                 true
             );
-            assert.equal(smallEnoughToDraw({ ...base, uniformScale: 2, projectedEdgeScaleMin: 999.9 }).visible, false);
-            assert.equal(smallEnoughToDraw({ ...base, uniformScale: 2, projectedEdgeScaleMin: 1000.1 }).visible, true);
+            assert.equal(
+                smallEnoughToDraw({ ...base, uniformScale: 2, projectedEdgeScaleMin: 999.9 })
+                    .visible,
+                false
+            );
+            assert.equal(
+                smallEnoughToDraw({ ...base, uniformScale: 2, projectedEdgeScaleMin: 1000.1 })
+                    .visible,
+                true
+            );
         });
 
         it("FORCE_HW_RASTER routes everything to hardware", () => {
-            const r = smallEnoughToDraw({ ...base, projectedEdgeScaleMin: 1e6, forceHardwareRaster: true });
+            const r = smallEnoughToDraw({
+                ...base,
+                projectedEdgeScaleMin: 1e6,
+                forceHardwareRaster: true
+            });
             assert.equal(r.useHardwareRaster, true);
             assert.equal(r.visible, true);
         });
@@ -126,12 +163,28 @@ describe("NaniteCullingRules (UE GetProjectedEdgeScales / SmallEnoughToDraw / Bo
             const k = 1000; // ViewToPixels
             const threshold = effectiveMinPixelsPerEdgeHW(0); // 63
             const lodScaleHW = k / threshold;
-            const input = { lodError: 0.5, edgeLength: 1, uniformScale: 1, maxScale: 1, lodScale: 1000, lodScaleHW };
+            const input = {
+                lodError: 0.5,
+                edgeLength: 1,
+                uniformScale: 1,
+                maxScale: 1,
+                lodScale: 1000,
+                lodScaleHW
+            };
             // 投影边长 = edgeLength · k / pes：62.9px → 软件；63.1px → 硬件
-            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 62.9 }).useHardwareRaster, false);
-            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63.1 }).useHardwareRaster, true);
+            assert.equal(
+                smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 62.9 }).useHardwareRaster,
+                false
+            );
+            assert.equal(
+                smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63.1 }).useHardwareRaster,
+                true
+            );
             // 恰好 63px 走软件（判据是严格 >，与 UE SmallEnoughToDraw 的 "<" 同向）
-            assert.equal(smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63 }).useHardwareRaster, false);
+            assert.equal(
+                smallEnoughToDraw({ ...input, projectedEdgeScaleMin: k / 63 }).useHardwareRaster,
+                false
+            );
         });
     });
 
@@ -204,19 +257,35 @@ describe("NaniteCullingRules mirror cut (UE ShouldVisitChildInternal + SmallEnou
             // 正交投影（阴影视图的级联相机）pes 恒为 1 → 误差像素 = LODError · UniformScale · LODScale
             const sphere = [0, 0, 10000, 1];
             const perspective = screenErrorRatio(0.25, sphere, view({ kOverTarget: 50 }));
-            const orthographic = screenErrorRatio(0.25, sphere, view({ kOverTarget: 50, ortho: true }));
+            const orthographic = screenErrorRatio(
+                0.25,
+                sphere,
+                view({ kOverTarget: 50, ortho: true })
+            );
             assert.closeTo(orthographic, 0.25 * 50, 1e-9);
             assert.isBelow(perspective, orthographic * 1e-3);
             // 正交下近面不参与：整球在"近平面之后"的透视判定（pes = 0 → 比值 0）不适用
-            const behind = screenErrorRatio(0.25, sphere, view({ kOverTarget: 50, nearPlane: 20000 }));
-            const behindOrtho = screenErrorRatio(0.25, sphere, view({ kOverTarget: 50, nearPlane: 20000, ortho: true }));
+            const behind = screenErrorRatio(
+                0.25,
+                sphere,
+                view({ kOverTarget: 50, nearPlane: 20000 })
+            );
+            const behindOrtho = screenErrorRatio(
+                0.25,
+                sphere,
+                view({ kOverTarget: 50, nearPlane: 20000, ortho: true })
+            );
             assert.equal(behind, 0);
             assert.closeTo(behindOrtho, 0.25 * 50, 1e-9);
         });
         it("is LODError · UniformScale · LODScale / pes for a sphere on the view axis (unit instance)", () => {
             // 球心 (0,0,100)、半径 1：pes = (100 − 1) · sqrt(100² − 1²) / 100 ≈ 0.989951
             const pes = getProjectedEdgeScaleMin([0, 0, 100], 1, FORWARD, 1);
-            assert.closeTo(screenErrorRatio(0.5, [0, 0, 100, 1], view({ kOverTarget: 100 })), (0.5 * 100) / pes, 1e-12);
+            assert.closeTo(
+                screenErrorRatio(0.5, [0, 0, 100, 1], view({ kOverTarget: 100 })),
+                (0.5 * 100) / pes,
+                1e-12
+            );
         });
 
         it("transforms the LOD sphere centre by the instance matrix and scales its radius by maxScale", () => {
@@ -225,10 +294,22 @@ describe("NaniteCullingRules mirror cut (UE ShouldVisitChildInternal + SmallEnou
             const cos = Math.cos(Math.PI / 2);
             const sin = Math.sin(Math.PI / 2);
             const model = [
-                2 * cos, 2 * sin, 0, 0,
-                -2 * sin, 2 * cos, 0, 0,
-                0, 0, 2, 0,
-                0, 0, 100, 1
+                2 * cos,
+                2 * sin,
+                0,
+                0,
+                -2 * sin,
+                2 * cos,
+                0,
+                0,
+                0,
+                0,
+                2,
+                0,
+                0,
+                0,
+                100,
+                1
             ];
             const local: [number, number, number] = [3, 0, 0];
             const centre: [number, number, number] = [
@@ -236,9 +317,16 @@ describe("NaniteCullingRules mirror cut (UE ShouldVisitChildInternal + SmallEnou
                 model[1] * local[0] + model[5] * local[1] + model[9] * local[2] + model[13],
                 model[2] * local[0] + model[6] * local[1] + model[10] * local[2] + model[14]
             ];
-            assert.deepEqual(centre.map(v => +v.toFixed(9)), [0, 6, 100]);
+            assert.deepEqual(
+                centre.map(v => +v.toFixed(9)),
+                [0, 6, 100]
+            );
             const expected = getProjectedEdgeScaleMin(centre, 2, FORWARD, 1);
-            const got = screenErrorRatio(0.25, [3, 0, 0, 1], view({ model, maxScale: 2, minScale: 2, kOverTarget: 50 }));
+            const got = screenErrorRatio(
+                0.25,
+                [3, 0, 0, 1],
+                view({ model, maxScale: 2, minScale: 2, kOverTarget: 50 })
+            );
             assert.closeTo(got, (0.25 * 2 * 50) / expected, 1e-12);
             // 若漏乘实例矩阵（球心留在局部 (3,0,0)）：pes 完全不同，比值明显不同
             const withoutMatrix = screenErrorRatio(0.25, [3, 0, 0, 1], view({ kOverTarget: 50 }));
@@ -261,26 +349,41 @@ describe("NaniteCullingRules mirror cut (UE ShouldVisitChildInternal + SmallEnou
             );
             // 两个视图里有一个觉得组不够细 → 不剪枝；簇自身 5·100/pes(100,1) 远 > 1 且无生成组 → drawn
             assert.equal(
-                mirrorClusterDecision(
-                    5, cluster, 7, 0.5, group, -1, true,
-                    [view(), view({ kOverTarget: 1e9 })]
-                ),
+                mirrorClusterDecision(5, cluster, 7, 0.5, group, -1, true, [
+                    view(),
+                    view({ kOverTarget: 1e9 })
+                ]),
                 "drawn"
             );
         });
 
         it("draws the cluster when it is small enough, has no generating group, or its children are not fully loaded", () => {
-            assert.equal(mirrorClusterDecision(0.5, cluster, -1, 0, null, 3, true, [view()]), "drawn");
-            assert.equal(mirrorClusterDecision(5, cluster, -1, 0, null, -1, false, [view()]), "drawn");
-            assert.equal(mirrorClusterDecision(5, cluster, -1, 0, null, 3, false, [view()]), "drawn");
+            assert.equal(
+                mirrorClusterDecision(0.5, cluster, -1, 0, null, 3, true, [view()]),
+                "drawn"
+            );
+            assert.equal(
+                mirrorClusterDecision(5, cluster, -1, 0, null, -1, false, [view()]),
+                "drawn"
+            );
+            assert.equal(
+                mirrorClusterDecision(5, cluster, -1, 0, null, 3, false, [view()]),
+                "drawn"
+            );
         });
 
         it("descends when the cluster is too coarse and its children are available", () => {
-            assert.equal(mirrorClusterDecision(5, cluster, -1, 0, null, 3, true, [view()]), "descend");
+            assert.equal(
+                mirrorClusterDecision(5, cluster, -1, 0, null, 3, true, [view()]),
+                "descend"
+            );
             // 每个实例独立判定（UE 每个 FNaniteView 对全部实例做 ProcessCluster）：实例 A 觉得够细
             // 画粗簇、实例 B 觉得不够细要子簇，流式需求是两者的并集——有任一实例不够细就要下探
             assert.equal(
-                mirrorClusterDecision(5, cluster, -1, 0, null, 3, true, [view({ minScale: 1e-6 }), view()]),
+                mirrorClusterDecision(5, cluster, -1, 0, null, 3, true, [
+                    view({ minScale: 1e-6 }),
+                    view()
+                ]),
                 "descend"
             );
             // 全部实例都觉得够细 → 不下探
@@ -296,12 +399,7 @@ describe("boxCullFrustumOrtho (UE NaniteHZBCull.ush:414-440; orthographic views 
     // 正交相机：left −10 / right 10 / bottom −5 / top 5 / near 1 / far 101，reversed-Z [0,1]：
     //   x_clip = x_view / 10，y_clip = y_view / 5，z_clip = (far + z_view) / (far − near)（w = 1）
     // 列主序：col0 = (0.1,0,0,0)，col1 = (0,0.2,0,0)，col2 = (0,0,0.01,0)，col3 = (0,0,1.01,1)
-    const ORTHO = [
-        0.1, 0, 0, 0,
-        0, 0.2, 0, 0,
-        0, 0, 0.01, 0,
-        0, 0, 1.01, 1
-    ];
+    const ORTHO = [0.1, 0, 0, 0, 0, 0.2, 0, 0, 0, 0, 0.01, 0, 0, 0, 1.01, 1];
     /** 列主序 4×4 乘法 A × B（a、b 各 16 个数） */
     const mul4 = (a: number[], b: number[]): number[] => {
         const out = new Array<number>(16).fill(0);
@@ -350,12 +448,7 @@ describe("boxCullFrustumOrtho (UE NaniteHZBCull.ush:414-440; orthographic views 
 
     it("scales the clip-space extent by the instance matrix (translation + uniform scale 2)", () => {
         // LocalToWorld：平移 (2, 0, −5)、缩放 2；矩阵参数 = WorldToClip × LocalToWorld
-        const localToWorld = [
-            2, 0, 0, 0,
-            0, 2, 0, 0,
-            0, 0, 2, 0,
-            2, 0, -5, 1
-        ];
+        const localToWorld = [2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 2, 0, -5, 1];
         const cull = boxCullFrustumOrtho([0, 0, 0], [1, 1, 1], mul4(ORTHO, localToWorld), true);
         // 盒心的裁剪坐标 (0.2, 0, 0.96)，ClipDelta = (0.2, 0.4, 0.02)
         closeVec(cull.rectMin, [0, -0.4, 0.94]);
@@ -433,7 +526,10 @@ describe("HZB footprint (UE NaniteHZBCull.ush MipLevelForRect / GetScreenRect / 
             }
             let seed = 0x9e3779b9;
             const random = (): number => {
-                seed = (Math.imul(seed ^ (seed >>> 15), seed | 1) ^ (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>> 0;
+                seed =
+                    (Math.imul(seed ^ (seed >>> 15), seed | 1) ^
+                        (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>>
+                    0;
                 return seed / 4294967296;
             };
             for (let i = 0; i < 20000; i++) {
@@ -511,7 +607,10 @@ describe("HZB footprint (UE NaniteHZBCull.ush MipLevelForRect / GetScreenRect / 
             // UE 注释："we only consider a pixel part of the footprint when its pixel center is covered by the rectangle"
             let seed = 0x51ed270b;
             const random = (): number => {
-                seed = (Math.imul(seed ^ (seed >>> 15), seed | 1) ^ (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>> 0;
+                seed =
+                    (Math.imul(seed ^ (seed >>> 15), seed | 1) ^
+                        (seed + Math.imul(seed ^ (seed >>> 7), seed | 61))) >>>
+                    0;
                 return seed / 4294967296;
             };
             // 视图内部的矩形（离边缘 ≥ 2 像素）：钳制与向零截断不参与，公式就是严格的 ceil / floor
@@ -574,10 +673,19 @@ describe("HZB footprint (UE NaniteHZBCull.ush MipLevelForRect / GetScreenRect / 
             assert.isFalse(hzbVisible(upper, 70.01, hz));
             // 其余三个象限各落在一个纹素上（格子里存 [70, 80, 60, 90] = (0,0) (1,0) (0,1) (1,1)）：
             // 右上 (1, 0) = 80、右下 (1, 1) = 90、左下 (0, 1) = 60
-            const expectations: Array<[number, number, number]> = [[0, 0, 80], [0, -1, 90], [-1, -1, 60]];
+            const expectations: Array<[number, number, number]> = [
+                [0, 0, 80],
+                [0, -1, 90],
+                [-1, -1, 60]
+            ];
             for (const [x, y, farthest] of expectations) {
                 const quadrant = rectOf([x, y], [x + 1, y + 1]);
-                assert.deepEqual(quadrant.texels, [x < 0 ? 0 : 1, y < 0 ? 1 : 0, x < 0 ? 0 : 1, y < 0 ? 1 : 0]);
+                assert.deepEqual(quadrant.texels, [
+                    x < 0 ? 0 : 1,
+                    y < 0 ? 1 : 0,
+                    x < 0 ? 0 : 1,
+                    y < 0 ? 1 : 0
+                ]);
                 assert.isTrue(hzbVisible(quadrant, farthest, hz));
                 assert.isFalse(hzbVisible(quadrant, farthest + 0.01, hz));
             }

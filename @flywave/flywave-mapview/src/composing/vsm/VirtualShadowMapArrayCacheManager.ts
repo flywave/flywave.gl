@@ -67,7 +67,10 @@ import { Fn, globalId } from "three/tsl";
 import type { Texture } from "three/webgpu";
 import { StorageBufferAttribute } from "three/webgpu";
 
-import { flushStorageAttribute, type VirtualShadowMapGpuBuffers } from "./gpu/VirtualShadowMapGpuBuffers";
+import {
+    flushStorageAttribute,
+    type VirtualShadowMapGpuBuffers
+} from "./gpu/VirtualShadowMapGpuBuffers";
 import {
     type IVirtualShadowMapGpuIndirectKernel,
     type IVirtualShadowMapGpuKernel,
@@ -459,10 +462,7 @@ export class VirtualShadowMapArrayCacheManager {
     private retainSubmission(submission: IVirtualShadowMapFrameSubmission): void {
         this.m_submissions.push(submission);
         if (this.m_submissions.length > VSM_SUBMISSION_HISTORY_LIMIT) {
-            this.m_submissions.splice(
-                0,
-                this.m_submissions.length - VSM_SUBMISSION_HISTORY_LIMIT
-            );
+            this.m_submissions.splice(0, this.m_submissions.length - VSM_SUBMISSION_HISTORY_LIMIT);
         }
     }
 

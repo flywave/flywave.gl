@@ -43,12 +43,17 @@ export interface CutVerdict {
  */
 export function cutVerdict(
     counts: { inconsistent: number; surface: number; pixels: number; hasPrevious: boolean },
-    options: CutOptions = {},
+    options: CutOptions = {}
 ): CutVerdict {
     const threshold = options.threshold ?? CUT_THRESHOLD;
     const minSurface = options.minSurface ?? CUT_MIN_SURFACE;
     const surface = counts.pixels > 0 ? counts.surface / counts.pixels : 0;
     const share = counts.surface > 0 ? counts.inconsistent / counts.surface : 0;
     const judged = counts.hasPrevious && surface >= minSurface;
-    return { cut: !counts.hasPrevious || (judged && share > threshold), share, surface, hasPrevious: counts.hasPrevious };
+    return {
+        cut: !counts.hasPrevious || (judged && share > threshold),
+        share,
+        surface,
+        hasPrevious: counts.hasPrevious
+    };
 }

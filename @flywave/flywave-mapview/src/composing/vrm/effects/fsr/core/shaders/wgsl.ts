@@ -25,5 +25,5 @@ export function assembleShader(...parts: string[]): string {
         seen.add(key);
         out.push(key);
     }
-    return out.join('\n\n') + '\n';
+    return out.join("\n\n") + "\n";
 }

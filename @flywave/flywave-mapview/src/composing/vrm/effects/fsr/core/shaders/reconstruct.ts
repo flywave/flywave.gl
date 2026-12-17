@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_CONSTANTS, WGSL_DEPTH } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_CONSTANTS, WGSL_DEPTH } from "./common";
+import { assembleShader } from "./wgsl";
 
 // The reconstruct pass body, shared by both depth modes: production binds
 // it as is; the linear-depth variant (RECONSTRUCT_LINEAR_SHADER) is generated
@@ -114,11 +114,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
  *      carries the 3×3 depth relief to the depth clip — a reserved channel)
  * - 5: reconstructed previous depth (storage buffer, u32 = f32 bits)
  */
-export const RECONSTRUCT_SHADER = assembleShader(
-    WGSL_CONSTANTS,
-    WGSL_DEPTH,
-    RECONSTRUCT_BODY,
-);
+export const RECONSTRUCT_SHADER = assembleShader(WGSL_CONSTANTS, WGSL_DEPTH, RECONSTRUCT_BODY);
 
 /**
  * Replaces exactly `count` occurrences of `search`, or throws: a production
@@ -129,7 +125,9 @@ function substitute(source: string, search: string, replacement: string, count =
     const found = source.split(search).length - 1;
     if (found !== count) {
         throw new Error(
-            `@pmndrs/upscaler: linear-depth reconstruct expected ${count} × ${JSON.stringify(search)}, found ${found}.`,
+            `@pmndrs/upscaler: linear-depth reconstruct expected ${count} × ${JSON.stringify(
+                search
+            )}, found ${found}.`
         );
     }
     return source.split(search).join(replacement);
@@ -151,22 +149,22 @@ fn loadViewDepth(p : vec2i) -> f32 {
 function createLinearReconstructBody(): string {
     let body = substitute(
         RECONSTRUCT_BODY,
-        '@group(0) @binding(1) var sceneDepth : texture_depth_2d;',
-        '@group(0) @binding(1) var sceneDepth : texture_2d<f32>;',
+        "@group(0) @binding(1) var sceneDepth : texture_depth_2d;",
+        "@group(0) @binding(1) var sceneDepth : texture_2d<f32>;"
     );
-    body = substitute(body, 'textureLoad(sceneDepth, center, 0)', 'loadViewDepth(center)');
-    body = substitute(body, 'textureLoad(sceneDepth, p, 0)', 'loadViewDepth(p)');
+    body = substitute(body, "textureLoad(sceneDepth, center, 0)", "loadViewDepth(center)");
+    body = substitute(body, "textureLoad(sceneDepth, p, 0)", "loadViewDepth(p)");
     body = substitute(
         body,
         `    // With a reversed depth buffer larger values are nearer; otherwise smaller.
     let reversed = hasFlag(FLAG_REVERSED_DEPTH);`,
         `    // Linear view distance: smaller is always nearer (FLAG_REVERSED_DEPTH
     // describes hardware depth and is ignored here).
-    let reversed = false;`,
+    let reversed = false;`
     );
     // Already view units: dilation and relief take the distances directly.
-    body = substitute(body, 'linearizeDepth(bestDepth)', 'bestDepth');
-    body = substitute(body, 'linearizeDepth(farthestDepth)', 'farthestDepth');
+    body = substitute(body, "linearizeDepth(bestDepth)", "bestDepth");
+    body = substitute(body, "linearizeDepth(farthestDepth)", "farthestDepth");
     return body;
 }
 
@@ -182,7 +180,7 @@ function createLinearReconstructBody(): string {
 export const RECONSTRUCT_LINEAR_SHADER = assembleShader(
     WGSL_CONSTANTS,
     WGSL_LINEAR_DEPTH_INPUT,
-    createLinearReconstructBody(),
+    createLinearReconstructBody()
 );
 
 /**
@@ -298,5 +296,5 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);
     textureStore(maskOutput, gid.xy, vec4f(select(disocclusion, 1.0, reset), 0.0, 0.0, 1.0));
 }
-`,
+`
 );

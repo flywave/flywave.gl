@@ -436,8 +436,7 @@ async function main(): Promise<void> {
     const errorOverride = Number(urlParams.get("error"));
     const dataSource = new TileRenderDataSource({
         url: urlParams.get("url") ?? TILESET_URL,
-        errorTarget:
-            Number.isFinite(errorOverride) && errorOverride > 0 ? errorOverride : 100,
+        errorTarget: Number.isFinite(errorOverride) && errorOverride > 0 ? errorOverride : 100,
         debugBoundingVolume: urlParams.has("boxes")
     });
     await mapView.addDataSource(dataSource);

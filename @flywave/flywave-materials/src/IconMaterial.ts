@@ -1,7 +1,16 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 // @ts-nocheck
 
-import { attribute, float, Fn, positionLocal, texture, uv as uvNode, varying, vec4 } from "three/tsl";
+import {
+    attribute,
+    float,
+    Fn,
+    positionLocal,
+    texture,
+    uv as uvNode,
+    varying,
+    vec4
+} from "three/tsl";
 import * as THREE from "three/webgpu";
 import { NodeMaterial } from "three/webgpu";
 

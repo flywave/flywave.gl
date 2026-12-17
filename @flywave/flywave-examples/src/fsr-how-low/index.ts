@@ -162,7 +162,12 @@ function configureScaled(): void {
 
 /** (Re)builds the native reference (display resolution, no upscale). */
 function configureNative(): void {
-    native.configure({ displayWidth: display.width, displayHeight: display.height, path: "bilinear", ratio: 1 });
+    native.configure({
+        displayWidth: display.width,
+        displayHeight: display.height,
+        path: "bilinear",
+        ratio: 1
+    });
 }
 
 configureScaled();
@@ -196,7 +201,7 @@ const labRight = document.getElementById("labRight")!;
 
 /** Re-points the composite + loupe at the current mode's (possibly recreated) outputs. */
 function rebind(): void {
-    const [l, r] = MODES[state.mode].map((k) => SOURCES[k]);
+    const [l, r] = MODES[state.mode].map(k => SOURCES[k]);
     leftTex.value = l.presenter.outputTexture;
     rightTex.value = r.presenter.outputTexture;
     const res = (s: (typeof SOURCES)[SourceKey]): string =>
@@ -263,13 +268,20 @@ function updateReadout(): void {
     const phases = u.jitterPhaseCount;
     readout.innerHTML =
         `<span class="big">${u.renderWidth}×${u.renderHeight}</span>` +
-        `<span class="dim">→ ${u.displayWidth}×${u.displayHeight} (${u.upscaleRatio.toFixed(2)}× per axis)</span>` +
+        `<span class="dim">→ ${u.displayWidth}×${u.displayHeight} (${u.upscaleRatio.toFixed(
+            2
+        )}× per axis)</span>` +
         `<span class="pct">rendering ${percent(rendered)}% of the pixels</span>` +
         `<span class="dim">jitter cycle ${phases} frames · history window ${u.settings.maxAccumulation} frames</span>`;
     // (for-of over a NodeList predates the repo's lib target)
-    ticks.querySelectorAll("button").forEach((b) =>
-        b.classList.toggle("on", Math.abs(Number((b as HTMLElement).dataset.ratio) - state.ratio) < 0.02)
-    );
+    ticks
+        .querySelectorAll("button")
+        .forEach(b =>
+            b.classList.toggle(
+                "on",
+                Math.abs(Number((b as HTMLElement).dataset.ratio) - state.ratio) < 0.02
+            )
+        );
 }
 
 // Reconfiguring reallocates every target and resets history, so coalesce a
@@ -300,7 +312,9 @@ function flushConfigure(): void {
 }
 
 scaleInput.addEventListener("input", () => setRatio(sliderToRatio(Number(scaleInput.value))));
-scaleInput.addEventListener("change", () => setRatio(sliderToRatio(Number(scaleInput.value)), true));
+scaleInput.addEventListener("change", () =>
+    setRatio(sliderToRatio(Number(scaleInput.value)), true)
+);
 
 // Measured on this scene (1600×900, see the upstream PR): keep it honest.
 hint.innerHTML =
@@ -320,12 +334,18 @@ const ratioController = gui
     .onFinishChange((r: number) => setRatio(r, true));
 gui.add(state, "mode", Object.keys(MODES)).name("compare").onChange(onModeChange);
 const loupeFolder = gui.addFolder("Loupe");
-loupeFolder.add(state, "loupe").name("show").onChange((on: boolean) => {
-    loupe.enabled = on;
-});
-loupeFolder.add(state, "zoom", [1, 2, 3, 4, 6, 8]).name("zoom (px per pixel)").onChange((z: number) => {
-    loupe.zoom = Number(z);
-});
+loupeFolder
+    .add(state, "loupe")
+    .name("show")
+    .onChange((on: boolean) => {
+        loupe.enabled = on;
+    });
+loupeFolder
+    .add(state, "zoom", [1, 2, 3, 4, 6, 8])
+    .name("zoom (px per pixel)")
+    .onChange((z: number) => {
+        loupe.zoom = Number(z);
+    });
 const motion = gui.addFolder("Motion");
 motion.add(state, "autoOrbit").name("auto-orbit");
 motion.add(state, "orbitSpeed", 0.25, 3, 0.05).name("orbit speed");
@@ -334,10 +354,10 @@ if (window.innerWidth < 640) gui.close();
 
 //* Pointer: the wipe follows the mouse, except over UI or while the loupe drags.
 let loupeDragging = false;
-loupe.onDragChange = (dragging) => {
+loupe.onDragChange = dragging => {
     loupeDragging = dragging;
 };
-window.addEventListener("pointermove", (e) => {
+window.addEventListener("pointermove", e => {
     if (loupeDragging) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(".dg, #scalebar")) return;
@@ -413,9 +433,9 @@ Object.assign(window, {
         setMode: (mode: string) => {
             state.mode = mode;
             // dat.gui 0.7 has controllersRecursive at runtime; @types/dat.gui omits it.
-        (gui as unknown as { controllersRecursive(): Array<{ updateDisplay(): void }> })
-            .controllersRecursive()
-            .forEach((c) => c.updateDisplay());
+            (gui as unknown as { controllersRecursive(): Array<{ updateDisplay(): void }> })
+                .controllersRecursive()
+                .forEach(c => c.updateDisplay());
             onModeChange();
         },
         setTime: (time: number) => {

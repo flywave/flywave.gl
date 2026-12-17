@@ -9,6 +9,7 @@
  */
 
 export * from "./AoStandardMaterial";
+export * from "./AlphaCutoutTexture";
 export * from "./FlywaveStandardMaterial";
 export * from "./CirclePointsMaterial";
 export * from "./DisplacementFeature";

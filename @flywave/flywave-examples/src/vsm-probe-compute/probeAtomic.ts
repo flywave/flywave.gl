@@ -250,7 +250,6 @@ const runMinMaxOr = async (renderer: any, op: "max" | "or"): Promise<ProbeResult
     };
 };
 
-
 /** One counter vs N counters and different workgroup sizes. */
 const runSweepCase = async (
     renderer: any,
@@ -261,8 +260,7 @@ const runSweepCase = async (
     const bHolder = makeAtomics(counters);
     const recordAttribute = new StorageBufferAttribute(threads, 1, Uint32Array);
     const record = storage(recordAttribute, "uint", threads);
-    const indexOf = (i: any) =>
-        counters === 1 ? uint(0) : i.div(uint(threads / counters));
+    const indexOf = (i: any) => (counters === 1 ? uint(0) : i.div(uint(threads / counters)));
     const kernel = Fn(() => {
         const old = atomicAdd(aHolder.node.element(uint(0)), uint(1)).toVar();
         record.element(localId.x).assign(old);
@@ -322,22 +320,100 @@ export async function runAtomicChainProbe(
     const captureMark = capture?.mark() ?? 0;
 
     results.push(await runSubgroupCounters(renderer));
-    results.push((await runSumVariant(renderer, "a baseline atomicAdd(B,old)", old => old, EXPECTED_OLD_SUM)).result);
-    results.push((await runSumVariant(renderer, "b atomicAdd(B,old+1)", old => old.add(uint(1)), EXPECTED_OLD_SUM + THREADS)).result);
-    results.push((await runSumVariant(renderer, "c atomicAdd(B,old+0)", old => old.add(uint(0)), EXPECTED_OLD_SUM)).result);
-    results.push((await runSumVariant(renderer, "d atomicAdd(B,old*1)", old => old.mul(uint(1)), EXPECTED_OLD_SUM)).result);
-    results.push((await runSumVariant(renderer, "e atomicAdd(B,select(true,old,0))", old => select(uint(1).equal(uint(1)), old, uint(0)), EXPECTED_OLD_SUM)).result);
-    results.push((await runSumVariant(renderer, "f atomicAdd(B,oldVar)", old => {
-        const copy = uint(0).toVar();
-        copy.assign(old);
-        return copy;
-    }, EXPECTED_OLD_SUM)).result);
+    results.push(
+        (await runSumVariant(renderer, "a baseline atomicAdd(B,old)", old => old, EXPECTED_OLD_SUM))
+            .result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "b atomicAdd(B,old+1)",
+                old => old.add(uint(1)),
+                EXPECTED_OLD_SUM + THREADS
+            )
+        ).result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "c atomicAdd(B,old+0)",
+                old => old.add(uint(0)),
+                EXPECTED_OLD_SUM
+            )
+        ).result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "d atomicAdd(B,old*1)",
+                old => old.mul(uint(1)),
+                EXPECTED_OLD_SUM
+            )
+        ).result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "e atomicAdd(B,select(true,old,0))",
+                old => select(uint(1).equal(uint(1)), old, uint(0)),
+                EXPECTED_OLD_SUM
+            )
+        ).result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "f atomicAdd(B,oldVar)",
+                old => {
+                    const copy = uint(0).toVar();
+                    copy.assign(old);
+                    return copy;
+                },
+                EXPECTED_OLD_SUM
+            )
+        ).result
+    );
     results.push(await runScratchAcrossKernels(renderer));
-    results.push((await runSumVariant(renderer, "g2 scratch + barrier in same kernel", old => old, EXPECTED_OLD_SUM, true, true)).result);
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "g2 scratch + barrier in same kernel",
+                old => old,
+                EXPECTED_OLD_SUM,
+                true,
+                true
+            )
+        ).result
+    );
     results.push(await runMinMaxOr(renderer, "max"));
     results.push(await runMinMaxOr(renderer, "or"));
-    results.push((await runSumVariant(renderer, "i only one atomic-return reuse", old => old, EXPECTED_OLD_SUM)).result);
-    results.push((await runSumVariant(renderer, "j A and B in different buffers", old => old, EXPECTED_OLD_SUM, false)).result);
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "i only one atomic-return reuse",
+                old => old,
+                EXPECTED_OLD_SUM
+            )
+        ).result
+    );
+    results.push(
+        (
+            await runSumVariant(
+                renderer,
+                "j A and B in different buffers",
+                old => old,
+                EXPECTED_OLD_SUM,
+                false
+            )
+        ).result
+    );
 
     results.push(await runSweepCase(renderer, 32, 1));
     results.push(await runSweepCase(renderer, 64, 1));
@@ -346,9 +422,13 @@ export async function runAtomicChainProbe(
     results.push(await runSweepCase(renderer, 256, 2));
     results.push(await runSweepCase(renderer, 256, 4));
     results.push(await runSweepCase(renderer, 256, 8));
-    results.push(await runDynamicIndexCase(renderer, "k index = localId & 0", i => i.bitAnd(uint(0))));
+    results.push(
+        await runDynamicIndexCase(renderer, "k index = localId & 0", i => i.bitAnd(uint(0)))
+    );
     results.push(await runDynamicIndexCase(renderer, "l index = localId * 0", i => i.mul(uint(0))));
-    results.push(await runDynamicIndexCase(renderer, "m index = uniform(0)", () => uniform(0, "uint")));
+    results.push(
+        await runDynamicIndexCase(renderer, "m index = uniform(0)", () => uniform(0, "uint"))
+    );
 
     if (capture) {
         const snippet = findSnippet(capture.since(captureMark), [
@@ -404,7 +484,7 @@ const RAW_CASES: RawCase[] = [
             for (let g = 0; g < 8; g++) {
                 let sum = 0;
                 for (let lane = 0; lane < 32; lane++) sum += outWords[g * 32 + lane];
-                if (cells[1 + g] !== (sum >>> 0)) return false;
+                if (cells[1 + g] !== sum >>> 0) return false;
             }
             return true;
         },

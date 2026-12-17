@@ -8,11 +8,7 @@
  * and relies on the reversed-depth `greater-equal` test to keep `max(hw, compute)`.
  */
 
-import {
-    OrthographicCamera,
-    Scene,
-    StorageBufferAttribute
-} from "three/webgpu";
+import { OrthographicCamera, Scene, StorageBufferAttribute } from "three/webgpu";
 import {
     Discard,
     Fn,
@@ -84,7 +80,8 @@ export async function runR5(env: ProbeEnv): Promise<ProbeResult> {
         const x = globalId.x;
         const y = globalId.y;
         If(
-            x.greaterThanEqual(uWinX)
+            x
+                .greaterThanEqual(uWinX)
                 .and(x.lessThan(uWinX.add(uWinSize)))
                 .and(y.greaterThanEqual(uWinY))
                 .and(y.lessThan(uWinY.add(uWinSize))),
@@ -112,9 +109,7 @@ export async function runR5(env: ProbeEnv): Promise<ProbeResult> {
     // Merge: fragment writes bitcast(word) as depth, discards zero words.
     const readWord = () =>
         depthRead.element(
-            uint(screenCoordinate.y)
-                .mul(uint(POOL_WIDTH))
-                .add(uint(screenCoordinate.x))
+            uint(screenCoordinate.y).mul(uint(POOL_WIDTH)).add(uint(screenCoordinate.x))
         );
     const merge = createFullscreenPass(
         () => {
@@ -194,7 +189,9 @@ export async function runR5(env: ProbeEnv): Promise<ProbeResult> {
     return makeResult(
         "R5 compute u32 depth merged via depthNode",
         pass,
-        `computeWordsMatch=${wordsMatch} mismatchedTexels=${mismatches}/${WINDOW * WINDOW} maxError=${maxError} hardwareWins=${hardwareWins} computeWins=${computeWins} referenceStable=${referenceStable} hwCenter=${hardwareDepth.toFixed(
+        `computeWordsMatch=${wordsMatch} mismatchedTexels=${mismatches}/${
+            WINDOW * WINDOW
+        } maxError=${maxError} hardwareWins=${hardwareWins} computeWins=${computeWins} referenceStable=${referenceStable} hwCenter=${hardwareDepth.toFixed(
             6
         )} mergedCenter=${mergedCenter.toFixed(6)} expectedCenter=${Math.max(
             hardwareDepth,

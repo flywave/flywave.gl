@@ -35,12 +35,19 @@ type Record = { pipeline: number; instanceId: number; clusterIndex: number; hard
 
 async function readSet(renderer: unknown, pipelines: readonly GpuCutPipeline[]): Promise<Record[]> {
     const out: Record[] = [];
-    const readbacks = await Promise.all(pipelines.map(pipeline => pipeline.readbackForTest(renderer as never)));
+    const readbacks = await Promise.all(
+        pipelines.map(pipeline => pipeline.readbackForTest(renderer as never))
+    );
     readbacks.forEach((readback, p) => {
         const decode = (words: Uint32Array, hardware: boolean): void => {
             for (let k = 0; k + 1 < words.length; k += 2) {
                 const record = unpackVisibleClusterWords(words[k], words[k + 1]);
-                out.push({ pipeline: p, instanceId: record.instanceId, clusterIndex: record.clusterIndex, hardware });
+                out.push({
+                    pipeline: p,
+                    instanceId: record.instanceId,
+                    clusterIndex: record.clusterIndex,
+                    hardware
+                });
             }
         };
         decode(readback.software, false);
@@ -50,12 +57,17 @@ async function readSet(renderer: unknown, pipelines: readonly GpuCutPipeline[]):
 }
 
 /** 一个簇的剔除盒在屏幕上的像素矩形（CPU，f64） */
-function clusterRect(pipeline: GpuCutPipeline, record: Record, inputs: NonNullable<ReturnType<GpuCutPipeline["cullInputsForTest"]>>) {
-    const lod = pipeline.resource.clusterSphere(record.clusterIndex);
+function clusterRect(
+    pipeline: GpuCutPipeline,
+    record: Record,
+    inputs: NonNullable<ReturnType<GpuCutPipeline["cullInputsForTest"]>>
+) {
+    // The box the cull kernels test (UE Cluster.BoxBoundsCenter / BoxBoundsExtent).
+    const box = pipeline.cullBoxFor(record.clusterIndex);
     const i = record.instanceId;
     if (i >= inputs.count) return null;
-    const center: [number, number, number] = [lod[0], lod[1], lod[2]];
-    const extent: [number, number, number] = [lod[3], lod[3], lod[3]];
+    const center: [number, number, number] = [box[0], box[1], box[2]];
+    const extent: [number, number, number] = [box[3], box[4], box[5]];
     const uvp = inputs.uvpRows.subarray(i * 16, i * 16 + 16);
     const cull =
         inputs.view.ortho > 0.5 || !inputs.view.nearClip
@@ -72,7 +84,10 @@ function clusterRect(pipeline: GpuCutPipeline, record: Record, inputs: NonNullab
     return { cull, rect, uvp: Array.from(uvp), center, extent };
 }
 
-export async function pixelCenterAudit(renderer: unknown, pipelines: readonly GpuCutPipeline[]): Promise<unknown> {
+export async function pixelCenterAudit(
+    renderer: unknown,
+    pipelines: readonly GpuCutPipeline[]
+): Promise<unknown> {
     setNaniteDebugFlags({ disableOcclusion: true, skipPixelCenter: false });
     for (const pipeline of pipelines) pipeline.invalidateCut();
     await waitFrames(4);
@@ -85,7 +100,8 @@ export async function pixelCenterAudit(renderer: unknown, pipelines: readonly Gp
     setNaniteDebugFlags({ disableOcclusion: false, skipPixelCenter: false });
     for (const pipeline of pipelines) pipeline.invalidateCut();
 
-    const key = (r: Record): string => `${r.pipeline}:${r.instanceId}:${r.clusterIndex}:${r.hardware ? 1 : 0}`;
+    const key = (r: Record): string =>
+        `${r.pipeline}:${r.instanceId}:${r.clusterIndex}:${r.hardware ? 1 : 0}`;
     const kept = new Set(withRule.map(key));
     const tris = (pipeline: number, cluster: number): number => {
         const data = pipelines[pipeline].data;
@@ -124,10 +140,25 @@ export async function pixelCenterAudit(renderer: unknown, pipelines: readonly Gp
         removedTris += tris(record.pipeline, record.clusterIndex);
         if (info.cull.visible) {
             removedFrustumVisible++;
-            const wpx = ((info.cull.rectMax[0] - info.cull.rectMin[0]) / 2) * input.view.viewSize[0];
-            const hpx = ((info.cull.rectMax[1] - info.cull.rectMin[1]) / 2) * input.view.viewSize[1];
+            const wpx =
+                ((info.cull.rectMax[0] - info.cull.rectMin[0]) / 2) * input.view.viewSize[0];
+            const hpx =
+                ((info.cull.rectMax[1] - info.cull.rectMin[1]) / 2) * input.view.viewSize[1];
             const longest = Math.max(wpx, hpx);
-            const bucket = longest < 0.5 ? "<0.5" : longest < 1 ? "<1" : longest < 2 ? "<2" : longest < 4 ? "<4" : longest < 8 ? "<8" : longest < 32 ? "<32" : ">=32";
+            const bucket =
+                longest < 0.5
+                    ? "<0.5"
+                    : longest < 1
+                    ? "<1"
+                    : longest < 2
+                    ? "<2"
+                    : longest < 4
+                    ? "<4"
+                    : longest < 8
+                    ? "<8"
+                    : longest < 32
+                    ? "<32"
+                    : ">=32";
             extentHistogram.set(bucket, (extentHistogram.get(bucket) ?? 0) + 1);
             if (samples.length < 8 && longest >= 2) {
                 samples.push({
@@ -163,12 +194,12 @@ export async function pixelCenterAudit(renderer: unknown, pipelines: readonly Gp
         const bucket = !info.rect.overlapsPixelCenter
             ? "none"
             : w <= 1 && h <= 1
-              ? "1x1"
-              : w <= 2 && h <= 2
-                ? "<=2"
-                : w <= 4 && h <= 4
-                  ? "<=4"
-                  : ">4";
+            ? "1x1"
+            : w <= 2 && h <= 2
+            ? "<=2"
+            : w <= 4 && h <= 4
+            ? "<=4"
+            : ">4";
         sizeHistogram.set(bucket, (sizeHistogram.get(bucket) ?? 0) + 1);
     }
     return {
@@ -184,7 +215,16 @@ export async function pixelCenterAudit(renderer: unknown, pipelines: readonly Gp
         keptNotOverlapping,
         frustumInvisibleKept,
         sizeHistogram: Object.fromEntries(sizeHistogram),
-        view: inputs.map(input => input ? { viewSize: input.view.viewSize, ortho: input.view.ortho, nearClip: input.view.nearClip, count: input.count } : null),
+        view: inputs.map(input =>
+            input
+                ? {
+                      viewSize: input.view.viewSize,
+                      ortho: input.view.ortho,
+                      nearClip: input.view.nearClip,
+                      count: input.count
+                  }
+                : null
+        ),
         samples
     };
 }

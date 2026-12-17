@@ -118,9 +118,15 @@ export async function runTapTiming(
                 const index = sy.shiftLeft(uint(11)).bitOr(sx);
                 const bits = depthRead.element(index).toVar();
                 acc.assign(max(acc, bitcast(bits, "float")));
-                sx.assign(sx.add(bits.bitAnd(uint(7))).add(uint(1)).bitAnd(uint(2047)));
+                sx.assign(
+                    sx
+                        .add(bits.bitAnd(uint(7)))
+                        .add(uint(1))
+                        .bitAnd(uint(2047))
+                );
                 sy.assign(
-                    sy.add(bits.shiftRight(uint(3)).bitAnd(uint(7)))
+                    sy
+                        .add(bits.shiftRight(uint(3)).bitAnd(uint(7)))
                         .add(uint(1))
                         .bitAnd(uint(2047))
                 );
@@ -184,9 +190,7 @@ export async function runTapTiming(
         const lowMedian = median(low);
         const highMedian = median(high);
         const diffMedian = median(diffs);
-        const drift =
-            median(low.slice(0, 10)) -
-            median(low.slice(low.length - 10, low.length));
+        const drift = median(low.slice(0, 10)) - median(low.slice(low.length - 10, low.length));
         summary.push(
             `taps=${tier.taps}: 0=${lowMedian.toFixed(2)}ms/${mad(low).toFixed(2)}` +
                 `, N=${highMedian.toFixed(2)}ms/${mad(high).toFixed(2)}` +
@@ -199,7 +203,9 @@ export async function runTapTiming(
             detail:
                 `samples=${SAMPLES} alternating pairs; ` +
                 `0-tap median=${lowMedian.toFixed(2)}ms MAD=${mad(low).toFixed(2)}ms; ` +
-                `${tier.taps}-tap median=${highMedian.toFixed(2)}ms MAD=${mad(high).toFixed(2)}ms; ` +
+                `${tier.taps}-tap median=${highMedian.toFixed(2)}ms MAD=${mad(high).toFixed(
+                    2
+                )}ms; ` +
                 `paired diff median=${diffMedian.toFixed(2)}ms MAD=${mad(diffs).toFixed(2)}ms; ` +
                 `perTap=${(diffMedian / tier.taps).toFixed(3)}ms/tap`
         });
@@ -221,9 +227,7 @@ export async function runTapTiming(
             summary.join("; ") +
             `; final 0-tap median=${median(finalZero).toFixed(2)}ms` +
             ` (MAD ${mad(finalZero).toFixed(2)}ms); ${info}` +
-            `; gpuErrors=${errors.length}${
-                errors.length ? ` [${errors[0]}]` : ""
-            }`
+            `; gpuErrors=${errors.length}${errors.length ? ` [${errors[0]}]` : ""}`
     });
 
     return results;

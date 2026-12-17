@@ -64,15 +64,16 @@ class HitMarker {
     private readonly m_mesh: THREE.Mesh;
     private readonly m_anchor: GeoCoordinates;
 
-    constructor(
-        private readonly mapView: MapView,
-        anchor: GeoCoordinates,
-        color: number
-    ) {
+    constructor(private readonly mapView: MapView, anchor: GeoCoordinates, color: number) {
         this.m_anchor = anchor;
         this.m_mesh = new THREE.Mesh(
             new THREE.SphereGeometry(6, 16, 16),
-            new THREE.MeshBasicMaterial({ color, transparent: true, opacity: 0.9, depthTest: false })
+            new THREE.MeshBasicMaterial({
+                color,
+                transparent: true,
+                opacity: 0.9,
+                depthTest: false
+            })
         );
         this.m_mesh.renderOrder = 9999;
         this.m_mesh.visible = false;
@@ -102,7 +103,11 @@ async function main(): Promise<void> {
     const { mapView, controls } = await createExampleMap(canvas, {
         theme: "resources/tilezen_base_globe.json",
         controlsUi: "compact",
-        lookAt: { target: { lat: SITE.lat, lng: SITE.lng, alt: SITE.alt }, zoomLevel: 14.5, tilt: 55 }
+        lookAt: {
+            target: { lat: SITE.lat, lng: SITE.lng, alt: SITE.alt },
+            zoomLevel: 14.5,
+            tilt: 55
+        }
     });
 
     // Terrarium encoding is declared on the constructor (see note above).
@@ -154,10 +159,10 @@ async function main(): Promise<void> {
             (clampActive
                 ? `<b>collision active — zoom clamped at terrain</b>`
                 : belowTerrain && !stats.enabled
-                    ? `<b>camera below terrain — collision is off</b>`
-                    : `raycast: ${stats.rayStatus}<br>` +
-                      `ray hit distance: ${stats.rayDistance} m<br>` +
-                      `ray hit altitude: ${stats.rayAltitude} m`);
+                ? `<b>camera below terrain — collision is off</b>`
+                : `raycast: ${stats.rayStatus}<br>` +
+                  `ray hit distance: ${stats.rayDistance} m<br>` +
+                  `ray hit altitude: ${stats.rayAltitude} m`);
     }
 
     // --- GUI -----------------------------------------------------------------

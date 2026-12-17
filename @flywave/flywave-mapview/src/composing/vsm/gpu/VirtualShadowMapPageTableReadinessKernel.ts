@@ -37,8 +37,7 @@ import { type VirtualShadowMapGpuBuffers } from "./VirtualShadowMapGpuBuffers";
 import { type TslNode, If, select, storageOf, uint, uniform } from "./VirtualShadowMapTslInterop";
 
 /** Pages per clipmap level (128 x 128). */
-export const VSM_READINESS_PAGES_PER_LEVEL =
-    VSM_LEVEL0_DIM_PAGES_XY * VSM_LEVEL0_DIM_PAGES_XY;
+export const VSM_READINESS_PAGES_PER_LEVEL = VSM_LEVEL0_DIM_PAGES_XY * VSM_LEVEL0_DIM_PAGES_XY;
 const VSM_READINESS_LOG2_PAGES_PER_LEVEL = VSM_LOG2_LEVEL0_DIM_PAGES_XY * 2;
 const VSM_READINESS_GROUP_SIZE = 64;
 
@@ -69,10 +68,7 @@ export function createVirtualShadowMapPageTableReadinessKernel(
     const ready = storageOf(readyAttribute, "uint", readyAttribute.count);
     const readyCount = uniform(readyAttribute.count, "uint");
     const pageTableWidth = uniform(layout.pageTableWidth, "uint");
-    const pageTableRowShift = uniform(
-        layout.pageManagement.uniforms.PageTableRowShift,
-        "uint"
-    );
+    const pageTableRowShift = uniform(layout.pageManagement.uniforms.PageTableRowShift, "uint");
     const pageTableRowMask = uniform(layout.pageManagement.uniforms.PageTableRowMask, "uint");
     const baseHandle = uniform(options.baseHandle, "uint");
     const levelCount = uniform(options.levelCount, "uint");
@@ -88,10 +84,7 @@ export function createVirtualShadowMapPageTableReadinessKernel(
             // CalcPageTableLevelOffset (PageAccessCommon.ush:127-155) for full (clipmap) VSM
             // handles, mip 0; same addressing as the allocation summary kernel.
             const handleId = baseHandle.add(level).toVar();
-            const fullId = handleId
-                .sub(uint(VSM_MAX_SINGLE_PAGE_SHADOW_MAPS))
-                .add(uint(1))
-                .toVar();
+            const fullId = handleId.sub(uint(VSM_MAX_SINGLE_PAGE_SHADOW_MAPS)).add(uint(1)).toVar();
             const offsetX = fullId
                 .bitAnd(pageTableRowMask)
                 .mul(uint(VSM_PAGE_TABLE_TEX2D_SIZE_X))

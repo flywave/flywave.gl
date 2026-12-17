@@ -17,6 +17,6 @@ const config: ExampleConfig = {
     order: 5,
     level: "beginner",
     tags: ["occlusion", "renderOrder", "datasource", "depth"],
-    apis: ["DataSource", "FeaturesDataSource", "Tile", "onWillTouchTiled"],
+    apis: ["DataSource", "FeaturesDataSource", "Tile", "onWillTouchTiled"]
 };
 export default config;

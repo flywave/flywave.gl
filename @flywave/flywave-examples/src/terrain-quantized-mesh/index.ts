@@ -208,7 +208,11 @@ async function main(): Promise<void> {
             const dShaders = mark.shaders - lastGpuSample.shaders;
             const dPipelines = mark.pipelines - lastGpuSample.pipelines;
             if (dShaders > 2 || dPipelines > 2) {
-                gpuProbe.bursts.push({ t: mark.t, kind: `shader+${dShaders} pipeline+${dPipelines}`, delta: dShaders + dPipelines });
+                gpuProbe.bursts.push({
+                    t: mark.t,
+                    kind: `shader+${dShaders} pipeline+${dPipelines}`,
+                    delta: dShaders + dPipelines
+                });
                 logger.warn(
                     `WGSL/pipeline recompile burst: +${dShaders} shaders, +${dPipelines} pipelines in the last second`
                 );

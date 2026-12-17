@@ -601,7 +601,10 @@ export function temporalAntialias(...args: any[]): any {
             camera: Camera
         ): TemporalAntialiasNode =>
             new TemporalAntialiasNode(
-                convertToTexture(inputNode, { name: "TemporalAntialias [Input]", updateBeforeType: NodeUpdateType.RENDER }),
+                convertToTexture(inputNode, {
+                    name: "TemporalAntialias [Input]",
+                    updateBeforeType: NodeUpdateType.RENDER
+                }),
                 depthNode,
                 velocityNode,
                 camera
@@ -609,7 +612,10 @@ export function temporalAntialias(...args: any[]): any {
     }
     const [inputNode, depthNode, velocityNode, camera] = args;
     return new TemporalAntialiasNode(
-        convertToTexture(inputNode, { name: "TemporalAntialias [Input]", updateBeforeType: NodeUpdateType.RENDER }),
+        convertToTexture(inputNode, {
+            name: "TemporalAntialias [Input]",
+            updateBeforeType: NodeUpdateType.RENDER
+        }),
         depthNode,
         velocityNode,
         camera

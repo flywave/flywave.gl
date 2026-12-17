@@ -22,7 +22,7 @@ function showIonTokenCard(): void {
         "<b>This example requires a Cesium Ion access token.</b>",
         "Configure a token before the page loads, then refresh:",
         "<ol>",
-        '<li>Run <code>window.CESIUM_ION_TOKEN = \"<your token>\";</code> in the browser console, or</li>',
+        '<li>Run <code>window.CESIUM_ION_TOKEN = "<your token>";</code> in the browser console, or</li>',
         "<li>Inject it at build time via the CESIUM_ION_TOKEN environment variable.</li>",
         "</ol>",
         'Get a free token: <a href="https://ion.cesium.com/tokens" target="_blank">ion.cesium.com/tokens</a>。'

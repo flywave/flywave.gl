@@ -157,11 +157,7 @@ export async function runProbeB(
             workgroupBarrier();
         });
         const safePrevious = tid.sub(uint(1)).bitAnd(uint(threads - 1));
-        const exclusive = select(
-            tid.equal(uint(0)),
-            uint(0),
-            workgroup.element(safePrevious)
-        );
+        const exclusive = select(tid.equal(uint(0)), uint(0), workgroup.element(safePrevious));
         scanOut.element(base).assign(exclusive.add(i0));
         scanOut.element(base.add(uint(1))).assign(exclusive.add(i0).add(i1));
         scanOut.element(base.add(uint(2))).assign(exclusive.add(i0).add(i1).add(i2));
@@ -217,9 +213,7 @@ export async function runProbeB(
         const i = globalId.x;
         const old = atomicAdd(cell.element(uint(0)), uint(1)).toVar();
         record.element(i.mul(uint(4))).assign(old);
-        record.element(i.mul(uint(4)).add(uint(1))).assign(
-            atomicAdd(cell.element(uint(1)), old)
-        );
+        record.element(i.mul(uint(4)).add(uint(1))).assign(atomicAdd(cell.element(uint(1)), old));
         atomicMax(cell.element(uint(2)), i.bitXor(uint(0x5a5a5a5a)));
         atomicOr(cell.element(uint(3)), shiftLeft(uint(1), i.bitAnd(uint(31))));
         atomicStore(cell.element(uint(4)), uint(0x12345678));
@@ -536,7 +530,9 @@ fn main( ${builtins} ) {
             if (intWords[i * 9 + k] !== expected[k]) {
                 intMismatches++;
                 if (!firstIntMismatch) {
-                    firstIntMismatch = `i=${i} field=${k} gpu=${intWords[i * 9 + k]} cpu=${expected[k]}`;
+                    firstIntMismatch = `i=${i} field=${k} gpu=${intWords[i * 9 + k]} cpu=${
+                        expected[k]
+                    }`;
                 }
             }
         }
@@ -632,7 +628,8 @@ fn main( ${builtins} ) {
         texResult = {
             name: "P-B.5 r32uint StorageTexture write/readback",
             pass: false,
-            detail: `threw: ${(error as Error)?.message ?? String(error)}` +
+            detail:
+                `threw: ${(error as Error)?.message ?? String(error)}` +
                 `, gpuErrors=${texErrors.length}${texErrors.length ? ` [${texErrors[0]}]` : ""}`
         };
     }
@@ -670,7 +667,9 @@ fn main( ${builtins} ) {
             name: "P-B.5b r32sint StorageTexture write/readback",
             pass: mismatches === 0 && errors.length === 0,
             detail:
-                `${texSize}x${texSize} r32sint (values -20..${texSize * texSize - 21}), mismatches=${mismatches}` +
+                `${texSize}x${texSize} r32sint (values -20..${
+                    texSize * texSize - 21
+                }), mismatches=${mismatches}` +
                 `${first ? `, first=${first}` : ""}` +
                 `, gpuErrors=${errors.length}${errors.length ? ` [${errors[0]}]` : ""}` +
                 `; WGSL: ${snippet.snippet}`
@@ -680,7 +679,8 @@ fn main( ${builtins} ) {
         sintResult = {
             name: "P-B.5b r32sint StorageTexture write/readback",
             pass: false,
-            detail: `threw: ${(error as Error)?.message ?? String(error)}` +
+            detail:
+                `threw: ${(error as Error)?.message ?? String(error)}` +
                 `, gpuErrors=${errors.length}${errors.length ? ` [${errors[0]}]` : ""}`
         };
     }

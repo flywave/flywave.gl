@@ -351,9 +351,14 @@ export class TileGeometryLoader {
         await __texPromise;
         const __t2b = performance.now();
         if (typeof window !== "undefined") {
-            (window as any).__geoSplit =
-                (window as any).__geoSplit ||
-                { initMs: 0, createMs: 0, n: 0, createTop: [], syncMs: 0, texMs: 0 };
+            (window as any).__geoSplit = (window as any).__geoSplit || {
+                initMs: 0,
+                createMs: 0,
+                n: 0,
+                createTop: [],
+                syncMs: 0,
+                texMs: 0
+            };
             const g = (window as any).__geoSplit;
             g.initMs += __t1 - __t0;
             g.createMs += __t2b - __t1;

@@ -164,4 +164,3 @@ export class CoordinateNode extends Node {
         super.dispose();
     }
 }
-

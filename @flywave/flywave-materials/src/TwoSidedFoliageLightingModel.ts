@@ -39,12 +39,7 @@ export class TwoSidedFoliageLightingModel extends PhysicalLightingModel {
 
         // N/L/V are all view-space: normalView is the material's shading normal (already
         // back-face flipped by the material chain), positionViewDirection is V (surface → camera).
-        const wrapNoL = normalView
-            .dot(lightDirection)
-            .negate()
-            .add(0.5)
-            .div(2.25)
-            .clamp(0.0, 1.0);
+        const wrapNoL = normalView.dot(lightDirection).negate().add(0.5).div(2.25).clamp(0.0, 1.0);
         const scatter = D_GGX({
             // UE passes a2 = 0.6 * 0.6; three's D_GGX takes the roughness and squares it.
             alpha: float(0.6),

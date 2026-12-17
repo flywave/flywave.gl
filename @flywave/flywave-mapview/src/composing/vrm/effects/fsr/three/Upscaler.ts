@@ -1,25 +1,29 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { Matrix4, type OrthographicCamera, type PerspectiveCamera } from 'three';
-import type { StorageTexture, Texture, WebGPURenderer } from 'three/webgpu';
+import { Matrix4, type OrthographicCamera, type PerspectiveCamera } from "three";
+import type { StorageTexture, Texture, WebGPURenderer } from "three/webgpu";
 
-import { notReadyError } from '../core/initializationError';
-import { getJitterPhaseCount } from '../core/math/jitter';
+import { notReadyError } from "../core/initializationError";
+import { getJitterPhaseCount } from "../core/math/jitter";
 import { DEFAULT_RUNTIME_SETTINGS } from "../core/settings";
 import {
     UpscalerCore,
     type UpscalerCoreInternalOptions,
-    type UpscalerCoreOptions,
-} from '../core/UpscalerCore';
+    type UpscalerCoreOptions
+} from "../core/UpscalerCore";
 import type {
     DispatchInputs as CoreDispatchInputs,
     FrameCamera,
     GuideDispatchInputs as CoreGuideDispatchInputs,
-    UpscalerDeviceLike,
-} from '../core/types';
-import { getDevice, getGPUTexture } from './internal/threeWebGPU';
-import { createThreeTextureAllocator } from './internal/textureAllocator';
-import { applyJitterViewOffset, restoreViewOffset, type ViewOffsetSnapshot } from './math/viewOffset';
+    UpscalerDeviceLike
+} from "../core/types";
+import { getDevice, getGPUTexture } from "./internal/threeWebGPU";
+import { createThreeTextureAllocator } from "./internal/textureAllocator";
+import {
+    applyJitterViewOffset,
+    restoreViewOffset,
+    type ViewOffsetSnapshot
+} from "./math/viewOffset";
 import {
     DebugView,
     type UpscalerConfig,
@@ -27,8 +31,8 @@ import {
     type GuideDispatchInputs,
     type JitterOffset,
     type RuntimeSettings,
-    type TemporalGuides,
-} from './types';
+    type TemporalGuides
+} from "./types";
 
 type JitterableCamera = PerspectiveCamera | OrthographicCamera;
 
@@ -53,10 +57,15 @@ type UpscalerInternalOptions = UpscalerOptions & {
     _shadingChangeShader?: string;
     _depthClipShader?: string;
     _exposureShader?: string;
-    _exposureMetering?: 'taps' | 'every-texel' | 'every-texel-no-deadband' | 'every-quad' | 'every-quad-no-deadband';
+    _exposureMetering?:
+        | "taps"
+        | "every-texel"
+        | "every-texel-no-deadband"
+        | "every-quad"
+        | "every-quad-no-deadband";
     _accumulateShader?: string;
     _crossFrameReconstruct?: { shader: string; cameraCompensated: boolean };
-    _holdOptionalPass?: (pass: 'shadingChange' | 'everyTexel' | 'debug') => boolean;
+    _holdOptionalPass?: (pass: "shadingChange" | "everyTexel" | "debug") => boolean;
 };
 
 /**
@@ -108,7 +117,7 @@ export class Upscaler {
     //* Internals
 
     private readonly _renderer: WebGPURenderer;
-    private readonly _internal: Omit<UpscalerInternalOptions, 'renderer' | 'gpuTiming'>;
+    private readonly _internal: Omit<UpscalerInternalOptions, "renderer" | "gpuTiming">;
     // Created on first use (configure/init), not in the constructor: the
     // renderer may not have its device yet. Dropped on dispose, so a later
     // configure starts over on the renderer's current device.
@@ -119,7 +128,12 @@ export class Upscaler {
     // than clearing, keeps an app-set view offset (tiled/multi-screen) intact.
     private _viewSnapshot: ViewOffsetSnapshot | null = null;
     // Reused per dispatch: the core reads it synchronously.
-    private readonly _frame: FrameCamera = { near: 0.1, far: 1000, perspective: true, reversedDepth: false };
+    private readonly _frame: FrameCamera = {
+        near: 0.1,
+        far: 1000,
+        perspective: true,
+        reversedDepth: false
+    };
     // Bench-only `camera` identity state (unused in production).
     private readonly _reprojectData = new Float32Array(8);
     private readonly _prevViewMatrix = new Matrix4();
@@ -171,7 +185,7 @@ export class Upscaler {
             settings: this.settings,
             _reprojectData: this._internal._crossFrameReconstruct?.cameraCompensated
                 ? () => this._writeReproject()
-                : undefined,
+                : undefined
         };
         this._core = new UpscalerCore(options as UpscalerCoreOptions<StorageTexture>);
         return this._core;
@@ -274,7 +288,8 @@ export class Upscaler {
      * caller's linear/HDR domain; presentation is the caller's responsibility.
      */
     get outputTexture(): Texture {
-        if (!this._core) throw new Error('@pmndrs/upscaler: configure() must run before outputTexture is used.');
+        if (!this._core)
+            throw new Error("@pmndrs/upscaler: configure() must run before outputTexture is used.");
         return this._core.output;
     }
 
@@ -288,8 +303,8 @@ export class Upscaler {
     get guides(): TemporalGuides {
         if (!this._core) {
             throw new Error(
-                '@pmndrs/upscaler: guides are only available on the temporal or guides ' +
-                    'paths, after configure().',
+                "@pmndrs/upscaler: guides are only available on the temporal or guides " +
+                    "paths, after configure()."
             );
         }
         return this._core.guides;
@@ -377,7 +392,7 @@ export class Upscaler {
             jitter.x,
             jitter.y,
             core.renderWidth,
-            core.renderHeight,
+            core.renderHeight
         );
     }
 
@@ -429,7 +444,7 @@ export class Upscaler {
             velocity: getGPUTexture(this._renderer, inputs.velocity),
             reset: inputs.reset,
             resetTexture: inputs.resetTexture && getGPUTexture(this._renderer, inputs.resetTexture),
-            deltaTime: inputs.deltaTime,
+            deltaTime: inputs.deltaTime
         };
         core.dispatchGuides(resolved, this._frameInfo(camera));
     }
@@ -443,7 +458,8 @@ export class Upscaler {
      * @param camera - The camera passed to {@link dispatchGuides}
      */
     dispatchUpscale(inputs: DispatchInputs, camera: JitterableCamera): void {
-        if (!this._core) throw new Error("@pmndrs/upscaler: await init() before dispatchUpscale().");
+        if (!this._core)
+            throw new Error("@pmndrs/upscaler: await init() before dispatchUpscale().");
         this._core.dispatchUpscale(this._resolveInputs(inputs), this._frameInfo(camera));
     }
 
@@ -458,7 +474,7 @@ export class Upscaler {
     // Dispatch before configure()/init() is the not-ready case, reported like
     // the core's own (warn once, then throw).
     private _readyCore(): UpscalerCore<StorageTexture> {
-        if (!this._core) throw notReadyError(this, 'Upscaler', 'preparing');
+        if (!this._core) throw notReadyError(this, "Upscaler", "preparing");
         return this._core;
     }
 
@@ -469,12 +485,14 @@ export class Upscaler {
             depth: inputs.depth && getGPUTexture(r, inputs.depth),
             velocity: inputs.velocity && getGPUTexture(r, inputs.velocity),
             reactive: inputs.reactive && getGPUTexture(r, inputs.reactive),
-            reactiveOpaqueColor: inputs.reactiveOpaqueColor && getGPUTexture(r, inputs.reactiveOpaqueColor),
+            reactiveOpaqueColor:
+                inputs.reactiveOpaqueColor && getGPUTexture(r, inputs.reactiveOpaqueColor),
             exposureTexture: inputs.exposureTexture && getGPUTexture(r, inputs.exposureTexture),
-            preExposureTexture: inputs.preExposureTexture && getGPUTexture(r, inputs.preExposureTexture),
+            preExposureTexture:
+                inputs.preExposureTexture && getGPUTexture(r, inputs.preExposureTexture),
             reset: inputs.reset,
             resetTexture: inputs.resetTexture && getGPUTexture(r, inputs.resetTexture),
-            deltaTime: inputs.deltaTime,
+            deltaTime: inputs.deltaTime
         };
     }
 
@@ -485,7 +503,8 @@ export class Upscaler {
         frame.far = camera.far;
         frame.perspective = (camera as PerspectiveCamera).isPerspectiveCamera === true;
         frame.reversedDepth =
-            (this._renderer as unknown as { reversedDepthBuffer?: boolean }).reversedDepthBuffer === true;
+            (this._renderer as unknown as { reversedDepthBuffer?: boolean }).reversedDepthBuffer ===
+            true;
         return frame;
     }
 
@@ -499,7 +518,10 @@ export class Upscaler {
         camera.updateMatrixWorld();
         const view = camera.matrixWorldInverse;
         if (!this._hasPrevView) this._prevViewMatrix.copy(view);
-        const m = this._relativeView.multiplyMatrices(this._prevViewMatrix, camera.matrixWorld).elements;
+        const m = this._relativeView.multiplyMatrices(
+            this._prevViewMatrix,
+            camera.matrixWorld
+        ).elements;
         const p = this.unjitteredProjectionMatrix.elements;
         const perspective = (camera as PerspectiveCamera).isPerspectiveCamera === true;
         const d = this._reprojectData;

@@ -58,14 +58,8 @@ describe("FsrResolutionChange", () => {
     });
 
     it("a render-only change that moves a single axis is still render-only", () => {
-        assert.equal(
-            classifyFsrResolutionChange(size(), size({ renderWidth: 1067 })),
-            "render"
-        );
-        assert.equal(
-            classifyFsrResolutionChange(size(), size({ renderHeight: 572 })),
-            "render"
-        );
+        assert.equal(classifyFsrResolutionChange(size(), size({ renderWidth: 1067 })), "render");
+        assert.equal(classifyFsrResolutionChange(size(), size({ renderHeight: 572 })), "render");
     });
 
     it("display changes always reconfigure, whatever the render does", () => {

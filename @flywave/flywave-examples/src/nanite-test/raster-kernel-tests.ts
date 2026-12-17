@@ -138,7 +138,10 @@ function samePixels(a: readonly string[], b: readonly string[]): boolean {
     return true;
 }
 
-async function readUint32(renderer: WebGPURenderer, attr: StorageBufferAttribute): Promise<Uint32Array> {
+async function readUint32(
+    renderer: WebGPURenderer,
+    attr: StorageBufferAttribute
+): Promise<Uint32Array> {
     const array = attr.array as Uint32Array;
     const buffer = await renderer.getArrayBufferAsync(attr, null, 0, array.byteLength);
     return new Uint32Array(buffer, 0, array.length);
@@ -168,15 +171,26 @@ const rasterRulesCase: NaniteTestCase = {
                 new Uint32Array(RASTER_RULES_TRIANGLE_COUNT * RASTER_RULES_WORDS_PER_TRIANGLE),
                 1
             );
-            const validAttr = new StorageBufferAttribute(new Uint32Array(RASTER_RULES_TRIANGLE_COUNT), 1);
-            renderer.compute(buildRasterRulesKernel(vertsAttr, rectAttr, scanAttr, validAttr, cull));
+            const validAttr = new StorageBufferAttribute(
+                new Uint32Array(RASTER_RULES_TRIANGLE_COUNT),
+                1
+            );
+            renderer.compute(
+                buildRasterRulesKernel(vertsAttr, rectAttr, scanAttr, validAttr, cull)
+            );
             const [rect, scan, valid] = await Promise.all([
                 readUint32(renderer, rectAttr),
                 readUint32(renderer, scanAttr),
                 readUint32(renderer, validAttr)
             ]);
             for (let t = 0; t < RASTER_RULES_TRIANGLE_COUNT; t++) {
-                const tri = setupTriangleCpu(triangles[t][0], triangles[t][1], triangles[t][2], cull, VIEWPORT);
+                const tri = setupTriangleCpu(
+                    triangles[t][0],
+                    triangles[t][1],
+                    triangles[t][2],
+                    cull,
+                    VIEWPORT
+                );
                 if (nearEdgeRoundingHazard(tri)) continue;
                 const label = `triangle ${t} ${JSON.stringify(triangles[t])} cull=${cull}`;
                 if (valid[t] !== (tri.valid ? 1 : 0)) {
@@ -194,10 +208,20 @@ const rasterRulesCase: NaniteTestCase = {
                 const cpuRect = coverageCpu(tri, false);
                 const cpuScan = coverageCpu(tri, true);
                 if (!samePixels(gpuRect, cpuRect)) {
-                    return `${label}: GPU RasterizeTri_Rect covers ${gpuRect.length} px [${gpuRect.slice(0, 6)}], CPU ${cpuRect.length} px [${cpuRect.slice(0, 6)}]`;
+                    return `${label}: GPU RasterizeTri_Rect covers ${
+                        gpuRect.length
+                    } px [${gpuRect.slice(0, 6)}], CPU ${cpuRect.length} px [${cpuRect.slice(
+                        0,
+                        6
+                    )}]`;
                 }
                 if (!samePixels(gpuScan, cpuScan)) {
-                    return `${label}: GPU RasterizeTri_Scanline covers ${gpuScan.length} px [${gpuScan.slice(0, 6)}], CPU ${cpuScan.length} px [${cpuScan.slice(0, 6)}]`;
+                    return `${label}: GPU RasterizeTri_Scanline covers ${
+                        gpuScan.length
+                    } px [${gpuScan.slice(0, 6)}], CPU ${cpuScan.length} px [${cpuScan.slice(
+                        0,
+                        6
+                    )}]`;
                 }
                 compared++;
                 covered += gpuRect.length;
@@ -265,7 +289,13 @@ const rollingCacheCase: NaniteTestCase = {
                     const assetSlots = indices.subarray(tri * 3, (tri + count) * 3);
                     for (let i = 0; i < slots.length; i++) {
                         if (slots[i] !== assetSlots[i]) {
-                            return `cluster ${c} material ${material}: runtime srcIndex[${i}] = ${slots[i]} but the asset's triangle ${tri + Math.floor(i / 3)} corner ${i % 3} is ${assetSlots[i]} — the runtime must consume triangles in asset order`;
+                            return `cluster ${c} material ${material}: runtime srcIndex[${i}] = ${
+                                slots[i]
+                            } but the asset's triangle ${tri + Math.floor(i / 3)} corner ${
+                                i % 3
+                            } is ${
+                                assetSlots[i]
+                            } — the runtime must consume triangles in asset order`;
                         }
                     }
                     // UE VerifyClusterConstraints（NaniteEncodeConstrain.cpp:305-345）：运行时的区间顺序就是资产的
@@ -279,19 +309,26 @@ const rollingCacheCase: NaniteTestCase = {
                     tri += count;
                 }
                 if (tri * 3 !== indices.length) {
-                    return `cluster ${c}: material ranges cover ${tri} triangles but the cluster has ${indices.length / 3}`;
+                    return `cluster ${c}: material ranges cover ${tri} triangles but the cluster has ${
+                        indices.length / 3
+                    }`;
                 }
             }
             const n = ranges.length;
             const entriesAttr = new StorageBufferAttribute(Uint32Array.from(entries), 1);
-            const subpixelAttr = new StorageBufferAttribute(new Uint32Array(n * MAX_CLUSTER_TRIANGLES * 3), 1);
-            const uvAttr = new StorageBufferAttribute(new Uint32Array(n * MAX_CLUSTER_TRIANGLES * 3), 1);
-            // 派发数必须是数组（工作组数）：three 把单个数字当成【调用数】，按 32 线程的工作组折算
-            renderer.compute(buildRollingCacheKernel(pipeline, entriesAttr, subpixelAttr, uvAttr, n), [
-                n,
-                1,
+            const subpixelAttr = new StorageBufferAttribute(
+                new Uint32Array(n * MAX_CLUSTER_TRIANGLES * 3),
                 1
-            ]);
+            );
+            const uvAttr = new StorageBufferAttribute(
+                new Uint32Array(n * MAX_CLUSTER_TRIANGLES * 3),
+                1
+            );
+            // 派发数必须是数组（工作组数）：three 把单个数字当成【调用数】，按 32 线程的工作组折算
+            renderer.compute(
+                buildRollingCacheKernel(pipeline, entriesAttr, subpixelAttr, uvAttr, n),
+                [n, 1, 1]
+            );
             const [subpixel, uv] = await Promise.all([
                 readUint32(renderer, subpixelAttr),
                 readUint32(renderer, uvAttr)
@@ -308,7 +345,11 @@ const rollingCacheCase: NaniteTestCase = {
                         const expectSubpixel = slot < 0 ? 0 : slot + 1;
                         const expectUv = slot < 0 ? 0 : slot * 3 + 1;
                         if (subpixel[at] !== expectSubpixel || uv[at] !== expectUv) {
-                            return `cluster ${cluster} range [${start}, ${start + count}) triangle ${i} corner ${k}: GPU read slot ${subpixel[at] - 1} / uv ${uv[at]}, CPU simulation ${slot}`;
+                            return `cluster ${cluster} range [${start}, ${
+                                start + count
+                            }) triangle ${i} corner ${k}: GPU read slot ${subpixel[at] - 1} / uv ${
+                                uv[at]
+                            }, CPU simulation ${slot}`;
                         }
                         total++;
                     }
@@ -358,7 +399,9 @@ const rasterClearCase: NaniteTestCase = {
             const seeded = allWords(await vis.readbackHalfForTest(renderer, next, offset, count));
             const seededHits = seeded.filter(w => w === VIS_SENTINEL).length;
             if (seededHits !== count * 2) {
-                return `mode ${mode}: sentinel fill wrote ${seededHits} of ${count * 2} words — the test cannot seed the next half`;
+                return `mode ${mode}: sentinel fill wrote ${seededHits} of ${
+                    count * 2
+                } words — the test cannot seed the next half`;
             }
             // 一帧后 parity 翻到 next（清屏 + 光栅），再一帧翻回来：此时 next 半区 = 那一帧清屏后的光栅结果
             await waitFrames(2);
@@ -393,24 +436,29 @@ const rasterClearCase: NaniteTestCase = {
 const mirrorCutCase: NaniteTestCase = {
     name: "mirrorCut: every cluster the GPU cut draws this frame is also a drawn cluster of the CPU mirror cut (UE ShouldVisitChildInternal + SmallEnoughToDraw on the same instances)",
     run: async (ctx: NaniteTestContext) => {
-        const system = (window as unknown as {
-            naniteTest?: {
-                mapView?: {
-                    m_naniteSystem?: {
-                        runMirrorCutForTest: (
-                            asset: unknown,
-                            views: readonly MirrorView[]
-                        ) => { decisions: Int8Array };
+        const system = (
+            window as unknown as {
+                naniteTest?: {
+                    mapView?: {
+                        m_naniteSystem?: {
+                            runMirrorCutForTest: (
+                                asset: unknown,
+                                views: readonly MirrorView[]
+                            ) => { decisions: Int8Array };
+                        };
                     };
                 };
-            };
-        }).naniteTest?.mapView?.m_naniteSystem;
+            }
+        ).naniteTest?.mapView?.m_naniteSystem;
         if (!system) return "nanite system not reachable";
         interface NaniteMeshLike {
             isMesh?: boolean;
             asset?: { resource: unknown };
         }
-        const assets = ((window as unknown as { naniteTest?: { group?: { children: NaniteMeshLike[] } } }).naniteTest?.group?.children ?? [])
+        const assets = (
+            (window as unknown as { naniteTest?: { group?: { children: NaniteMeshLike[] } } })
+                .naniteTest?.group?.children ?? []
+        )
             .filter(candidate => candidate.isMesh && candidate.asset)
             .map(candidate => candidate.asset as { resource: unknown });
         let checked = 0;
@@ -455,17 +503,29 @@ const mirrorCutCase: NaniteTestCase = {
                     if (result.decisions[c] !== 1) {
                         mismatch++;
                         if (!first) {
-                            const verdict = ["pruned", "drawn", "descend", "unreached"][result.decisions[c] === -1 ? 3 : result.decisions[c]];
-                            first = `instance ${instanceId} cluster ${c} (page ${resource.clusterPageOf(c)}, level ${resource.clusterMisc(c)[0]}): GPU drew it but the mirror cut says ${verdict}`;
+                            const verdict = ["pruned", "drawn", "descend", "unreached"][
+                                result.decisions[c] === -1 ? 3 : result.decisions[c]
+                            ];
+                            first = `instance ${instanceId} cluster ${c} (page ${resource.clusterPageOf(
+                                c
+                            )}, level ${
+                                resource.clusterMisc(c)[0]
+                            }): GPU drew it but the mirror cut says ${verdict}`;
                         }
                     }
                 }
             }
         }
         if (checked === 0) return "no drawn cluster to check";
-        if (mismatch > 0) return `${mismatch} of ${checked} GPU-drawn clusters are not drawn clusters of the mirror cut — first: ${first}`;
+        if (mismatch > 0)
+            return `${mismatch} of ${checked} GPU-drawn clusters are not drawn clusters of the mirror cut — first: ${first}`;
         return null;
     }
 };
 
-export const rasterKernelCases: readonly NaniteTestCase[] = [rasterRulesCase, rollingCacheCase, rasterClearCase, mirrorCutCase];
+export const rasterKernelCases: readonly NaniteTestCase[] = [
+    rasterRulesCase,
+    rollingCacheCase,
+    rasterClearCase,
+    mirrorCutCase
+];

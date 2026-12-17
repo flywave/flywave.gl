@@ -23,7 +23,11 @@ import {
     workgroupId
 } from "three/tsl";
 import type { ComputeNode } from "three/webgpu";
-import { NaniteRasterizerTriangle, type GpuCutPipeline, type NaniteVisibilityBuffer } from "@flywave/flywave.gl";
+import {
+    NaniteRasterizerTriangle,
+    type GpuCutPipeline,
+    type NaniteVisibilityBuffer
+} from "@flywave/flywave.gl";
 
 const {
     MAX_RASTER_EXTENT,
@@ -57,8 +61,16 @@ export function buildRasterRulesKernel(
     backFaceCull: boolean
 ): ComputeNode {
     const verts = storage(vertsAttr, "vec4", RASTER_RULES_TRIANGLE_COUNT * 3);
-    const rectBits = storage(rectBitsAttr, "uint", RASTER_RULES_TRIANGLE_COUNT * RASTER_RULES_WORDS_PER_TRIANGLE).toAtomic();
-    const scanBits = storage(scanBitsAttr, "uint", RASTER_RULES_TRIANGLE_COUNT * RASTER_RULES_WORDS_PER_TRIANGLE).toAtomic();
+    const rectBits = storage(
+        rectBitsAttr,
+        "uint",
+        RASTER_RULES_TRIANGLE_COUNT * RASTER_RULES_WORDS_PER_TRIANGLE
+    ).toAtomic();
+    const scanBits = storage(
+        scanBitsAttr,
+        "uint",
+        RASTER_RULES_TRIANGLE_COUNT * RASTER_RULES_WORDS_PER_TRIANGLE
+    ).toAtomic();
     const valid = storage(validAttr, "uint", RASTER_RULES_TRIANGLE_COUNT);
     const viewport = vec2(RASTER_RULES_VIEWPORT, RASTER_RULES_VIEWPORT);
 
@@ -72,7 +84,7 @@ export function buildRasterRulesKernel(
         If(tri.valid.equal(uint(1)), () => {
             valid.element(t).assign(uint(1));
             const base = t.mul(uint(RASTER_RULES_WORDS_PER_TRIANGLE));
-            const mark = (bits) => (x, y) => {
+            const mark = bits => (x, y) => {
                 const word = y.mul(uint(WORDS_PER_ROW)).add(x.shiftRight(uint(5)));
                 atomicOr(bits.element(base.add(word)), uint(1).shiftLeft(x.bitAnd(uint(31))));
             };
@@ -117,29 +129,41 @@ export function buildRollingCacheKernel(
         const triStart = uints.element(uint(triStartOffset).add(c)).toVar();
         const numVerts = uints.element(uint(numVertsOffset).add(c)).toVar();
         const cache = createRollingVertexCache();
-        const fetchSubpixel = (slot) => vec4(float(slot).add(1.0), float(slot).mul(2.0).add(1.0), 0.0, 1.0);
-        const fetchUv = (slot) => vec2(float(slot).add(1.0), float(slot).mul(3.0).add(1.0));
+        const fetchSubpixel = slot =>
+            vec4(float(slot).add(1.0), float(slot).mul(2.0).add(1.0), 0.0, 1.0);
+        const fetchUv = slot => vec2(float(slot).add(1.0), float(slot).mul(3.0).add(1.0));
 
         // for( uint FirstTriIndex = 0; FirstTriIndex < TriRange.Num; FirstTriIndex += 32 )
-        Loop({ name: "first", start: uint(0), end: rangeNum, type: "uint", update: "+= 32" }, ({ first }) => {
-            const localTriIndex = first.add(localId.x).toVar();
-            const triValid = localTriIndex.lessThan(rangeNum);
-            const triIndex = rangeStart.add(localTriIndex).toVar();
-            const s = [uint(0).toVar(), uint(0).toVar(), uint(0).toVar()];
-            for (let k = 0; k < 3; k++) {
+        Loop(
+            { name: "first", start: uint(0), end: rangeNum, type: "uint", update: "+= 32" },
+            ({ first }) => {
+                const localTriIndex = first.add(localId.x).toVar();
+                const triValid = localTriIndex.lessThan(rangeNum);
+                const triIndex = rangeStart.add(localTriIndex).toVar();
+                const s = [uint(0).toVar(), uint(0).toVar(), uint(0).toVar()];
+                for (let k = 0; k < 3; k++) {
+                    If(triValid, () => {
+                        s[k].assign(
+                            uints.element(
+                                uint(srcIndexOffset)
+                                    .add(triStart.add(triIndex).mul(uint(3)))
+                                    .add(uint(k))
+                            )
+                        );
+                    });
+                }
+                const pulled = pullRollingVertex(cache, s, numVerts, fetchSubpixel, fetchUv);
                 If(triValid, () => {
-                    s[k].assign(uints.element(uint(srcIndexOffset).add(triStart.add(triIndex).mul(uint(3))).add(uint(k))));
+                    const at = g
+                        .mul(uint(MAX_CLUSTER_TRIANGLES * 3))
+                        .add(localTriIndex.mul(uint(3)));
+                    for (let k = 0; k < 3; k++) {
+                        subpixelOut.element(at.add(uint(k))).assign(uint(pulled.subpixel[k].x));
+                        uvOut.element(at.add(uint(k))).assign(uint(pulled.uv[k].y));
+                    }
                 });
             }
-            const pulled = pullRollingVertex(cache, s, numVerts, fetchSubpixel, fetchUv);
-            If(triValid, () => {
-                const at = g.mul(uint(MAX_CLUSTER_TRIANGLES * 3)).add(localTriIndex.mul(uint(3)));
-                for (let k = 0; k < 3; k++) {
-                    subpixelOut.element(at.add(uint(k))).assign(uint(pulled.subpixel[k].x));
-                    uvOut.element(at.add(uint(k))).assign(uint(pulled.uv[k].y));
-                }
-            });
-        });
+        );
     })().computeKernel([32, 1, 1]);
 }
 
@@ -166,10 +190,16 @@ export function buildVisSentinelKernel(
         If(i.lessThan(uint(count)), () => {
             const at = uint(base).add(i);
             if (vis.fused) {
-                storage(vis.packedAttribute, "uvec2", vis.pixelCount * 2).element(at).assign(uvec2(sentinel, sentinel));
+                storage(vis.packedAttribute, "uvec2", vis.pixelCount * 2)
+                    .element(at)
+                    .assign(uvec2(sentinel, sentinel));
             } else {
-                storage(vis.depthAttribute, "uint", vis.pixelCount * 2).element(at).assign(sentinel);
-                storage(vis.payloadAttribute, "uint", vis.pixelCount * 2).element(at).assign(sentinel);
+                storage(vis.depthAttribute, "uint", vis.pixelCount * 2)
+                    .element(at)
+                    .assign(sentinel);
+                storage(vis.payloadAttribute, "uint", vis.pixelCount * 2)
+                    .element(at)
+                    .assign(sentinel);
             }
         });
     })().computeKernel([SENTINEL_THREADS, 1, 1]);

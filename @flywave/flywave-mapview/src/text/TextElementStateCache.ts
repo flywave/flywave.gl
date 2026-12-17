@@ -112,7 +112,9 @@ function pathBodyDistanceSquared(a: TextElementState, b: TextElementState): numb
     if (pathA === undefined || pathB === undefined || pathA.length < 2 || pathB.length < 2) {
         return a.position.distanceToSquared(b.position);
     }
-    return pathA[Math.floor(pathA.length / 2)].distanceToSquared(pathB[Math.floor(pathB.length / 2)]);
+    return pathA[Math.floor(pathA.length / 2)].distanceToSquared(
+        pathB[Math.floor(pathB.length / 2)]
+    );
 }
 
 // Duplicate criteria for point labels. Candidates are better the nearer they are to the label being
@@ -168,10 +170,7 @@ function findDuplicateByText(
             // Cached text element is too far away to be a duplicate.
             continue;
         }
-        if (
-            isPathLabel &&
-            pathBodyDistanceSquared(elementState, candidateEntry) > maxSqDistError
-        ) {
+        if (isPathLabel && pathBodyDistanceSquared(elementState, candidateEntry) > maxSqDistError) {
             // Anchors coincide but the path bodies lie apart (features fanning out from one
             // junction): distinct labels, not duplicates.
             continue;

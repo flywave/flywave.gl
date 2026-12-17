@@ -328,12 +328,24 @@ export class VirtualShadowMapGpuBuffers {
             // 2026-12-15 via `getArrayBufferAsync` direct reads). The 368-byte scratch
             // copy keeps every offset tiny and unambiguous. Ordered before all
             // subsequent command buffer submissions, like the ranged write it replaces.
-            const backend = (renderer as unknown as {
-                backend?: {
-                    device?: { queue?: { writeBuffer(b: unknown, o: number, d: unknown, do2: number, s: number): void } };
-                    get?(a: unknown): { buffer?: unknown } | undefined;
-                };
-            }).backend;
+            const backend = (
+                renderer as unknown as {
+                    backend?: {
+                        device?: {
+                            queue?: {
+                                writeBuffer(
+                                    b: unknown,
+                                    o: number,
+                                    d: unknown,
+                                    do2: number,
+                                    s: number
+                                ): void;
+                            };
+                        };
+                        get?(a: unknown): { buffer?: unknown } | undefined;
+                    };
+                }
+            ).backend;
             const buffer = backend?.get?.(this.m_attributes.get("projectionData"))?.buffer;
             const queue = backend?.device?.queue;
             if (queue !== undefined && buffer !== undefined) {
@@ -573,7 +585,7 @@ export function createVirtualShadowMapGpuBufferDefinitions(
             elementType: "uint",
             elementCount: layout.hzbCullResultsElementCount,
             ueResource: "RWStructuredBuffer<uint> per-request visible bits (phase 6)"
-        },
+        }
     ];
     return new Map(definitions.map(definition => [definition.name, definition]));
 }

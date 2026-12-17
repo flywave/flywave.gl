@@ -7,12 +7,7 @@ import {
     GeoCoordinates,
     MapView
 } from "@flywave/flywave.gl";
-import {
-    attachTerrainImagery,
-    createExampleMap,
-    demoTerrain,
-    logExampleInfo
-} from "../common";
+import { attachTerrainImagery, createExampleMap, demoTerrain, logExampleInfo } from "../common";
 import { GUI } from "dat.gui";
 import * as THREE from "three/webgpu";
 

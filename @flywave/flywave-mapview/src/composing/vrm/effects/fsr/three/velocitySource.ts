@@ -1,8 +1,8 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import type { Matrix4 } from 'three';
-import type { Node } from 'three/webgpu';
-import { velocity } from 'three/tsl';
+import type { Matrix4 } from "three";
+import type { Node } from "three/webgpu";
+import { velocity } from "three/tsl";
 
 /**
  * An object that owns a velocity MRT node and the projection it measures
@@ -69,23 +69,24 @@ export function resolveVelocitySource(source?: VelocityNodeSource | null): Resol
         const node = candidate as unknown as ProjectionNode;
         return {
             node,
-            setProjection: (matrix) => {
-                if (typeof node.setProjectionMatrix === 'function') node.setProjectionMatrix(matrix);
+            setProjection: matrix => {
+                if (typeof node.setProjectionMatrix === "function")
+                    node.setProjectionMatrix(matrix);
             },
-            beginFrame: () => {},
+            beginFrame: () => {}
         };
     }
     const producer = candidate as unknown as VelocityProducer;
     if ((producer.velocity as unknown as { isNode?: boolean } | undefined)?.isNode !== true)
         throw new TypeError(
-            '@pmndrs/upscaler: velocityNode must be a three node or an object with a `velocity` node ' +
-                '(e.g. MotionVectors.for(renderer) from @pmndrs/motion-vectors/three).',
+            "@pmndrs/upscaler: velocityNode must be a three node or an object with a `velocity` node " +
+                "(e.g. MotionVectors.for(renderer) from @pmndrs/motion-vectors/three)."
         );
     return {
         node: producer.velocity,
-        setProjection: (matrix) => {
+        setProjection: matrix => {
             producer.projectionMatrix = matrix;
         },
-        beginFrame: () => producer.beginFrame?.(),
+        beginFrame: () => producer.beginFrame?.()
     };
 }

@@ -129,7 +129,7 @@ const sizeScratch = new Vector2();
  * the bound target's size and mip level. `uv()` of three's QuadMesh is the
  * quad position with y already counting down from the top.
  */
-const quadUV = /*@__PURE__*/ varying( uv() );
+const quadUV = /*@__PURE__*/ varying(uv());
 
 /**
  * Octahedral normal packing — vec3 unit normal → vec2 in [0,1]. Used by the
@@ -189,9 +189,24 @@ const rand16ToFloat = (bits: Node<"uint">): Node<"float"> => float(bits).mul(1 /
 /** `reversebits(Index) >> 16` of Hammersley16: the low 16 bits, bit-reversed. */
 const reverseBits16 = (index: Node<"uint">): Node<"uint"> => {
     const r = index.toVar();
-    r.assign(r.bitAnd(uint(0xaaaa)).shiftRight(uint(1)).bitOr(r.bitAnd(uint(0x5555)).shiftLeft(uint(1))));
-    r.assign(r.bitAnd(uint(0xcccc)).shiftRight(uint(2)).bitOr(r.bitAnd(uint(0x3333)).shiftLeft(uint(2))));
-    r.assign(r.bitAnd(uint(0xf0f0)).shiftRight(uint(4)).bitOr(r.bitAnd(uint(0x0f0f)).shiftLeft(uint(4))));
+    r.assign(
+        r
+            .bitAnd(uint(0xaaaa))
+            .shiftRight(uint(1))
+            .bitOr(r.bitAnd(uint(0x5555)).shiftLeft(uint(1)))
+    );
+    r.assign(
+        r
+            .bitAnd(uint(0xcccc))
+            .shiftRight(uint(2))
+            .bitOr(r.bitAnd(uint(0x3333)).shiftLeft(uint(2)))
+    );
+    r.assign(
+        r
+            .bitAnd(uint(0xf0f0))
+            .shiftRight(uint(4))
+            .bitOr(r.bitAnd(uint(0x0f0f)).shiftLeft(uint(4)))
+    );
     r.assign(r.shiftRight(uint(8)).bitOr(r.shiftLeft(uint(8)).bitAnd(uint(0xff00))));
     return r;
 };
@@ -218,11 +233,7 @@ const tangentBasis = (n: Node<"vec3">) => {
         s.mul(b),
         s.negate().mul(n.x)
     ).toVar();
-    const tangentY = vec3(
-        s.mul(b),
-        s.add(a.mul(n.y.mul(n.y))),
-        s.negate().mul(n.y)
-    ).toVar();
+    const tangentY = vec3(s.mul(b), s.add(a.mul(n.y.mul(n.y))), s.negate().mul(n.y)).toVar();
     return { tangentX, tangentY };
 };
 
@@ -241,7 +252,9 @@ const importanceSampleVisibleGGX = (
     const phi = e.x.mul(2 * Math.PI).toVar();
     // "Sampling Visible GGX Normals with Spherical Caps" (Dupuy & Benyoub, HPG 2023)
     const boundedAlpha = clamp(alpha, 0, 1).toVar();
-    const s = float(1).add(sqrt(tangentV.x.mul(tangentV.x).add(tangentV.y.mul(tangentV.y)))).toVar();
+    const s = float(1)
+        .add(sqrt(tangentV.x.mul(tangentV.x).add(tangentV.y.mul(tangentV.y))))
+        .toVar();
     const alpha2 = boundedAlpha.mul(boundedAlpha).toVar();
     const s2 = s.mul(s).toVar();
     const k = s2
@@ -282,15 +295,15 @@ const stepScreenFactorToClipAtScreenEdge = (
 };
 
 /** EnvBRDFApproxLazarov (BRDF.ush:610-620). */
-const envBRDFApproxLazarov = (
-    roughness: Node<"float">,
-    noV: Node<"float">
-): Node<"vec2"> => {
+const envBRDFApproxLazarov = (roughness: Node<"float">, noV: Node<"float">): Node<"vec2"> => {
     const r = vec4(-1, -0.0275, -0.572, 0.022)
         .mul(roughness)
         .add(vec4(1, 0.0425, 1.04, -0.04))
         .toVar();
-    const a004 = min(r.x.mul(r.x), exp2(noV.mul(-9.28))).mul(r.x).add(r.y).toVar();
+    const a004 = min(r.x.mul(r.x), exp2(noV.mul(-9.28)))
+        .mul(r.x)
+        .add(r.y)
+        .toVar();
     return vec2(-1.04, 1.04).mul(a004).add(r.zw);
 };
 
@@ -445,20 +458,18 @@ export class SSRNode extends TempNode {
         const hzbWidth = Math.max(width >> 1, 1);
         const hzbHeight = Math.max(height >> 1, 1);
         if (this.hzbEvenRT.width !== hzbWidth || this.hzbEvenRT.height !== hzbHeight) {
-            this.hzbLevelCount = Math.max(
-                Math.floor(Math.log2(Math.max(hzbWidth, hzbHeight))),
-                1
-            );
+            this.hzbLevelCount = Math.max(Math.floor(Math.log2(Math.max(hzbWidth, hzbHeight))), 1);
             this.uHzbMaxLevel.value = this.hzbLevelCount - 1;
             for (const rt of [this.hzbEvenRT, this.hzbOddRT]) {
                 rt.setSize(hzbWidth, hzbHeight);
                 // The levels are rendered by hand: the placeholder chain makes
                 // the backend allocate every level, and automatic generation
                 // stays off so it never overwrites them.
-                rt.texture.mipmaps = Array.from(
-                    { length: this.hzbLevelCount },
-                    () => ({ data: null, width: 1, height: 1 })
-                );
+                rt.texture.mipmaps = Array.from({ length: this.hzbLevelCount }, () => ({
+                    data: null,
+                    width: 1,
+                    height: 1
+                }));
                 rt.texture.generateMipmaps = false;
             }
         }
@@ -518,7 +529,11 @@ export class SSRNode extends TempNode {
             SSRNode.mipSize(this.hzbEvenRT.height, level)
         );
         const source =
-            level === 0 ? this.depthNode : level % 2 === 1 ? this.hzbEvenRT.texture : this.hzbOddRT.texture;
+            level === 0
+                ? this.depthNode
+                : level % 2 === 1
+                ? this.hzbEvenRT.texture
+                : this.hzbOddRT.texture;
         const sourceLevel = level - 1;
 
         material.fragmentNode = Fn(() => {
@@ -526,7 +541,9 @@ export class SSRNode extends TempNode {
             const last = sourceSize.sub(1);
             const read = (ox: number, oy: number): Node<"float"> => {
                 const uvAt = texel.add(vec2(ox, oy)).min(last).add(0.5).div(sourceSize);
-                return level === 0 ? this.depthNode.sample(uvAt).r : texture(source, uvAt).level(sourceLevel).r;
+                return level === 0
+                    ? this.depthNode.sample(uvAt).r
+                    : texture(source, uvAt).level(sourceLevel).r;
             };
             return min(min(read(0, 0), read(1, 0)), min(read(0, 1), read(1, 1)));
         })();
@@ -580,28 +597,23 @@ export class SSRNode extends TempNode {
             worldTMax
         ).toVar();
         const startClip = proj.mul(vec4(rayOrigin, 1)).toVar();
-        const endClip = proj
-            .mul(vec4(rayOrigin.add(rayDir.mul(rayEndDistance)), 1))
-            .toVar();
+        const endClip = proj.mul(vec4(rayOrigin.add(rayDir.mul(rayEndDistance)), 1)).toVar();
         // (:93-94) The start position moved to the ray's end depth.
-        const depthClip = startClip
-            .add(proj.mul(vec4(0, 0, rayEndDistance.negate(), 0)))
-            .toVar();
+        const depthClip = startClip.add(proj.mul(vec4(0, 0, rayEndDistance.negate(), 0))).toVar();
 
         const startNdc = startClip.xyz.div(startClip.w).toVar();
         const endNdc = endClip.xyz.div(endClip.w).toVar();
         const depthScreenZ = depthClip.z.div(depthClip.w).toVar();
         const startScreen = vec3(startNdc.xy, startNdc.z).toVar();
-        const stepScreen = vec3(
-            endNdc.xy.sub(startNdc.xy),
-            endNdc.z.sub(startNdc.z)
-        ).toVar();
+        const stepScreen = vec3(endNdc.xy.sub(startNdc.xy), endNdc.z.sub(startNdc.z)).toVar();
         // (:100-111) bExtendRayToScreenBorder: scaled, never clamped, so the
         // ray reaches the screen border whatever its world length was.
         stepScreen.mulAssign(stepScreenFactorToClipAtScreenEdge(startScreen.xy, stepScreen.xy));
         // (:112-119) CompareTolerance.
         const slope = startScreen.z.sub(depthScreenZ).mul(SLOPE_COMPARE_TOLERANCE_SCALE);
-        const compareTolerance = (isPerspective ? max(stepScreen.z.abs(), slope) : max(float(0), slope))
+        const compareTolerance = (
+            isPerspective ? max(stepScreen.z.abs(), slope) : max(float(0), slope)
+        )
             .mul(float(1).div(float(numSteps)))
             .toVar();
 
@@ -630,7 +642,13 @@ export class SSRNode extends TempNode {
             for (let j = 0; j < SAMPLE_BATCH_SIZE; j++) {
                 // (:420-421) Sample j sits at i + j + 1 steps.
                 const uvz = rayUvz
-                    .add(rayStepUvz.mul(float(i).mul(SAMPLE_BATCH_SIZE).add(j + 1)))
+                    .add(
+                        rayStepUvz.mul(
+                            float(i)
+                                .mul(SAMPLE_BATCH_SIZE)
+                                .add(j + 1)
+                        )
+                    )
                     .toVar();
                 // (:424-428) Two samples per mip level, climbing with roughness.
                 const sceneZ = this.sampleHzb(uvz.xy, level).toVar();
@@ -644,7 +662,11 @@ export class SSRNode extends TempNode {
                 const diff = uvz.z.sub(sceneZ).toVar();
                 // (:453) hit = |diff + tolerance| < tolerance and not the far plane
                 const hit = select(
-                    diff.add(compareTolerance).abs().lessThan(compareTolerance).and(sceneZ.greaterThan(0)),
+                    diff
+                        .add(compareTolerance)
+                        .abs()
+                        .lessThan(compareTolerance)
+                        .and(sceneZ.greaterThan(0)),
                     float(1),
                     float(0)
                 ).toVar();
@@ -661,7 +683,11 @@ export class SSRNode extends TempNode {
             lastDiff.assign(sampleDiff.w);
         });
 
-        const batchHit = sampleHit.x.add(sampleHit.y).add(sampleHit.z).add(sampleHit.w).greaterThan(0);
+        const batchHit = sampleHit.x
+            .add(sampleHit.y)
+            .add(sampleHit.z)
+            .add(sampleHit.w)
+            .greaterThan(0);
         If(batchHit, () => {
             // (:544-607) The first hit of the batch against the sample before it.
             const depthDiff0 = sampleDiff.z.toVar();
@@ -776,10 +802,15 @@ export class SSRNode extends TempNode {
                     // ReprojectHit without a velocity texture (:683-694), in the
                     // no-history variant: the hit stays where it is, only the
                     // screen vignette applies.
-                    const hitScreen = vec2(hitUvz.x.mul(2).sub(1), float(1).sub(hitUvz.y.mul(2))).toVar();
+                    const hitScreen = vec2(
+                        hitUvz.x.mul(2).sub(1),
+                        float(1).sub(hitUvz.y.mul(2))
+                    ).toVar();
                     // SampleScreenColor (:727-737): negatives and NaN become black, a = 1.
                     const sceneColor = colorNode.sample(hitUvz.xy);
-                    return vec4(max(sceneColor.rgb, vec3(0)), float(1)).mul(computeHitVignette(hitScreen));
+                    return vec4(max(sceneColor.rgb, vec3(0)), float(1)).mul(
+                        computeHitVignette(hitScreen)
+                    );
                 };
 
                 If(numRays.greaterThan(1), () => {
@@ -801,22 +832,39 @@ export class SSRNode extends TempNode {
                             Break();
                         });
                         const rayDir = reflectDir(
-                            importanceSampleVisibleGGX(hammersley16(uint(i), numRays, random.x, random.y), a, tangentV)
+                            importanceSampleVisibleGGX(
+                                hammersley16(uint(i), numRays, random.x, random.y),
+                                a,
+                                tangentV
+                            )
                         ).toVar();
                         // (:286-289)
                         If(roughness.lessThan(0.1), () => {
                             rayDir.assign(reflect(V.negate(), N));
                         });
 
-                        If(this.emitRayCast(positionView, rayDir, roughness, sceneDepth, numSteps, stepOffset, hitUvz), () => {
-                            debugUv.assign(hitUvz.xy);
-                            const sampleColor = sampleHit().toVar();
-                            // (:320) Compress the luminance before averaging.
-                            sampleColor.rgb.assign(
-                                sampleColor.rgb.mul(float(1).add(luminance(sampleColor.rgb)).reciprocal())
-                            );
-                            outColor.addAssign(sampleColor);
-                        });
+                        If(
+                            this.emitRayCast(
+                                positionView,
+                                rayDir,
+                                roughness,
+                                sceneDepth,
+                                numSteps,
+                                stepOffset,
+                                hitUvz
+                            ),
+                            () => {
+                                debugUv.assign(hitUvz.xy);
+                                const sampleColor = sampleHit().toVar();
+                                // (:320) Compress the luminance before averaging.
+                                sampleColor.rgb.assign(
+                                    sampleColor.rgb.mul(
+                                        float(1).add(luminance(sampleColor.rgb)).reciprocal()
+                                    )
+                                );
+                                outColor.addAssign(sampleColor);
+                            }
+                        );
                     });
 
                     // (:342-344) Average, then undo the compression.
@@ -840,10 +888,21 @@ export class SSRNode extends TempNode {
                         rayDir.assign(reflect(V.negate(), N));
                     });
 
-                    If(this.emitRayCast(positionView, rayDir, roughness, sceneDepth, numSteps, stepOffset, hitUvz), () => {
-                        debugUv.assign(hitUvz.xy);
-                        outColor.assign(sampleHit());
-                    });
+                    If(
+                        this.emitRayCast(
+                            positionView,
+                            rayDir,
+                            roughness,
+                            sceneDepth,
+                            numSteps,
+                            stepOffset,
+                            hitUvz
+                        ),
+                        () => {
+                            debugUv.assign(hitUvz.xy);
+                            outColor.assign(sampleHit());
+                        }
+                    );
                 });
 
                 // (:401-402) Masked by roughness, scaled by intensity.

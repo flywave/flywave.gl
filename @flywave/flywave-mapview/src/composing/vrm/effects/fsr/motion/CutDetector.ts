@@ -1,9 +1,17 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { CUT_DEPTH_TOLERANCE, CUT_MIN_SURFACE, CUT_THRESHOLD, type CutVerdict } from './cutTypes';
-import type { MotionFromDepth } from './MotionFromDepth';
-import { CUT_CONSTANTS_BYTES, CUT_DETECTION_SHADER, CUT_RESULT_WORDS } from './shaders/cutDetection';
-import { createDeviceTextureAllocator, type MotionTexture, type TextureAllocator } from './webgpuTextures';
+import { CUT_DEPTH_TOLERANCE, CUT_MIN_SURFACE, CUT_THRESHOLD, type CutVerdict } from "./cutTypes";
+import type { MotionFromDepth } from "./MotionFromDepth";
+import {
+    CUT_CONSTANTS_BYTES,
+    CUT_DETECTION_SHADER,
+    CUT_RESULT_WORDS
+} from "./shaders/cutDetection";
+import {
+    createDeviceTextureAllocator,
+    type MotionTexture,
+    type TextureAllocator
+} from "./webgpuTextures";
 
 /** Options of {@link CutDetector.encode}. */
 export interface CutRequest {
@@ -61,40 +69,58 @@ export class CutDetector<THandle = GPUTexture> {
      */
     constructor(device: GPUDevice, allocate?: TextureAllocator<THandle>) {
         this.device = device;
-        const allocator = allocate ?? (createDeviceTextureAllocator(device) as unknown as TextureAllocator<THandle>);
+        const allocator =
+            allocate ??
+            (createDeviceTextureAllocator(device) as unknown as TextureAllocator<THandle>);
         this._constants = device.createBuffer({
-            label: 'motion-cut-constants',
+            label: "motion-cut-constants",
             size: CUT_CONSTANTS_BYTES,
-            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
         });
         // Zero at creation; the resolve zeroes them after every read.
-        this._counters = device.createBuffer({ label: 'motion-cut-counters', size: 8, usage: GPUBufferUsage.STORAGE });
+        this._counters = device.createBuffer({
+            label: "motion-cut-counters",
+            size: 8,
+            usage: GPUBufferUsage.STORAGE
+        });
         this._result = device.createBuffer({
-            label: 'motion-cut-result',
+            label: "motion-cut-result",
             size: CUT_RESULT_WORDS * 4,
-            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC,
+            usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC
         });
         this._readback = device.createBuffer({
-            label: 'motion-cut-readback',
+            label: "motion-cut-readback",
             size: CUT_RESULT_WORDS * 4,
-            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST,
+            usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST
         });
-        this._flag = allocator({ label: 'motion-cut-flag', width: 1, height: 1, format: 'rgba16float' });
+        this._flag = allocator({
+            label: "motion-cut-flag",
+            width: 1,
+            height: 1,
+            format: "rgba16float"
+        });
         this._dummy = device.createTexture({
-            label: 'motion-cut-dummy',
+            label: "motion-cut-dummy",
             size: { width: 1, height: 1 },
-            format: 'rgba16float',
-            usage: GPUTextureUsage.TEXTURE_BINDING,
+            format: "rgba16float",
+            usage: GPUTextureUsage.TEXTURE_BINDING
         });
     }
 
     /** Compiles the pipelines. */
     async init(): Promise<void> {
-        const module = this.device.createShaderModule({ label: 'motion-cut', code: CUT_DETECTION_SHADER });
+        const module = this.device.createShaderModule({
+            label: "motion-cut",
+            code: CUT_DETECTION_SHADER
+        });
         [this._count, this._resolve] = await Promise.all(
-            ['count', 'resolve'].map((entryPoint) =>
-                this.device.createComputePipelineAsync({ label: `motion-cut-${entryPoint}`, layout: 'auto', compute: { module, entryPoint } }),
-            ),
+            ["count", "resolve"].map(entryPoint =>
+                this.device.createComputePipelineAsync({
+                    label: `motion-cut-${entryPoint}`,
+                    layout: "auto",
+                    compute: { module, entryPoint }
+                })
+            )
         );
     }
 
@@ -109,13 +135,21 @@ export class CutDetector<THandle = GPUTexture> {
      * @param source - Motion from depth, encoded this frame and not yet ended
      * @param request - Extra motion candidates, thresholds and timestamps
      */
-    encode(encoder: GPUCommandEncoder, source: MotionFromDepth<unknown>, request: CutRequest = {}): void {
-        if (!this._count || !this._resolve) throw new Error('CutDetector: await init() first.');
+    encode(
+        encoder: GPUCommandEncoder,
+        source: MotionFromDepth<unknown>,
+        request: CutRequest = {}
+    ): void {
+        if (!this._count || !this._resolve) throw new Error("CutDetector: await init() first.");
         const motions = request.motions ?? [];
-        if (motions.length > 2) throw new Error('CutDetector: at most two motion candidates besides zero and camera motion.');
+        if (motions.length > 2)
+            throw new Error(
+                "CutDetector: at most two motion candidates besides zero and camera motion."
+            );
         const { width, height } = source;
         for (const motion of motions)
-            if (motion.width !== width || motion.height !== height) throw new Error('CutDetector: motion candidates must match the depth size.');
+            if (motion.width !== width || motion.height !== height)
+                throw new Error("CutDetector: motion candidates must match the depth size.");
         const previous = source.previousLinearDepth;
         this._pixels = width * height;
 
@@ -130,10 +164,14 @@ export class CutDetector<THandle = GPUTexture> {
         u32[8] = previous ? 1 : 0;
         this.device.queue.writeBuffer(this._constants, 0, buffer);
 
-        const pass = encoder.beginComputePass({ label: 'motion-cut', timestampWrites: request.timestampWrites });
+        const pass = encoder.beginComputePass({
+            label: "motion-cut",
+            timestampWrites: request.timestampWrites
+        });
         // With no previous frame there is nothing to count: the resolve alone writes reset = 1.
         if (previous) {
-            const view = (texture: GPUTexture | undefined) => (texture ?? this._dummy).createView({ baseMipLevel: 0, mipLevelCount: 1 });
+            const view = (texture: GPUTexture | undefined) =>
+                (texture ?? this._dummy).createView({ baseMipLevel: 0, mipLevelCount: 1 });
             pass.setPipeline(this._count);
             pass.setBindGroup(
                 0,
@@ -145,9 +183,9 @@ export class CutDetector<THandle = GPUTexture> {
                         { binding: 2, resource: view(previous) },
                         { binding: 3, resource: view(motions[0]) },
                         { binding: 4, resource: view(motions[1]) },
-                        { binding: 5, resource: { buffer: this._counters } },
-                    ],
-                }),
+                        { binding: 5, resource: { buffer: this._counters } }
+                    ]
+                })
             );
             pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8));
         }
@@ -160,9 +198,9 @@ export class CutDetector<THandle = GPUTexture> {
                     { binding: 0, resource: { buffer: this._constants } },
                     { binding: 5, resource: { buffer: this._counters } },
                     { binding: 6, resource: { buffer: this._result } },
-                    { binding: 7, resource: this._flag.gpu.createView() },
-                ],
-            }),
+                    { binding: 7, resource: this._flag.gpu.createView() }
+                ]
+            })
         );
         pass.dispatchWorkgroups(1);
         pass.end();
@@ -176,10 +214,10 @@ export class CutDetector<THandle = GPUTexture> {
      * @returns The verdict and its counts
      */
     async read(): Promise<CutResult> {
-        if (this._reading) throw new Error('CutDetector: a read is already in flight.');
+        if (this._reading) throw new Error("CutDetector: a read is already in flight.");
         this._reading = true;
         try {
-            const encoder = this.device.createCommandEncoder({ label: 'motion-cut-readback' });
+            const encoder = this.device.createCommandEncoder({ label: "motion-cut-readback" });
             encoder.copyBufferToBuffer(this._result, 0, this._readback, 0, CUT_RESULT_WORDS * 4);
             this.device.queue.submit([encoder.finish()]);
             await this._readback.mapAsync(GPUMapMode.READ);
@@ -195,7 +233,8 @@ export class CutDetector<THandle = GPUTexture> {
     dispose(): void {
         this._flag.destroy();
         this._dummy.destroy();
-        for (const buffer of [this._constants, this._counters, this._result, this._readback]) buffer.destroy();
+        for (const buffer of [this._constants, this._counters, this._result, this._readback])
+            buffer.destroy();
     }
 }
 
@@ -214,6 +253,6 @@ export function decodeCutResult(words: Uint32Array, pixels: number): CutResult {
         hasPrevious: hasPrevious !== 0,
         inconsistentPixels,
         surfacePixels,
-        pixels,
+        pixels
     };
 }

@@ -159,8 +159,7 @@ export async function runR1(env: ProbeEnv): Promise<ProbeResult> {
     }
 
     const depthData: any = (renderer.backend as any)?.get?.(pool.depth);
-    const depthFormat =
-        depthData?.textureDescriptorGPU?.format ?? depthData?.format ?? "n/a";
+    const depthFormat = depthData?.textureDescriptorGPU?.format ?? depthData?.format ?? "n/a";
     const equal = (a: number, b: number): boolean => Math.abs(a - b) < 1e-7;
     const pass =
         nearAlone > 0 &&
@@ -181,9 +180,11 @@ export async function runR1(env: ProbeEnv): Promise<ProbeResult> {
     return makeResult(
         "R1 depth attachment + reversed greater",
         pass,
-        `near=${nearAlone.toFixed(6)} far=${farAlone.toFixed(6)} farFirst+thenNear=${farThenNear.toFixed(
+        `near=${nearAlone.toFixed(6)} far=${farAlone.toFixed(
             6
-        )} nearFirst+thenFar=${nearThenFar.toFixed(6)} farOnly=${farOnly.toFixed(
+        )} farFirst+thenNear=${farThenNear.toFixed(6)} nearFirst+thenFar=${nearThenFar.toFixed(
+            6
+        )} farOnly=${farOnly.toFixed(
             6
         )} empty=${empty} | clearDepth=${renderer.getClearDepth()} depthFormat=${depthFormat} depthType=${
             pool.depth.type
@@ -277,9 +278,9 @@ export async function runR2(env: ProbeEnv): Promise<ProbeResult> {
         pass,
         `centers=[${depths.map(value => value.toFixed(6)).join(", ")}] corners=[${corners.join(
             ", "
-        )}] page0AfterFar=${page0AfterFar.center.toFixed(6)} page1AfterFar=${page1AfterFar.center.toFixed(
+        )}] page0AfterFar=${page0AfterFar.center.toFixed(
             6
-        )}`
+        )} page1AfterFar=${page1AfterFar.center.toFixed(6)}`
     );
 }
 

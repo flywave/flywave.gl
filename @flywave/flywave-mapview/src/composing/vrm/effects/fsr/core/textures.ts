@@ -5,7 +5,7 @@
  * Working textures nobody else samples stay raw `device.createTexture()`
  * allocations and never reach the allocator.
  */
-export type CoreTextureFormat = 'r32float' | 'rgba8unorm' | 'rgba16float';
+export type CoreTextureFormat = "r32float" | "rgba8unorm" | "rgba16float";
 
 /** What the core asks an allocator for. */
 export interface CoreTextureDescriptor {
@@ -36,7 +36,9 @@ export interface CoreTexture<THandle = GPUTexture> {
  * Allocates a published texture. The engine-adapter seam: an adapter wraps
  * its own texture type so the products stay sampleable by the engine.
  */
-export type TextureAllocator<THandle = GPUTexture> = (descriptor: CoreTextureDescriptor) => CoreTexture<THandle>;
+export type TextureAllocator<THandle = GPUTexture> = (
+    descriptor: CoreTextureDescriptor
+) => CoreTexture<THandle>;
 
 /**
  * The default allocator: plain `device.createTexture()`, with the
@@ -46,12 +48,15 @@ export type TextureAllocator<THandle = GPUTexture> = (descriptor: CoreTextureDes
  * @returns An allocator for {@link UpscalerCore}'s `allocateTexture` option
  */
 export function createDeviceTextureAllocator(device: GPUDevice): TextureAllocator<GPUTexture> {
-    return (descriptor) => {
+    return descriptor => {
         const gpu = device.createTexture({
             label: descriptor.label,
             size: { width: descriptor.width, height: descriptor.height },
             format: descriptor.format,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+            usage:
+                GPUTextureUsage.TEXTURE_BINDING |
+                GPUTextureUsage.STORAGE_BINDING |
+                GPUTextureUsage.COPY_SRC
         });
         return { gpu, handle: gpu, destroy: () => gpu.destroy() };
     };

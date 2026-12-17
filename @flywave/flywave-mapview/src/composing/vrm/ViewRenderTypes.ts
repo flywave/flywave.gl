@@ -467,10 +467,7 @@ export interface IViewRenderManager {
      * Per-frame decal uniform refresh (world → camera-relative view space),
      * same contract as {@link updateFogLights}.
      */
-    updateDecals(
-        cameraWorldPosition: THREE.Vector3,
-        cameraWorldMatrixInverse: THREE.Matrix4
-    ): void;
+    updateDecals(cameraWorldPosition: THREE.Vector3, cameraWorldMatrixInverse: THREE.Matrix4): void;
     /**
      * Per-frame camera displacement for the velocity MRT. The scene renders
      * relative-to-eye, so the render camera's matrices hold no translation;

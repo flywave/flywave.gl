@@ -54,11 +54,7 @@ const waterEntry = {
 
 const landuseEntry = {
     id: "test-landuse",
-    when: [
-        "all",
-        ["==", ["get", "$layer"], "landuse"],
-        ["==", ["get", "class"], "residential"]
-    ],
+    when: ["all", ["==", ["get", "$layer"], "landuse"], ["==", ["get", "class"], "residential"]],
     technique: "fill",
     renderOrder: 1,
     color: "#00CC00"
@@ -66,11 +62,7 @@ const landuseEntry = {
 
 const buildingBase = {
     id: "test-building",
-    when: [
-        "all",
-        ["==", ["get", "$layer"], "building"],
-        ["==", ["geometry-type"], "Polygon"]
-    ],
+    when: ["all", ["==", ["get", "$layer"], "building"], ["==", ["geometry-type"], "Polygon"]],
     technique: "extruded-polygon",
     renderOrder: 20,
     color: "#FF00FF"
@@ -78,11 +70,7 @@ const buildingBase = {
 
 const roadEntry = {
     id: "test-road",
-    when: [
-        "all",
-        ["==", ["get", "$layer"], "transportation"],
-        ["==", ["get", "class"], "primary"]
-    ],
+    when: ["all", ["==", ["get", "$layer"], "transportation"], ["==", ["get", "class"], "primary"]],
     technique: "solid-line",
     renderOrder: 10,
     color: "#0000FF",
@@ -94,11 +82,7 @@ const roadEntry = {
 const skinEntry73 = {
     id: "extrudedBuildings",
     technique: "extruded-polygon",
-    when: [
-        "all",
-        ["==", ["get", "$layer"], "building"],
-        ["==", ["geometry-type"], "Polygon"]
-    ],
+    when: ["all", ["==", ["get", "$layer"], "building"], ["==", ["geometry-type"], "Polygon"]],
     minZoomLevel: 16,
     renderOrder: 2000,
     color: "#EDE7E1",
@@ -241,7 +225,9 @@ async function main(): Promise<void> {
     if (!testCase) {
         banner.innerHTML =
             "<b>mvt-element-test</b><br>用法：?el=" +
-            Object.keys(CASES).map(k => `<a style="color:#8cf" href="?el=${k}">${k}</a>`).join(" | ");
+            Object.keys(CASES)
+                .map(k => `<a style="color:#8cf" href="?el=${k}">${k}</a>`)
+                .join(" | ");
         document.body.appendChild(banner);
         return;
     }

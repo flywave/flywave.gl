@@ -98,7 +98,10 @@ function createStatusOverlay(): HTMLDivElement {
     const push = (tag: string, args: unknown[]): void => {
         if (bag.length < 200) {
             bag.push(
-                `${tag}: ${args.map(a => String(a)).join(" ").slice(0, 400)}`
+                `${tag}: ${args
+                    .map(a => String(a))
+                    .join(" ")
+                    .slice(0, 400)}`
             );
         }
     };
@@ -112,9 +115,7 @@ function createStatusOverlay(): HTMLDivElement {
         push("W", args);
         origWarn(...args);
     };
-    window.addEventListener("error", ev =>
-        push("onerror", [ev.message ?? ev.error ?? ev])
-    );
+    window.addEventListener("error", ev => push("onerror", [ev.message ?? ev.error ?? ev]));
     window.addEventListener("unhandledrejection", ev =>
         push("rejection", [ev.reason instanceof Error ? ev.reason.stack : ev.reason])
     );
@@ -131,11 +132,13 @@ function createStatusOverlay(): HTMLDivElement {
         }
     ).gpu;
     gpu?.requestAdapter().then(adapter =>
-        adapter?.requestDevice().then(device =>
-            device.addEventListener("uncapturederror", ev =>
-                push("gpu", [(ev as unknown as { error: unknown }).error])
+        adapter
+            ?.requestDevice()
+            .then(device =>
+                device.addEventListener("uncapturederror", ev =>
+                    push("gpu", [(ev as unknown as { error: unknown }).error])
+                )
             )
-        )
     );
 }
 
@@ -179,18 +182,16 @@ async function main(): Promise<void> {
         aaParam === "none"
             ? { antialiasing: "none" as const }
             : aaParam === "taa"
-              ? { antialiasing: "taa" as const }
-              : aaParam === "smaa"
-                ? { antialiasing: "smaa" as const }
-                : {
-                      antialiasing: "fsr" as const,
-                      fsr: {
-                          ratio: Number.isFinite(aaRatio)
-                              ? Math.min(3, Math.max(1, aaRatio))
-                              : 1.5,
-                          dynamicResolution: { enabled: aaDynamic }
-                      }
-                  };
+            ? { antialiasing: "taa" as const }
+            : aaParam === "smaa"
+            ? { antialiasing: "smaa" as const }
+            : {
+                  antialiasing: "fsr" as const,
+                  fsr: {
+                      ratio: Number.isFinite(aaRatio) ? Math.min(3, Math.max(1, aaRatio)) : 1.5,
+                      dynamicResolution: { enabled: aaDynamic }
+                  }
+              };
     /**
      * 用户人工摆定的冠内近景固定机位（2026-12-04，12m 冠层内部视角）：
      * 直接写死【相机世界矩阵】（列主序）——控件滚轮缩放在低帧下与引擎 lookAt
@@ -199,10 +200,9 @@ async function main(): Promise<void> {
      * resolve 均跟随该位姿。
      */
     const SOLO_CAMERA_MATRIX = [
-        0.6122817087140362, 0.716125384922694, -0.3350754276928458, 0,
-        -0.7102930145119098, 0.6843638257322879, 0.16471183189027602, 0,
-        0.34726782561850456, 0.13715169374962163, 0.9276823110266822, 0,
-        -2822186.190923135, 4215675.806751822, 3852802.8337094667, 1
+        0.6122817087140362, 0.716125384922694, -0.3350754276928458, 0, -0.7102930145119098,
+        0.6843638257322879, 0.16471183189027602, 0, 0.34726782561850456, 0.13715169374962163,
+        0.9276823110266822, 0, -2822186.190923135, 4215675.806751822, 3852802.8337094667, 1
     ];
     // 诊断开关（消元测试）：?nohzb=1 跳过 HZB 重建、?nooccl=1 整体关闭遮挡判定、?nopc=1 跳过像素中心剔除（A/B 对拍的参照）、
     // ?viz=flat|uv|mip|tex|norm 软光栅 resolve 颜色探针
@@ -305,41 +305,41 @@ async function main(): Promise<void> {
                       heading: 155.1179671034464
                   }
             : planar
-              ? {
-                    // 平面（mercator）默认机位：直接框住锚点森林。球面那套默认机位
-                    // （target 在锚点外 219m、distance 99m）在平面语义下相机高度只有
-                    // 99·cos59.8°≈50m、视线俯角 30°，森林整个落在视锥外 → 割集
-                    // visible=0。同一个 lookAt 状态在球面/平面得到的世界机位不同
-                    // （球面 tilt 在目标切空间度量），平面模式需要自己的目标点。
-                    target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
-                    distance: 260,
-                    tilt: 55,
-                    heading: -145
-                }
-              : params.get("pose") === "far"
-                ? {
-                      // `?pose=far`：306m 正射机位，供远近两档对照（保持原值）。
-                      target: { lat: 37.39997834399809, lng: 123.79982434119637, alt: 0 },
-                      zoomLevel: 19.94759881914659,
-                      tilt: 0,
-                      heading: 175.57598042150448
-                  }
-                : {
-                      // 用户当前机位（50m / Tilt 59.8° / Hdg −145.1°）。
-                      // 读取口径同 flywave-map-viewer useCameraState / design-core
-                      // getVisualizationConfig：target = mapView.target（lng/lat/alt）+ zoomLevel/tilt/heading
-                      // + distance = mapView.targetDistance；
-                      // 还原口径同 design-core _applyMapViewConfig：一次 lookAt({ target, distance, tilt, heading })。
-                      //
-                      // 本场景视线中心常命中树冠（本次 target alt=13.14），lookAt 会把非地面 target
-                      // **垂直投影到地面**再按 distance 放相机（实测机位下沉 14m）。所以默认值存的是
-                      // 视线与椭球面的地面交点（alt=0）+ 相机到该点的 distance；distance 优先于
-                      // zoomLevel（lookAtImpl 中 params.zoomLevel 存在时会覆盖 distance），故不写 zoomLevel。
-                      target: { lat: 37.39933003854496, lng: 123.80152738600984, alt: 0 },
-                      distance: 99.08335521702307,
-                      tilt: 59.77064910650686,
-                      heading: -145.12389964235211
-                  }
+            ? {
+                  // 平面（mercator）默认机位：直接框住锚点森林。球面那套默认机位
+                  // （target 在锚点外 219m、distance 99m）在平面语义下相机高度只有
+                  // 99·cos59.8°≈50m、视线俯角 30°，森林整个落在视锥外 → 割集
+                  // visible=0。同一个 lookAt 状态在球面/平面得到的世界机位不同
+                  // （球面 tilt 在目标切空间度量），平面模式需要自己的目标点。
+                  target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
+                  distance: 260,
+                  tilt: 55,
+                  heading: -145
+              }
+            : params.get("pose") === "far"
+            ? {
+                  // `?pose=far`：306m 正射机位，供远近两档对照（保持原值）。
+                  target: { lat: 37.39997834399809, lng: 123.79982434119637, alt: 0 },
+                  zoomLevel: 19.94759881914659,
+                  tilt: 0,
+                  heading: 175.57598042150448
+              }
+            : {
+                  // 用户当前机位（50m / Tilt 59.8° / Hdg −145.1°）。
+                  // 读取口径同 flywave-map-viewer useCameraState / design-core
+                  // getVisualizationConfig：target = mapView.target（lng/lat/alt）+ zoomLevel/tilt/heading
+                  // + distance = mapView.targetDistance；
+                  // 还原口径同 design-core _applyMapViewConfig：一次 lookAt({ target, distance, tilt, heading })。
+                  //
+                  // 本场景视线中心常命中树冠（本次 target alt=13.14），lookAt 会把非地面 target
+                  // **垂直投影到地面**再按 distance 放相机（实测机位下沉 14m）。所以默认值存的是
+                  // 视线与椭球面的地面交点（alt=0）+ 相机到该点的 distance；distance 优先于
+                  // zoomLevel（lookAtImpl 中 params.zoomLevel 存在时会覆盖 distance），故不写 zoomLevel。
+                  target: { lat: 37.39933003854496, lng: 123.80152738600984, alt: 0 },
+                  distance: 99.08335521702307,
+                  tilt: 59.77064910650686,
+                  heading: -145.12389964235211
+              }
     });
     logExampleInfo("nanite-test", mapView);
 
@@ -371,11 +371,12 @@ async function main(): Promise<void> {
     // three 渲染器自建 GPU device：把 uncapturederror 钩到真设备上（adapter 级
     // 的 requestDevice 是另一个 device，钩不到渲染器的错误）
     {
-        const device = (
-            (mapView.renderer as unknown as {
-                backend?: { device?: EventTarget };
-            }).backend?.device
-        ) ?? null;
+        const device =
+            (
+                mapView.renderer as unknown as {
+                    backend?: { device?: EventTarget };
+                }
+            ).backend?.device ?? null;
         const bag = (window as unknown as { __pageErrors: string[] }).__pageErrors;
         device?.addEventListener("uncapturederror", ev => {
             // GPUValidationError 必须取 .message——String(error) 只得到
@@ -405,7 +406,9 @@ async function main(): Promise<void> {
     const tree = await loader.load(RESOURCE_URL);
     const trees = [tree];
     const treeLabels = [
-        RESOURCE_URL.split("/").pop()?.replace(/\.nanite(?:\.json)?$/, "") ?? "primary"
+        RESOURCE_URL.split("/")
+            .pop()
+            ?.replace(/\.nanite(?:\.json)?$/, "") ?? "primary"
     ];
     for (const name of extraNames) {
         const extra = await loader.load(`/nanite/v3/${name}.nanite`);
@@ -463,7 +466,9 @@ async function main(): Promise<void> {
         : 2;
     if (shadowBiasIndex < 0) {
         // 不在档位表上的取值也生效（任意非负实数都是合法 bias）
-        (mapView as unknown as { m_naniteSystem?: { shadowLodBias?: number } }).m_naniteSystem!.shadowLodBias = shadowBiasParam;
+        (
+            mapView as unknown as { m_naniteSystem?: { shadowLodBias?: number } }
+        ).m_naniteSystem!.shadowLodBias = shadowBiasParam;
         shadowBiasIndex = 2;
     }
     const applyShadowBias = (): void => {
@@ -509,7 +514,10 @@ async function main(): Promise<void> {
             return;
         }
         // ?mvviews=N：合并剔除只用前 N 个级联（多视图诊断旋钮；缺省 = 全部级联）
-        const mvViews = Number.parseInt(new URLSearchParams(window.location.search).get("mvviews") ?? "", 10);
+        const mvViews = Number.parseInt(
+            new URLSearchParams(window.location.search).get("mvviews") ?? "",
+            10
+        );
         const limitViews = (lights: DirectionalLight[]): DirectionalLight[] =>
             Number.isFinite(mvViews) && mvViews >= 1 ? lights.slice(0, mvViews) : lights;
         sys.setShadowViewsProvider(() => {
@@ -572,7 +580,9 @@ async function main(): Promise<void> {
     // ?solo=1：单树标定台——与 ?count=1 同一棵树（0 号在 (0,-60)），机位写死
     // （用户 2026-12-03 人工摆定的冠层近景视角，软/硬路径 A/B 固定基准位）
     const minimal =
-        solo || shadowtest || (Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8);
+        solo ||
+        shadowtest ||
+        (Number.isFinite(minimalCount) && minimalCount > 0 && minimalCount <= 8);
     const spawnCount = shadowtest ? 1 : minimal ? (solo ? 1 : minimalCount) : FOREST_COUNT;
     // WPO 参数（见下方 "WPO" 段）
     const wpoModeRaw = params.get("wpo");
@@ -680,7 +690,10 @@ async function main(): Promise<void> {
             );
             const anchorInv = group.quaternion.clone().invert();
             const ground = mapView.projection
-                .projectPoint(new GeoCoordinates(OCCLUDER_AT.lat, OCCLUDER_AT.lng, 0), new Vector3())
+                .projectPoint(
+                    new GeoCoordinates(OCCLUDER_AT.lat, OCCLUDER_AT.lng, 0),
+                    new Vector3()
+                )
                 .sub(anchorEcef)
                 .applyQuaternion(anchorInv);
             const box = new Mesh(
@@ -704,7 +717,9 @@ async function main(): Promise<void> {
             const occluderPipelines = (): Array<{ invalidateCut(): void }> => {
                 const backend = (
                     mapView as unknown as {
-                        m_naniteSystem?: { m_backend?: { pipelines?: Array<{ invalidateCut(): void }> } };
+                        m_naniteSystem?: {
+                            m_backend?: { pipelines?: Array<{ invalidateCut(): void }> };
+                        };
                     }
                 ).m_naniteSystem?.m_backend;
                 return backend?.pipelines ?? [];
@@ -820,23 +835,31 @@ async function main(): Promise<void> {
     };
     if (wpoMode !== null) {
         const definition: NaniteWpoDefinition =
-            wpoMode === "static" ?
-                {
-                    offset: ({ positionWorld, instanceIndex }) =>
-                        normalize(positionWorld).mul(
-                            float(wpoAmp).mul(
-                                select(instanceIndex.bitAnd(uint(1)).equal(uint(0)), float(1), float(-1))
-                            )
-                        ),
-                    maxExtent: [wpoAmp, wpoAmp, wpoAmp]
-                }
-            :   {
-                    offset: ({ instanceIndex, time }) => {
-                        const phase = time.mul(1.3).add(float(instanceIndex).mul(1.7));
-                        return vec3(sin(phase).mul(wpoAmp), 0.0, cos(phase.mul(0.7)).mul(wpoAmp * 0.5));
-                    },
-                    maxExtent: [wpoAmp, 0, wpoAmp * 0.5]
-                };
+            wpoMode === "static"
+                ? {
+                      offset: ({ positionWorld, instanceIndex }) =>
+                          normalize(positionWorld).mul(
+                              float(wpoAmp).mul(
+                                  select(
+                                      instanceIndex.bitAnd(uint(1)).equal(uint(0)),
+                                      float(1),
+                                      float(-1)
+                                  )
+                              )
+                          ),
+                      maxExtent: [wpoAmp, wpoAmp, wpoAmp]
+                  }
+                : {
+                      offset: ({ instanceIndex, time }) => {
+                          const phase = time.mul(1.3).add(float(instanceIndex).mul(1.7));
+                          return vec3(
+                              sin(phase).mul(wpoAmp),
+                              0.0,
+                              cos(phase.mul(0.7)).mul(wpoAmp * 0.5)
+                          );
+                      },
+                      maxExtent: [wpoAmp, 0, wpoAmp * 0.5]
+                  };
         const applyWpo = (): void => {
             const sys = (
                 mapView as unknown as {
@@ -862,14 +885,20 @@ async function main(): Promise<void> {
             const sys = (
                 mapView as unknown as {
                     m_naniteSystem?: {
-                        setWind: (params: { directionDeg?: number; strength?: number; speed?: number }) => void;
+                        setWind: (params: {
+                            directionDeg?: number;
+                            strength?: number;
+                            speed?: number;
+                        }) => void;
                     };
                 }
             ).m_naniteSystem;
             if (sys) {
                 sys.setWind({
                     directionDeg: 30,
-                    strength: Number.isFinite(windStrength) ? Math.min(Math.max(windStrength, 0), 1) : 1
+                    strength: Number.isFinite(windStrength)
+                        ? Math.min(Math.max(windStrength, 0), 1)
+                        : 1
                 });
             } else {
                 setTimeout(applyWind, 200);
@@ -892,7 +921,12 @@ async function main(): Promise<void> {
                 : "/nanite/hornbeam_field02.glb";
             const gltf = await loadGLTF(srcGlb, GLTFLoader);
             const { scene: sourceTree } = createThreeSceneFromGLTF(postProcessGLTF(gltf));
-            const offsets = solo ? [[12, -60]] : [[-22, -44], [-44, -44]];
+            const offsets = solo
+                ? [[12, -60]]
+                : [
+                      [-22, -44],
+                      [-44, -44]
+                  ];
             for (const [dx, dy] of offsets) {
                 const clone = sourceTree.clone(true);
                 clone.position.set(solo ? dx : SOURCE_PAIR_X + dx, dy, 0);
@@ -920,7 +954,10 @@ async function main(): Promise<void> {
             // 先摆好相机，再把三辆沿【相机右方向】排开、车身长轴对齐该方向，
             // 从南侧正视卡车侧面（锚点局部 x/y 不是 ENU，不能直接按局部轴排）。
             const targetLocal = new Vector3(0, -260, 0);
-            const targetEcef = targetLocal.clone().applyQuaternion(group.quaternion).add(anchorEcef);
+            const targetEcef = targetLocal
+                .clone()
+                .applyQuaternion(group.quaternion)
+                .add(anchorEcef);
             const targetGeo = mapView.projection.unprojectPoint(targetEcef);
             mapView.lookAt({
                 target: {
@@ -949,7 +986,9 @@ async function main(): Promise<void> {
                 group.add(truck);
             }
             console.info(
-                `[nanite-test] truck asset loaded (3 instances) row @ local (0,-260), lift ${lift.toFixed(2)}m`
+                `[nanite-test] truck asset loaded (3 instances) row @ local (0,-260), lift ${lift.toFixed(
+                    2
+                )}m`
             );
         } catch (error) {
             console.error("truck asset load failed", error);
@@ -959,10 +998,13 @@ async function main(): Promise<void> {
     // The engine renders on demand: keep requesting frames so base tiles and
     // Nanite page streaming keep progressing while the test is open.
     // `?mem=N`：页内存预算（MB，0 = 不限）——淘汰管理器的可见可调旋钮。
-    const memParam = Number.parseFloat(new URLSearchParams(window.location.search).get("mem") ?? "");
+    const memParam = Number.parseFloat(
+        new URLSearchParams(window.location.search).get("mem") ?? ""
+    );
     if (Number.isFinite(memParam) && memParam >= 0) {
         const applyBudget = (): void => {
-            const sys = (mapView as unknown as { m_naniteSystem?: { pageByteBudget: number } }).m_naniteSystem;
+            const sys = (mapView as unknown as { m_naniteSystem?: { pageByteBudget: number } })
+                .m_naniteSystem;
             if (sys) {
                 sys.pageByteBudget = memParam * 1024 * 1024;
             } else {
@@ -990,10 +1032,9 @@ async function main(): Promise<void> {
     // LAG_PROBE_MATRIX（内置浏览器用户实测机位写死，重载后原样恢复）。
     /** lagprobe 起始位姿：用户实测机位（37.40087°,123.80062° 32m / Tilt 25.3° / Hdng −118°） */
     const LAG_PROBE_MATRIX = [
-        0.6799163033607454, -0.19173274044218908, 0.7078244402991788, 0,
-        0.3232089534724023, 0.9447593713332326, -0.05455269885505718, 0,
-        -0.6582423281982993, 0.26585761808120834, 0.7043035981854322, 0,
-        -2822176.8585773865, 4215683.174166972, 3852834.013799585, 1
+        0.6799163033607454, -0.19173274044218908, 0.7078244402991788, 0, 0.3232089534724023,
+        0.9447593713332326, -0.05455269885505718, 0, -0.6582423281982993, 0.26585761808120834,
+        0.7043035981854322, 0, -2822176.8585773865, 4215683.174166972, 3852834.013799585, 1
     ];
     const startLagProbe = (): void => {
         const win = window as unknown as {
@@ -1105,22 +1146,23 @@ async function main(): Promise<void> {
             const finalPose = frames[frames.length - 1];
             const camPos = new Vector3().fromArray(finalPose.p);
             const camQuat = new Quaternion().fromArray(finalPose.q);
-            const engineCam = (
-                mapView as unknown as {
-                    m_naniteSystem?: {
-                        m_backend?: {
-                            m_mainCamera?: {
-                                projectionMatrix: Matrix4;
-                                matrixWorldInverse: Matrix4;
+            const engineCam =
+                (
+                    mapView as unknown as {
+                        m_naniteSystem?: {
+                            m_backend?: {
+                                m_mainCamera?: {
+                                    projectionMatrix: Matrix4;
+                                    matrixWorldInverse: Matrix4;
+                                };
                             };
                         };
-                    };
-                }
-            ).m_naniteSystem?.m_backend?.m_mainCamera ?? null;
+                    }
+                ).m_naniteSystem?.m_backend?.m_mainCamera ?? null;
             const viewInv =
-                engineCam !== null ?
-                    engineCam.matrixWorldInverse.clone()
-                :   new Matrix4().compose(new Vector3(), camQuat, new Vector3(1, 1, 1));
+                engineCam !== null
+                    ? engineCam.matrixWorldInverse.clone()
+                    : new Matrix4().compose(new Vector3(), camQuat, new Vector3(1, 1, 1));
             const projMat =
                 engineCam !== null ? engineCam.projectionMatrix.clone() : cam.projectionMatrix;
             const vp = new Matrix4().multiplyMatrices(projMat, viewInv);
@@ -1252,14 +1294,21 @@ async function main(): Promise<void> {
                     }
                 }
             }
-            const stats = (list: number[]): { n: number; p50: number; p95: number; max: number } => {
+            const stats = (
+                list: number[]
+            ): { n: number; p50: number; p95: number; max: number } => {
                 if (list.length === 0) {
                     return { n: 0, p50: -1, p95: -1, max: -1 };
                 }
                 const sorted = [...list].sort((a, b) => a - b);
                 const at = (r: number): number =>
                     sorted[Math.min(sorted.length - 1, Math.floor(r * sorted.length))];
-                return { n: sorted.length, p50: at(0.5), p95: at(0.95), max: sorted[sorted.length - 1] };
+                return {
+                    n: sorted.length,
+                    p50: at(0.5),
+                    p95: at(0.95),
+                    max: sorted[sorted.length - 1]
+                };
             };
             const dts: number[] = [];
             for (let f = 1; f < frames.length; f++) {
@@ -1291,7 +1340,9 @@ async function main(): Promise<void> {
                     sunElev: sunDir.dot(camPos.clone().normalize()),
                     boxNdc: (() => {
                         // Vector3.applyMatrix4 已做透视除法（返回 NDC），不存在 .w
-                        const c = new Vector3().setFromMatrixPosition(boxes.red.matrixWorld).applyMatrix4(vp);
+                        const c = new Vector3()
+                            .setFromMatrixPosition(boxes.red.matrixWorld)
+                            .applyMatrix4(vp);
                         return [c.x, c.y];
                     })(),
                     tree0: treeCenters.length > 0 ? treeCenters[0].toArray() : null,
@@ -1399,7 +1450,7 @@ async function main(): Promise<void> {
     }
 
     const status = createStatusOverlay();
-    const nanite = (mapView as unknown as {
+    const nanite = mapView as unknown as {
         m_naniteSystem?: {
             errorTargetPx: number;
             rasterizer: "hardware" | "software";
@@ -1423,8 +1474,8 @@ async function main(): Promise<void> {
                 };
                 m_viewport?: { x: number; y: number };
             };
-        }
-    });
+        };
+    };
     let errorTargetPx = themenanite ? 5 : ERROR_TARGET_FROM_URL;
     // 只在系统首次可用与按键变化时应用——不每帧强刷（否则外部/自动化设值会被覆盖）
     let errorTargetApplied = false;
@@ -1436,9 +1487,12 @@ async function main(): Promise<void> {
         errorTargetApplied = true;
         nanite.m_naniteSystem.errorTargetPx = errorTargetPx;
     };
-    window.addEventListener("keydown", (event) => {
+    window.addEventListener("keydown", event => {
         if (event.key === "[" || event.key === "]") {
-            errorTargetPx = Math.min(8, Math.max(0.25, errorTargetPx + (event.key === "]" ? 0.5 : -0.5)));
+            errorTargetPx = Math.min(
+                8,
+                Math.max(0.25, errorTargetPx + (event.key === "]" ? 0.5 : -0.5))
+            );
             errorTargetApplied = false;
             applyErrorTarget();
             event.preventDefault();
@@ -1474,13 +1528,22 @@ async function main(): Promise<void> {
         const sys = nanite.m_naniteSystem;
         const backend = sys?.m_backend;
         const pageErrors = (window as unknown as { __pageErrors: string[] }).__pageErrors;
-        const errorLine = pageErrors.length > 0
-            ? `⚠ errors ${pageErrors.length}（最新: ${pageErrors[pageErrors.length - 1].slice(0, 120)}）`
-            : "errors 0";
+        const errorLine =
+            pageErrors.length > 0
+                ? `⚠ errors ${pageErrors.length}（最新: ${pageErrors[pageErrors.length - 1].slice(
+                      0,
+                      120
+                  )}）`
+                : "errors 0";
         const st = sys?.stats;
-        const memLine = st && st.budget > 0
-            ? `mem ${((st.liveBytes / 1048576) || 0).toFixed(1)}/${(st.budget / 1048576).toFixed(0)}MB${st.overBudget ? " ⚠超限" : ""} · 淘汰 ${st.evictedAssets} 资产 / ${st.evictedPages} 页 · 页 ${st.loadedPages}/${st.totalPages}`
-            : `mem 无预算 · 页 ${st ? st.loadedPages : "?"}/${st ? st.totalPages : "?"}`;
+        const memLine =
+            st && st.budget > 0
+                ? `mem ${(st.liveBytes / 1048576 || 0).toFixed(1)}/${(st.budget / 1048576).toFixed(
+                      0
+                  )}MB${st.overBudget ? " ⚠超限" : ""} · 淘汰 ${st.evictedAssets} 资产 / ${
+                      st.evictedPages
+                  } 页 · 页 ${st.loadedPages}/${st.totalPages}`
+                : `mem 无预算 · 页 ${st ? st.loadedPages : "?"}/${st ? st.totalPages : "?"}`;
         // 多资产：逐资产页数（流式进度对账）
         const perAssetPages = trees
             .map((t, i) => `${treeLabels[i]} ${t.asset.loadedPages}/${t.asset.totalPages}`)
@@ -1489,16 +1552,32 @@ async function main(): Promise<void> {
         const lodStats = backend?.stats;
         const lodMultiplier = lodStats?.mainViewMaxPixelsPerEdgeMultiplier;
         const lodSuffix =
-            lodMultiplier !== undefined && lodMultiplier !== null && Math.abs(lodMultiplier - 1) > 1e-9
-                ? ` ×${lodMultiplier.toFixed(3)} = ${(lodStats?.mainViewErrorTargetPx ?? 0).toFixed(2)}px`
+            lodMultiplier !== undefined &&
+            lodMultiplier !== null &&
+            Math.abs(lodMultiplier - 1) > 1e-9
+                ? ` ×${lodMultiplier.toFixed(3)} = ${(lodStats?.mainViewErrorTargetPx ?? 0).toFixed(
+                      2
+                  )}px`
                 : "";
         status.textContent = [
-            `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(meta.indexCount / 3).toFixed(0)} tris`,
+            `Nanite ${RESOURCE_URL.split("/").pop()}: ${meta.clusters} clusters / ${(
+                meta.indexCount / 3
+            ).toFixed(0)} tris`,
             `pages ${perAssetPages}`,
             `textures ${meta.textures.length} / instances ${group.children.length}`,
             `bounds ${size.x.toFixed(1)} x ${size.y.toFixed(1)} x ${size.z.toFixed(1)} m`,
-            `err ${sys ? sys.errorTargetPx : errorTargetPx}px${lodSuffix} ( [ / ] 调节 ) · mode ${sys ? sys.rasterizer : "?"} · drawn ${backend ? backend.stats.submitted : "?"} instances`,
-            `阴影 LOD bias ${sys ? sys.shadowLodBias : "?"} ( N / M ) · 查找 normalBias ${shadowNormalBias ?? "引擎默认"} ( ; / ' ) · 视图 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.views ?? 0} · 投射实例 ${(backend as { shadowStats?: { views: number; instances: number } } | undefined)?.shadowStats?.instances ?? 0}`,
+            `err ${sys ? sys.errorTargetPx : errorTargetPx}px${lodSuffix} ( [ / ] 调节 ) · mode ${
+                sys ? sys.rasterizer : "?"
+            } · drawn ${backend ? backend.stats.submitted : "?"} instances`,
+            `阴影 LOD bias ${sys ? sys.shadowLodBias : "?"} ( N / M ) · 查找 normalBias ${
+                shadowNormalBias ?? "引擎默认"
+            } ( ; / ' ) · 视图 ${
+                (backend as { shadowStats?: { views: number; instances: number } } | undefined)
+                    ?.shadowStats?.views ?? 0
+            } · 投射实例 ${
+                (backend as { shadowStats?: { views: number; instances: number } } | undefined)
+                    ?.shadowStats?.instances ?? 0
+            }`,
             memLine,
             errorLine
         ].join("\n");
@@ -1553,10 +1632,10 @@ async function main(): Promise<void> {
         abModeParam === "hw"
             ? "hardware"
             : abModeParam === "hybrid" || abModeParam === "pure" || params.get("sw") === "1"
-              ? "software"
-              : "software";
+            ? "software"
+            : "software";
     /** 混合阈值（px）；0 = 纯软件。URL 未指定时首次接触系统后取系统当前值 */
-    let abEdge = abModeParam === "pure" ? 0 : (hwEdge ?? Number.NaN);
+    let abEdge = abModeParam === "pure" ? 0 : hwEdge ?? Number.NaN;
     let abHybridEdge = Number.isFinite(abEdge) && abEdge > 0 ? abEdge : 8;
     let abBlink = params.get("blink") === "1";
     let abDirty = true;
@@ -1565,11 +1644,7 @@ async function main(): Promise<void> {
     const abTag = (mode: AbRasterMode, edge: number): string =>
         mode === "hardware" ? "hardware" : edge > 0 ? `hybrid${edge}px` : "pure-software";
     const abLabel = (mode: AbRasterMode, edge: number): string =>
-        mode === "hardware"
-            ? "硬件"
-            : edge > 0
-              ? `混合（≥${edge}px 走硬件）`
-              : "纯软件";
+        mode === "hardware" ? "硬件" : edge > 0 ? `混合（≥${edge}px 走硬件）` : "纯软件";
     const abSetMode = (mode: AbRasterMode, edge?: number): void => {
         abMode = mode;
         if (edge !== undefined) {
@@ -1631,13 +1706,19 @@ async function main(): Promise<void> {
                 "white-space:pre",
                 "pointer-events:none"
             ].join(";");
-            const rightLabel = abLabel(
-                leftMode === "hardware" ? "software" : "hardware",
-                abEdge
-            );
+            const rightLabel = abLabel(leftMode === "hardware" ? "software" : "hardware", abEdge);
             caption.textContent = `A ${leftLabel}（冻结快照）  │  ${rightLabel}（实时）  ·  V / Esc 退出`;
             root.append(clip, image, bar, caption);
-            const view: AbCompare = { root, clip, image, bar, split: 0.5, dragging: false, url, layout: () => undefined };
+            const view: AbCompare = {
+                root,
+                clip,
+                image,
+                bar,
+                split: 0.5,
+                dragging: false,
+                url,
+                layout: () => undefined
+            };
             view.layout = (): void => {
                 const rect = abCanvas.getBoundingClientRect();
                 root.style.left = `${rect.left}px`;
@@ -1651,7 +1732,10 @@ async function main(): Promise<void> {
             };
             const setSplit = (event: PointerEvent): void => {
                 const rect = abCanvas.getBoundingClientRect();
-                view.split = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                view.split = Math.min(
+                    1,
+                    Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width))
+                );
                 view.layout();
             };
             root.addEventListener("pointerdown", (event: PointerEvent) => {
@@ -1680,7 +1764,7 @@ async function main(): Promise<void> {
         // 右半：切到另一档
         abSetMode(leftMode === "hardware" ? "software" : "hardware");
     };
-    window.addEventListener("keydown", (event) => {
+    window.addEventListener("keydown", event => {
         if (event.metaKey || event.ctrlKey || event.altKey) {
             return;
         }
@@ -1701,8 +1785,16 @@ async function main(): Promise<void> {
             case "Period": {
                 const current = Number.isFinite(abEdge) ? abEdge : 8;
                 const index = abEdgeSteps.findIndex(step => step >= current);
-                const base = index >= 0 && abEdgeSteps[index] === current ? index : index < 0 ? abEdgeSteps.length - 1 : index - 1;
-                const next = Math.min(abEdgeSteps.length - 1, Math.max(0, base + (event.code === "Period" ? 1 : -1)));
+                const base =
+                    index >= 0 && abEdgeSteps[index] === current
+                        ? index
+                        : index < 0
+                        ? abEdgeSteps.length - 1
+                        : index - 1;
+                const next = Math.min(
+                    abEdgeSteps.length - 1,
+                    Math.max(0, base + (event.code === "Period" ? 1 : -1))
+                );
                 abSetMode("software", abEdgeSteps[next]);
                 break;
             }
@@ -1769,8 +1861,7 @@ async function main(): Promise<void> {
         const now = performance.now();
         abFrameMs += (now - abLastFrame - abFrameMs) * 0.1;
         abLastFrame = now;
-        const sys = (mapView as unknown as { m_naniteSystem?: AbNaniteSystem })
-            .m_naniteSystem;
+        const sys = (mapView as unknown as { m_naniteSystem?: AbNaniteSystem }).m_naniteSystem;
         if (abBlink && now >= abNextBlink) {
             abNextBlink = now + abBlinkMs;
             abMode = abMode === "hardware" ? "software" : "hardware";
@@ -1803,10 +1894,12 @@ async function main(): Promise<void> {
                 .then(async buffer => {
                     const slots = new Uint32Array(buffer);
                     abDiagSoftware = slots[3];
-                                    // 硬件段：各割管线分箱元数据里的 HWCount 之和（UE RasterGroupMeta.HWCount）
+                    // 硬件段：各割管线分箱元数据里的 HWCount 之和（UE RasterGroupMeta.HWCount）
                     const pipelines = (
                         sys as unknown as {
-                            m_backend?: { pipelines?: Array<{ binMetaAttr: StorageBufferAttribute }> };
+                            m_backend?: {
+                                pipelines?: Array<{ binMetaAttr: StorageBufferAttribute }>;
+                            };
                         }
                     ).m_backend?.pipelines;
                     let hw = 0;
@@ -1836,7 +1929,9 @@ async function main(): Promise<void> {
                 ? `软光栅 ${abDiagSoftware} tris · 硬件段 ${abDiagHardware} 簇`
                 : "软光栅 — · 硬件路由 —（硬件模式）";
         abPanel.textContent = [
-            `光栅 ${abLabel(abMode, edge)}${abBlink ? " · 闪烁对比" : ""}${abCompare ? " · 分屏对比" : ""}`,
+            `光栅 ${abLabel(abMode, edge)}${abBlink ? " · 闪烁对比" : ""}${
+                abCompare ? " · 分屏对比" : ""
+            }`,
             `帧 ${abFrameMs.toFixed(1)}ms`,
             diagLine,
             `Tab 切换 · 1硬件 2混合 3纯软 · ,.阈值 · B闪烁 · V分屏 · S存图`
@@ -1852,13 +1947,18 @@ async function main(): Promise<void> {
             for (let i = 0; i < 40; i++) {
                 await wait();
                 const asset = tree.asset;
-                const sys = (mapView as unknown as {
-                    m_naniteSystem?: {
-                        m_backend?: {
-                            m_batched?: WeakMap<object, Array<{ segments: { material: unknown }[] }>>;
+                const sys = (
+                    mapView as unknown as {
+                        m_naniteSystem?: {
+                            m_backend?: {
+                                m_batched?: WeakMap<
+                                    object,
+                                    Array<{ segments: { material: unknown }[] }>
+                                >;
+                            };
                         };
-                    };
-                }).m_naniteSystem;
+                    }
+                ).m_naniteSystem;
                 const batched = sys?.m_backend?.m_batched.get(asset);
                 if (!batched) continue;
                 let hit = false;
@@ -1899,11 +1999,13 @@ async function main(): Promise<void> {
             const wait = () => new Promise(r => setTimeout(r, 300));
             for (let i = 0; i < 60; i++) {
                 await wait();
-                const sys = (mapView as unknown as {
-                    m_naniteSystem?: {
-                        m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
-                    };
-                }).m_naniteSystem;
+                const sys = (
+                    mapView as unknown as {
+                        m_naniteSystem?: {
+                            m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
+                        };
+                    }
+                ).m_naniteSystem;
                 const rasters = sys?.m_backend?.m_rasterList;
                 if (!rasters || rasters.length === 0) {
                     continue;
@@ -1938,11 +2040,13 @@ async function main(): Promise<void> {
             const wait = () => new Promise(r => setTimeout(r, 300));
             for (let i = 0; i < 60; i++) {
                 await wait();
-                const sys = (mapView as unknown as {
-                    m_naniteSystem?: {
-                        m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
-                    };
-                }).m_naniteSystem;
+                const sys = (
+                    mapView as unknown as {
+                        m_naniteSystem?: {
+                            m_backend?: { m_rasterList?: Array<{ resolveMeshes: Mesh[] }> };
+                        };
+                    }
+                ).m_naniteSystem;
                 const rasters = sys?.m_backend?.m_rasterList;
                 if (!rasters || rasters.length === 0) {
                     continue;
@@ -2164,7 +2268,9 @@ async function main(): Promise<void> {
         hzbAudit: async (): Promise<unknown> => {
             const { pixelCenterAudit } = await import("./hzb-debug");
             const backend = (
-                mapView as unknown as { m_naniteSystem?: { m_backend?: { pipelines?: readonly unknown[] } } }
+                mapView as unknown as {
+                    m_naniteSystem?: { m_backend?: { pipelines?: readonly unknown[] } };
+                }
             ).m_naniteSystem?.m_backend;
             return pixelCenterAudit(mapView.renderer, (backend?.pipelines ?? []) as never);
         }
@@ -2172,9 +2278,10 @@ async function main(): Promise<void> {
     Object.assign(naniteTest, {
         dumpShadowMaps: async (size = 512): Promise<unknown[]> => {
             const { dumpShadowMaps } = await import("./shadow-debug");
-            return (
-                await dumpShadowMaps(mapView.renderer, mapView.scene, size)
-            ).map(dump => ({ ...dump, band: Array.from(dump.band) }));
+            return (await dumpShadowMaps(mapView.renderer, mapView.scene, size)).map(dump => ({
+                ...dump,
+                band: Array.from(dump.band)
+            }));
         }
     });
 
@@ -2186,25 +2293,29 @@ async function main(): Promise<void> {
             const out = window as unknown as { __naniteTestResults?: unknown };
             out.__naniteTestResults = { done: false };
             const backendOf = () =>
-                (mapView as unknown as { m_naniteSystem?: { m_backend?: { pipelines: readonly unknown[] } } })
-                    .m_naniteSystem?.m_backend;
+                (
+                    mapView as unknown as {
+                        m_naniteSystem?: { m_backend?: { pipelines: readonly unknown[] } };
+                    }
+                ).m_naniteSystem?.m_backend;
             try {
                 const report = await runNaniteUnitTests(
                     () => backendOf()?.pipelines as never,
                     () =>
-                        (
-                            backendOf() as unknown as { rasters?: readonly unknown[] } | undefined
-                        )?.rasters as never,
+                        (backendOf() as unknown as { rasters?: readonly unknown[] } | undefined)
+                            ?.rasters as never,
                     mapView.renderer,
                     // 阴影视图输入（?shadows=1 且实例投射阴影时非空）：UE RenderShadowDepthAtlasNanite 的对账用例
                     () => {
-                        const backend = backendOf() as unknown as {
-                            shadowPipelines?: readonly unknown[];
-                            shadowRasters?: readonly unknown[];
-                            shadowDepthBuffer?: unknown;
-                            shadowSharedCut?: unknown;
-                            lastShadowView?: unknown;
-                        } | undefined;
+                        const backend = backendOf() as unknown as
+                            | {
+                                  shadowPipelines?: readonly unknown[];
+                                  shadowRasters?: readonly unknown[];
+                                  shadowDepthBuffer?: unknown;
+                                  shadowSharedCut?: unknown;
+                                  lastShadowView?: unknown;
+                              }
+                            | undefined;
                         const system = (
                             mapView as unknown as { m_naniteSystem?: { shadowLodBias?: number } }
                         ).m_naniteSystem;
@@ -2215,9 +2326,8 @@ async function main(): Promise<void> {
                             depth: backend.shadowDepthBuffer ?? null,
                             shared: backend.shadowSharedCut,
                             shadowFrames: () =>
-                                (
-                                    backend as unknown as { shadowStats?: { frames: number } }
-                                ).shadowStats?.frames ?? 0,
+                                (backend as unknown as { shadowStats?: { frames: number } })
+                                    .shadowStats?.frames ?? 0,
                             lastView: backend.lastShadowView,
                             errorTargetPx,
                             lodBias: system?.shadowLodBias ?? 1
@@ -2228,11 +2338,23 @@ async function main(): Promise<void> {
                 out.__naniteTestResults = report;
                 for (const r of report.results) {
                     const tag = r.skipped ? "SKIP" : r.passed ? "PASS" : "FAIL";
-                    console[r.skipped || r.passed ? "info" : "error"](`[nanite-test] ${tag} ${r.name}${r.detail ? ` — ${r.detail}` : ""}`);
+                    console[r.skipped || r.passed ? "info" : "error"](
+                        `[nanite-test] ${tag} ${r.name}${r.detail ? ` — ${r.detail}` : ""}`
+                    );
                 }
-                console.info(`[nanite-test] ${report.passed} passed, ${report.failed} failed, ${report.skipped} skipped`);
+                console.info(
+                    `[nanite-test] ${report.passed} passed, ${report.failed} failed, ${report.skipped} skipped`
+                );
             } catch (error) {
-                out.__naniteTestResults = { done: true, passed: 0, failed: 1, skipped: 0, results: [{ name: "suite", passed: false, skipped: false, detail: String(error) }] };
+                out.__naniteTestResults = {
+                    done: true,
+                    passed: 0,
+                    failed: 1,
+                    skipped: 0,
+                    results: [
+                        { name: "suite", passed: false, skipped: false, detail: String(error) }
+                    ]
+                };
                 console.error("[nanite-test] suite crashed", error);
             }
         })();

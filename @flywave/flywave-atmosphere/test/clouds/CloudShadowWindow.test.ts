@@ -24,7 +24,9 @@ function nadirPose() {
     return {
         centreRayHitMetres: 167110,
         // fov 40° vertical, aspect 1.137 (1406×1237): half the diagonal fov.
-        halfDiagonalFovRadians: Math.atan(Math.tan((40 * Math.PI) / 360) * Math.sqrt(1 + 1.137 * 1.137)),
+        halfDiagonalFovRadians: Math.atan(
+            Math.tan((40 * Math.PI) / 360) * Math.sqrt(1 + 1.137 * 1.137)
+        ),
         cloudTopMetres: 2200,
         cloudThicknessMetres: 2000,
         // Sun ~27° above the horizon.
@@ -58,12 +60,10 @@ describe("cloud shadow window far", () => {
     });
 
     it("caps the window so the far ground keeps no shadow rather than mush", () => {
-        expect(
-            cloudShadowWindowFar({ ...nadirPose(), centreRayHitMetres: Infinity })
-        ).to.equal(MAX_FAR);
-        expect(
-            cloudShadowWindowFar({ ...nadirPose(), centreRayHitMetres: 3e6 })
-        ).to.equal(MAX_FAR);
+        expect(cloudShadowWindowFar({ ...nadirPose(), centreRayHitMetres: Infinity })).to.equal(
+            MAX_FAR
+        );
+        expect(cloudShadowWindowFar({ ...nadirPose(), centreRayHitMetres: 3e6 })).to.equal(MAX_FAR);
     });
 
     it("widens the shear margin as the sun drops towards the horizon", () => {

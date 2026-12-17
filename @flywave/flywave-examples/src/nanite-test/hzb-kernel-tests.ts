@@ -63,15 +63,17 @@ async function settleShadow(ctx: NaniteTestContext): Promise<void> {
     // 否则 prepare 时的行表与快照时的相机会错位（实机：表 k=3.44 vs 相机 k=7.46）。
     {
         const signature = (): string => {
-            const lights = (
-                (window as unknown as {
+            const lights = ((
+                window as unknown as {
                     naniteTest?: {
                         mapView?: {
                             m_naniteSystem?: { m_backend?: { m_mergedLights?: unknown } };
                         };
                     };
-                }).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []
-            ) as Array<{ shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } } }>;
+                }
+            ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedLights ?? []) as Array<{
+                shadow: { camera: { projectionMatrix: { elements: ArrayLike<number> } } };
+            }>;
             return lights
                 .map(light => light.shadow.camera.projectionMatrix.elements[5].toFixed(9))
                 .join(",");
@@ -159,15 +161,16 @@ function mainPassDecision(
     cluster: number,
     wpo: NaniteInstanceWpo | null
 ): { occluded: boolean; margin: number; nearW: number; rect: ScreenRectRules | null } {
-    const lod = pipeline.resource.clusterSphere(cluster);
-    const center: [number, number, number] = [lod[0], lod[1], lod[2]];
-    // Bounds.BoxExtent += LocalWPOExtent，只在 bEnableWPO 时（NaniteCullingCommon.ush:486-505、NaniteClusterCulling.usf:459-469）；
-    // 本仓剔除盒 = 簇自身几何球外接立方体（UE 是 Cluster.BoxBounds；LODBounds 只做 LOD 判据）
+    // The box the cull kernels test: UE Cluster.BoxBoundsCenter / BoxBoundsExtent, rebuilt from
+    // the cluster's decoded vertices (the stored sphere is not the cull bound).
+    const box = pipeline.cullBoxFor(cluster);
+    const center: [number, number, number] = [box[0], box[1], box[2]];
+    // Bounds.BoxExtent += LocalWPOExtent，只在 bEnableWPO 时（NaniteCullingCommon.ush:486-505、NaniteClusterCulling.usf:459-469）
     const wpoOn = wpo !== null && wpo.limitDistanceSq >= 0 && wpo.distanceSq < wpo.limitDistanceSq;
     const expand = wpoOn
         ? Math.max(Math.abs(wpo.extent[0]), Math.abs(wpo.extent[1]), Math.abs(wpo.extent[2]))
         : 0;
-    const extent: [number, number, number] = [lod[3] + expand, lod[3] + expand, lod[3] + expand];
+    const extent: [number, number, number] = [box[3] + expand, box[4] + expand, box[5] + expand];
     const uvp = inputs.prevUvpRows.subarray(instanceId * 16, instanceId * 16 + 16);
     const nearClip = inputs.view.nearClip;
     const cull =
@@ -217,7 +220,10 @@ interface MainPassReadback {
     main: Array<{ record: Decoded; hardware: boolean }>;
 }
 
-async function readMainPass(renderer: WebGPURenderer, pipeline: GpuCutPipeline): Promise<MainPassReadback> {
+async function readMainPass(
+    renderer: WebGPURenderer,
+    pipeline: GpuCutPipeline
+): Promise<MainPassReadback> {
     const readback = await pipeline.readbackForTest(renderer as never);
     const counters = new Uint32Array(await renderer.getArrayBufferAsync(pipeline.counterAttribute));
     const candidateWords = new Uint32Array(
@@ -274,7 +280,9 @@ function compareWithCpu(
         row: number
     ): { pyramid: Float32Array; prev: PrevDepth } => {
         const slot = viewSlots?.[inputs.viewId[row] ?? 0];
-        return slot ? { pyramid: pyramid.subarray(slot.offset), prev: slot.prev } : { pyramid, prev };
+        return slot
+            ? { pyramid: pyramid.subarray(slot.offset), prev: slot.prev }
+            : { pyramid, prev };
     };
     for (let p = 0; p < pipelines.length; p++) {
         const inputs = pipelines[p].cullInputsForTest();
@@ -307,7 +315,19 @@ function compareWithCpu(
                     cluster,
                     wpoTable[instanceId] ?? null
                 );
-                return `${what}: instance ${instanceId} (view ${inputs.viewId[instanceId]}, slot prev e10 ${slot?.prev.depthA ?? prev.depthA} e14 ${slot?.prev.depthB ?? prev.depthB} ortho ${slot?.prev.ortho ?? prev.ortho}) cluster ${cluster} was recorded as an occluded candidate but the UE test on CPU keeps it visible (margin ${decision.margin.toFixed(3)} m, with the current view ${current.occluded ? `occluded ${current.margin.toFixed(3)} m` : `visible ${current.margin.toFixed(3)} m`})`;
+                return `${what}: instance ${instanceId} (view ${
+                    inputs.viewId[instanceId]
+                }, slot prev e10 ${slot?.prev.depthA ?? prev.depthA} e14 ${
+                    slot?.prev.depthB ?? prev.depthB
+                } ortho ${
+                    slot?.prev.ortho ?? prev.ortho
+                }) cluster ${cluster} was recorded as an occluded candidate but the UE test on CPU keeps it visible (margin ${decision.margin.toFixed(
+                    3
+                )} m, with the current view ${
+                    current.occluded
+                        ? `occluded ${current.margin.toFixed(3)} m`
+                        : `visible ${current.margin.toFixed(3)} m`
+                })`;
             }
             candidatesChecked++;
         }
@@ -329,8 +349,14 @@ function compareWithCpu(
             }
             if (decision.occluded) {
                 const lod = pipelines[p].resource.clusterSphere(record.clusterIndex);
-                const cur = inputs.uvpRows.subarray(record.instanceId * 16, record.instanceId * 16 + 16);
-                const pre = inputs.prevUvpRows.subarray(record.instanceId * 16, record.instanceId * 16 + 16);
+                const cur = inputs.uvpRows.subarray(
+                    record.instanceId * 16,
+                    record.instanceId * 16 + 16
+                );
+                const pre = inputs.prevUvpRows.subarray(
+                    record.instanceId * 16,
+                    record.instanceId * 16 + 16
+                );
                 let drift = 0;
                 for (let k = 0; k < 16; k++) drift = Math.max(drift, Math.abs(cur[k] - pre[k]));
                 const current = mainPassDecision(
@@ -342,7 +368,21 @@ function compareWithCpu(
                     record.clusterIndex,
                     wpoTable[record.instanceId] ?? null
                 );
-                return `${what}: instance ${record.instanceId} cluster ${record.clusterIndex}${hardware ? " (hardware)" : ""} was emitted by the main pass but the UE test on CPU culls it (margin ${decision.margin.toFixed(3)} m, nearW ${decision.nearW.toFixed(3)}, with the current view ${current.nearW.toFixed(3)}, prev rect level ${decision.rect.level}, texels ${decision.rect.texels.join(",")}, lod r ${lod[3].toFixed(2)}, uvp drift ${drift.toExponential(2)}, main counts ${passes[p].main.length}, candidates ${passes[p].candidates.length}, prev e10 ${prev.depthA} e14 ${prev.depthB})`;
+                return `${what}: instance ${record.instanceId} cluster ${record.clusterIndex}${
+                    hardware ? " (hardware)" : ""
+                } was emitted by the main pass but the UE test on CPU culls it (margin ${decision.margin.toFixed(
+                    3
+                )} m, nearW ${decision.nearW.toFixed(
+                    3
+                )}, with the current view ${current.nearW.toFixed(3)}, prev rect level ${
+                    decision.rect.level
+                }, texels ${decision.rect.texels.join(",")}, lod r ${lod[3].toFixed(
+                    2
+                )}, uvp drift ${drift.toExponential(2)}, main counts ${
+                    passes[p].main.length
+                }, candidates ${passes[p].candidates.length}, prev e10 ${prev.depthA} e14 ${
+                    prev.depthB
+                })`;
             }
             emittedChecked++;
         }
@@ -422,7 +462,7 @@ function nearDistances(
 
 const hzbExactCase: NaniteTestCase = {
     name: "hzbExact: with the previous-frame pyramid forged to a constant distance that splits the scene, every occluded candidate and every main-pass record of the main view matches the UE test recomputed on CPU (BoxCullFrustum with the previous view → GetScreenRect → MipLevelForRect → 4×4 footprint); then again against the real pyramid",
-    run: async (ctx) => {
+    run: async ctx => {
         const shared = ctx.pipelines[0].sharedCut;
         if (!shared.occlusionActive) return SKIPPED; // 页面没有上一帧深度来源：遮挡未启用
         const renderer = ctx.renderer as unknown as WebGPURenderer;
@@ -485,9 +525,10 @@ const scratchU32 = new Uint32Array(scratchBuffer);
 
 const shadowHzbCase: NaniteTestCase = {
     name: "shadowHzb: the shadow view's pyramid equals the CPU reduction of its Nanite depth buffer — level 0 = furthest of each 2×2 pixel block (device depth → view distance), coarser levels = max of 2×2 (UE BuildHZBFurthest of RasterContext.DepthBuffer → PrevAtlasHZB)",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
-        if (!shadow || !shadow.depth || !shadow.lastView || shadow.rasters.length === 0) return SKIPPED;
+        if (!shadow || !shadow.depth || !shadow.lastView || shadow.rasters.length === 0)
+            return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
         const depth = shadow.depth;
         const shared = shadow.shared;
@@ -530,7 +571,11 @@ const shadowHzbCase: NaniteTestCase = {
                             if (py >= height) continue;
                             for (let dx = 0; dx < HZB_BASE_TILE; dx++) {
                                 const px = tx * HZB_BASE_TILE + dx;
-                                if (px < width) farthest = Math.max(farthest, viewDistance(words[py * width + px]));
+                                if (px < width)
+                                    farthest = Math.max(
+                                        farthest,
+                                        viewDistance(words[py * width + px])
+                                    );
                             }
                         }
                     } else {
@@ -540,7 +585,8 @@ const shadowHzbCase: NaniteTestCase = {
                             if (sy >= previousH) continue;
                             for (let dx = 0; dx < 2; dx++) {
                                 const sx = tx * 2 + dx;
-                                if (sx < previousW) farthest = Math.max(farthest, parent[sy * previousW + sx]);
+                                if (sx < previousW)
+                                    farthest = Math.max(farthest, parent[sy * previousW + sx]);
                             }
                         }
                     }
@@ -589,7 +635,9 @@ async function snapshotShadow(ctx: NaniteTestContext): Promise<ShadowSnapshot> {
         )
     ]);
     const readbacks = batch.slice(0, n) as CutReadback[];
-    const counters = (batch.slice(n, 2 * n) as ArrayBuffer[]).map(buffer => new Uint32Array(buffer));
+    const counters = (batch.slice(n, 2 * n) as ArrayBuffer[]).map(
+        buffer => new Uint32Array(buffer)
+    );
     const postBins = batch.slice(2 * n, 3 * n) as Array<
         Awaited<ReturnType<GpuCutPipeline["readbackBinsForTest"]>>
     >;
@@ -616,9 +664,14 @@ async function snapshotShadow(ctx: NaniteTestContext): Promise<ShadowSnapshot> {
 
 const shadowOcclusionCase: NaniteTestCase = {
     name: "shadowOcclusion: the shadow view runs UE two-pass occlusion — with the previous atlas HZB forged to occlude everything and the frame-mid HZB to occlude nothing, the main pass records the frustum-visible nodes as occluded candidates and the post pass recovers exactly the occlusion-free shadow cut, all of it binned into the post-pass raster groups",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
-        if (!shadow || !shadow.depth || shadow.rasters.length === 0 || shadow.pipelines.length === 0) {
+        if (
+            !shadow ||
+            !shadow.depth ||
+            shadow.rasters.length === 0 ||
+            shadow.pipelines.length === 0
+        ) {
             return SKIPPED;
         }
         if (!shadow.shared.occlusionActive) {
@@ -629,7 +682,8 @@ const shadowOcclusionCase: NaniteTestCase = {
         await settleShadow(ctx);
         const reference = await snapshotShadow(ctx);
         const referenceTotal = reference.sets.reduce((sum, set) => sum + set.size, 0);
-        if (referenceTotal === 0) return "the occlusion-free shadow cut is empty — nothing to recover";
+        if (referenceTotal === 0)
+            return "the occlusion-free shadow cut is empty — nothing to recover";
         // ---- 上一帧处处遮挡 + 帧中处处不遮挡：主遍零发射、记候选 → 后遍找回全部 ----
         setNaniteDebugFlags({ forgeInPlace: { prev: 0, post: 1e9 } });
         await settleShadow(ctx);
@@ -668,19 +722,34 @@ const shadowOcclusionCase: NaniteTestCase = {
                         candByView[v] = (candByView[v] ?? 0) + 1;
                     }
                     const ps = new Uint32Array(
-                        await (ctx.renderer as never as { getArrayBufferAsync(a: unknown): Promise<ArrayBuffer> })
-                            .getArrayBufferAsync(shadow.pipelines[i].postStartsAttr)
+                        await (
+                            ctx.renderer as never as {
+                                getArrayBufferAsync(a: unknown): Promise<ArrayBuffer>;
+                            }
+                        ).getArrayBufferAsync(shadow.pipelines[i].postStartsAttr)
                     );
                     postStartsDump = Array.from(ps.slice(0, 8)).join(",");
                 } catch {
                     postStartsDump = "unavailable";
                 }
-                return `shadow pipeline ${i}: after the post pass ${recovered.sets[i].size} records vs the occlusion-free reference ${reference.sets[i].size} (multisets differ; recovered[${byView(recovered.sets[i])}] reference[${byView(reference.sets[i])}] candidates[${candByView}] postStarts[${postStartsDump}])`;
+                return `shadow pipeline ${i}: after the post pass ${
+                    recovered.sets[i].size
+                } records vs the occlusion-free reference ${
+                    reference.sets[i].size
+                } (multisets differ; recovered[${byView(recovered.sets[i])}] reference[${byView(
+                    reference.sets[i]
+                )}] candidates[${candByView}] postStarts[${postStartsDump}])`;
             }
         }
         const recoveredTotal = recovered.sets.reduce((sum, set) => sum + set.size, 0);
         if (recovered.postBinned + recovered.mainTotal !== recoveredTotal) {
-            return `${recoveredTotal - recovered.mainTotal} records were emitted by the shadow post pass but ${recovered.postBinned} were binned into the post-pass raster groups (main pass emitted ${recovered.mainTotal})`;
+            return `${
+                recoveredTotal - recovered.mainTotal
+            } records were emitted by the shadow post pass but ${
+                recovered.postBinned
+            } were binned into the post-pass raster groups (main pass emitted ${
+                recovered.mainTotal
+            })`;
         }
         if (pixelWrites === 0) {
             return "the shadow post pass recovered and binned the cut but the post-pass rasterizer wrote no pixels";
@@ -691,9 +760,14 @@ const shadowOcclusionCase: NaniteTestCase = {
 
 const shadowHzbExactCase: NaniteTestCase = {
     name: "shadowHzbExact: every occluded candidate and every main-pass record of the shadow view matches the UE test recomputed on CPU with the previous view = the ortho cascade camera — once against the real previous atlas HZB, once against a forged constant pyramid that splits the casters",
-    run: async (ctx) => {
+    run: async ctx => {
         const shadow = ctx.shadow;
-        if (!shadow || !shadow.depth || shadow.rasters.length === 0 || shadow.pipelines.length === 0) {
+        if (
+            !shadow ||
+            !shadow.depth ||
+            shadow.rasters.length === 0 ||
+            shadow.pipelines.length === 0
+        ) {
             return SKIPPED;
         }
         if (!shadow.shared.occlusionActive) return SKIPPED;
@@ -706,15 +780,13 @@ const shadowHzbExactCase: NaniteTestCase = {
             ortho: shared.uOrthoDepth.value > 0.5
         };
         // 多视图：行读各自级联的槽（合并缓冲里的基址 + 建成时的深度约定）；单视图 = 激活槽一份
-        const mergedSlots = (
-            (
-                window as unknown as {
-                    naniteTest?: {
-                        mapView?: { m_naniteSystem?: { m_backend?: { m_mergedSlots?: number[] } } };
-                    };
-                }
-            ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedSlots ?? null
-        ) as number[] | null;
+        const mergedSlots = ((
+            window as unknown as {
+                naniteTest?: {
+                    mapView?: { m_naniteSystem?: { m_backend?: { m_mergedSlots?: number[] } } };
+                };
+            }
+        ).naniteTest?.mapView?.m_naniteSystem?.m_backend?.m_mergedSlots ?? null) as number[] | null;
         const viewSlots =
             mergedSlots && mergedSlots.length > 0
                 ? mergedSlots.map(slot => {
@@ -736,7 +808,9 @@ const shadowHzbExactCase: NaniteTestCase = {
             ]);
             // 多视图回读整个合并缓冲（compareWithCpu 按行的视图选槽基址）；单视图切激活槽
             return [
-                viewSlots ? new Float32Array(tableBuffer) : new Float32Array(tableBuffer).slice(shared.slotOffset),
+                viewSlots
+                    ? new Float32Array(tableBuffer)
+                    : new Float32Array(tableBuffer).slice(shared.slotOffset),
                 passes
             ];
         };
@@ -775,7 +849,8 @@ const shadowHzbExactCase: NaniteTestCase = {
                     );
                 }
             });
-            if (distances.length < 50) return "the shadow view has too few casters for a meaningful check";
+            if (distances.length < 50)
+                return "the shadow view has too few casters for a meaningful check";
             distances.sort((a, b) => a - b);
             // 金字塔单元是 f32：伪造值先舍到 f32，回读才能逐格相等
             const D = Math.fround(distances[Math.floor(distances.length * 0.6)]);
@@ -798,7 +873,8 @@ const shadowHzbExactCase: NaniteTestCase = {
                 }
             }
             const candidates = forgedPasses.reduce((sum, pass) => sum + pass.candidates.length, 0);
-            if (candidates === 0) return `no shadow occluded candidate with every pyramid cell = ${D} m`;
+            if (candidates === 0)
+                return `no shadow occluded candidate with every pyramid cell = ${D} m`;
             return compareWithCpu(
                 `shadow view, cells = ${D.toFixed(2)} m, ${candidates} candidates`,
                 shadow.pipelines,
@@ -816,7 +892,7 @@ const shadowHzbExactCase: NaniteTestCase = {
 
 const hzbPrevViewCase: NaniteTestCase = {
     name: "hzbPrevView: after the camera moves, the main-pass occlusion test projects every bounds with the PREVIOUS view (PrevLocalToTranslatedWorld × PrevTranslatedWorldToClip), not the current one — decisions match the CPU test on the previous view and differ from the current view where the two disagree",
-    run: async (ctx) => {
+    run: async ctx => {
         const shared = ctx.pipelines[0].sharedCut;
         if (!shared.occlusionActive) return SKIPPED;
         const renderer = ctx.renderer as unknown as WebGPURenderer;
@@ -828,17 +904,18 @@ const hzbPrevViewCase: NaniteTestCase = {
         };
         // 基准机位是用户亲定的：只改朝向（绕相机自身 X 轴俯仰 1.5°），位置不动，结束后按原矩阵恢复
         const saved = camera.matrix.clone();
-        const pitched = saved.clone().multiply(
-            new Matrix4().makeRotationX((1.5 * Math.PI) / 180)
-        );
+        const pitched = saved.clone().multiply(new Matrix4().makeRotationX((1.5 * Math.PI) / 180));
         setNaniteDebugFlags({ skipHzb: true });
         let mismatch: string | null = null;
         try {
             // ---- 金字塔处处极远时读全部主遍记录，取盒最近点距离的 55% 分位做 D（透视 / 正交机位都适用）----
             await forgeMainPyramid(renderer, shared, ctx.pipelines, 1e9);
-            const open = await Promise.all(ctx.pipelines.map(pipeline => readMainPass(renderer, pipeline)));
+            const open = await Promise.all(
+                ctx.pipelines.map(pipeline => readMainPass(renderer, pipeline))
+            );
             const distances = nearDistances(ctx.pipelines, open, new Float32Array(0), prev, true);
-            if (distances.length < 50) return "too few main-pass records to choose a forged distance";
+            if (distances.length < 50)
+                return "too few main-pass records to choose a forged distance";
             const D = Math.fround(distances[Math.floor(distances.length * 0.55)]);
             const pyramid = await forgeMainPyramid(renderer, shared, ctx.pipelines, D);
             // ---- 机位改变后的第一次割重跑：上一帧视图 = 改变前的机位 ----
@@ -847,8 +924,16 @@ const hzbPrevViewCase: NaniteTestCase = {
             camera.matrix.decompose(camera.position, camera.quaternion, camera.scale);
             camera.updateMatrixWorld(true);
             await waitFrames(3);
-            const passes = await Promise.all(ctx.pipelines.map(pipeline => readMainPass(renderer, pipeline)));
-            mismatch = compareWithCpu(`after a 1.5° pitch, cells = ${D} m`, ctx.pipelines, passes, pyramid, prev);
+            const passes = await Promise.all(
+                ctx.pipelines.map(pipeline => readMainPass(renderer, pipeline))
+            );
+            mismatch = compareWithCpu(
+                `after a 1.5° pitch, cells = ${D} m`,
+                ctx.pipelines,
+                passes,
+                pyramid,
+                prev
+            );
             // ---- 这一对账必须能区分"上一帧视图"与"当前视图"：两种投影下判定不同的记录数 > 0 ----
             let differ = 0;
             for (let p = 0; p < ctx.pipelines.length && !mismatch; p++) {
@@ -859,7 +944,8 @@ const hzbPrevViewCase: NaniteTestCase = {
                     drift = Math.max(drift, Math.abs(inputs.prevUvpRows[k] - inputs.uvpRows[k]));
                 }
                 if (drift === 0) {
-                    mismatch = "the camera move did not reach the cull inputs (previous and current view are identical)";
+                    mismatch =
+                        "the camera move did not reach the cull inputs (previous and current view are identical)";
                     break;
                 }
                 const now = { ...inputs, prevUvpRows: inputs.uvpRows };
@@ -889,14 +975,16 @@ const hzbPrevViewCase: NaniteTestCase = {
                     }
                 };
                 for (const { record } of passes[p].main) {
-                    if (record.instanceId < inputs.count) count(record.instanceId, record.clusterIndex);
+                    if (record.instanceId < inputs.count)
+                        count(record.instanceId, record.clusterIndex);
                 }
                 for (const { instanceId, cluster } of passes[p].candidates) {
                     if (instanceId < inputs.count) count(instanceId, cluster);
                 }
             }
             if (!mismatch && differ === 0) {
-                mismatch = "no record decides differently under the previous and the current view — the check cannot tell them apart";
+                mismatch =
+                    "no record decides differently under the previous and the current view — the check cannot tell them apart";
             }
         } finally {
             camera.matrixAutoUpdate = true;

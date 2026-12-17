@@ -68,7 +68,12 @@ export function buildTheme(): Theme {
     return {
         extends: "resources/tilezen_base_globe.json",
         // Light sky so the theme-only scene reads as a bright stage.
-        sky: { type: "gradient", topColor: "#9EC5E6", bottomColor: "#E9EDF2", groundColor: "#C8CEC8" },
+        sky: {
+            type: "gradient",
+            topColor: "#9EC5E6",
+            bottomColor: "#E9EDF2",
+            groundColor: "#C8CEC8"
+        },
         clearColor: "#DDE3EA",
         styles: {
             track: [

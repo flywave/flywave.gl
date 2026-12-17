@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Scaffolding ported from @pmndrs/upscaler v0.6.0 examples (MIT, (c) Dennis Smolek / Poimandres). Upstream: examples/shared/boot.ts — https://github.com/pmndrs/upscaler */
-import * as THREE from 'three/webgpu';
+import * as THREE from "three/webgpu";
 
 /**
  * Shared WebGPU bootstrap for the examples. Guards for WebGPU support, creates
@@ -18,7 +18,7 @@ import * as THREE from 'three/webgpu';
  * @returns The initialized renderer and the capped device-pixel-ratio used
  */
 export async function bootRenderer(
-    options: { parent?: HTMLElement; alpha?: boolean; trackTimestamp?: boolean } = {},
+    options: { parent?: HTMLElement; alpha?: boolean; trackTimestamp?: boolean } = {}
 ): Promise<{
     renderer: THREE.WebGPURenderer;
     dpr: number;
@@ -27,10 +27,10 @@ export async function bootRenderer(
     // flywave-mapview NaniteCapabilities for the same structural approach).
     if ((navigator as unknown as { gpu?: unknown }).gpu == null) {
         showFatal(
-            'WebGPU is not available in this browser. These FSR3 examples are ' +
-                'WebGPU-only — try Chrome/Edge 113+, or enable the flag in Safari/Firefox.',
+            "WebGPU is not available in this browser. These FSR3 examples are " +
+                "WebGPU-only — try Chrome/Edge 113+, or enable the flag in Safari/Firefox."
         );
-        throw new Error('WebGPU unavailable');
+        throw new Error("WebGPU unavailable");
     }
 
     // Cap DPR — an upscaler demo is about controlling pixel counts, not chasing
@@ -43,7 +43,7 @@ export async function bootRenderer(
     const renderer = new THREE.WebGPURenderer({
         antialias: false,
         alpha: options.alpha,
-        trackTimestamp: options.trackTimestamp,
+        trackTimestamp: options.trackTimestamp
     });
     renderer.setPixelRatio(dpr);
     renderer.setSize(window.innerWidth, window.innerHeight);
@@ -55,8 +55,8 @@ export async function bootRenderer(
     await renderer.init();
     const backend = renderer.backend as { isWebGPUBackend?: boolean };
     if (backend.isWebGPUBackend !== true) {
-        showFatal('three fell back to the WebGL backend — these examples need real WebGPU.');
-        throw new Error('WebGL fallback active');
+        showFatal("three fell back to the WebGL backend — these examples need real WebGPU.");
+        throw new Error("WebGL fallback active");
     }
 
     return { renderer, dpr };
@@ -66,20 +66,20 @@ export async function bootRenderer(
 export function displaySize(dpr: number): { width: number; height: number } {
     return {
         width: Math.floor(window.innerWidth * dpr),
-        height: Math.floor(window.innerHeight * dpr),
+        height: Math.floor(window.innerHeight * dpr)
     };
 }
 
 /** Renders a full-screen fatal-error message (used by the WebGPU guards). */
 export function showFatal(message: string): void {
-    let el = document.getElementById('fatal');
+    let el = document.getElementById("fatal");
     if (!el) {
-        el = document.createElement('div');
-        el.id = 'fatal';
+        el = document.createElement("div");
+        el.id = "fatal";
         document.body.appendChild(el);
     }
     el.style.cssText =
-        'position:fixed;inset:0;display:grid;place-items:center;color:#fda4af;' +
-        'font:14px/1.5 ui-monospace,Menlo,monospace;text-align:center;padding:24px;z-index:50;';
+        "position:fixed;inset:0;display:grid;place-items:center;color:#fda4af;" +
+        "font:14px/1.5 ui-monospace,Menlo,monospace;text-align:center;padding:24px;z-index:50;";
     el.textContent = message;
 }

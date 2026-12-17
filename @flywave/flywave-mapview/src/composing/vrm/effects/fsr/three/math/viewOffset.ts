@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import type { OrthographicCamera, PerspectiveCamera } from 'three';
+import type { OrthographicCamera, PerspectiveCamera } from "three";
 
 /** A camera whose projection honours `setViewOffset` (perspective or orthographic). */
 export type ViewOffsetCamera = PerspectiveCamera | OrthographicCamera;
@@ -56,7 +56,7 @@ export function applyJitterViewOffset(
     jitterX: number,
     jitterY: number,
     renderWidth: number,
-    renderHeight: number,
+    renderHeight: number
 ): ViewOffsetSnapshot {
     const app = camera.view as CameraView | null;
     const snapshot: ViewOffsetSnapshot = { camera, view: app ? { ...app } : null };
@@ -72,7 +72,7 @@ export function applyJitterViewOffset(
             offsetX: 0,
             offsetY: 0,
             width: 1,
-            height: 1,
+            height: 1
         };
         view.enabled = true;
         view.fullWidth = renderWidth;

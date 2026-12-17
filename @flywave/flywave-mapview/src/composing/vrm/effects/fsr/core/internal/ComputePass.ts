@@ -60,22 +60,36 @@ export interface ExplicitPipelineOptions {
 }
 
 function compile(
-    device: GPUDevice, label: string, code: string,
-    options: ComputePassOptions & Partial<ExplicitPipelineOptions>,
+    device: GPUDevice,
+    label: string,
+    code: string,
+    options: ComputePassOptions & Partial<ExplicitPipelineOptions>
 ): Promise<GPUComputePipeline> {
     const cache = deviceCache(device);
-    if (cache.lost) return Promise.reject(new Error('@pmndrs/upscaler: GPU device lost.'));
-    const entryPoint = options.entryPoint ?? 'main';
-    const layout = options.layout ?? 'auto';
-    const constants = Object.fromEntries(Object.entries(options.constants ?? {}).sort(([a], [b]) => a.localeCompare(b)));
-    const key = JSON.stringify([code, entryPoint, options.layoutKey ?? 'auto', Object.entries(constants).map(
-        ([name, value]) => [name, typeof value, Object.is(value, -0) ? '-0' : String(value)],
-    )]);
+    if (cache.lost) return Promise.reject(new Error("@pmndrs/upscaler: GPU device lost."));
+    const entryPoint = options.entryPoint ?? "main";
+    const layout = options.layout ?? "auto";
+    const constants = Object.fromEntries(
+        Object.entries(options.constants ?? {}).sort(([a], [b]) => a.localeCompare(b))
+    );
+    const key = JSON.stringify([
+        code,
+        entryPoint,
+        options.layoutKey ?? "auto",
+        Object.entries(constants).map(([name, value]) => [
+            name,
+            typeof value,
+            Object.is(value, -0) ? "-0" : String(value)
+        ])
+    ]);
     const existing = cache.pipelines.get(key);
     if (existing) return existing;
     const pipeline = new Promise<GPUComputePipeline>((resolve, reject) => {
         const start = (): void => {
-            if (cache.lost) { reject(new Error('@pmndrs/upscaler: GPU device lost.')); return; }
+            if (cache.lost) {
+                reject(new Error("@pmndrs/upscaler: GPU device lost."));
+                return;
+            }
             cache.active++;
             void (async () => {
                 try {
@@ -85,13 +99,15 @@ function compile(
                         cache.modules.set(code, module);
                     }
                     const result = await device.createComputePipelineAsync({
-                        label: `upscale-${label}`, layout,
-                        compute: { module, entryPoint, constants },
+                        label: `upscale-${label}`,
+                        layout,
+                        compute: { module, entryPoint, constants }
                     });
-                    if (cache.lost) throw new Error('@pmndrs/upscaler: GPU device lost.');
+                    if (cache.lost) throw new Error("@pmndrs/upscaler: GPU device lost.");
                     resolve(result);
-                } catch (error) { reject(error); }
-                finally {
+                } catch (error) {
+                    reject(error);
+                } finally {
                     cache.active--;
                     if (!cache.lost) cache.queue.shift()?.();
                 }
@@ -119,7 +135,10 @@ function compile(
  * @returns The compiled pipeline; rejects on a compile or validation failure
  */
 export function compileComputePipeline(
-    device: GPUDevice, label: string, code: string, options: ExplicitPipelineOptions,
+    device: GPUDevice,
+    label: string,
+    code: string,
+    options: ExplicitPipelineOptions
 ): Promise<GPUComputePipeline> {
     return compile(device, label, code, options);
 }
@@ -133,21 +152,37 @@ export class ComputePass {
 
     private readonly _device: GPUDevice;
 
-    static async create(device: GPUDevice, label: string, code: string, options: ComputePassOptions = {}): Promise<ComputePass> {
+    static async create(
+        device: GPUDevice,
+        label: string,
+        code: string,
+        options: ComputePassOptions = {}
+    ): Promise<ComputePass> {
         const snapshot = {
-            ...options, constants: { ...options.constants },
-            assembledChunks: [...(options.assembledChunks ?? [])],
+            ...options,
+            constants: { ...options.constants },
+            assembledChunks: [...(options.assembledChunks ?? [])]
         };
-        return new ComputePass(device, label, await compile(device, label, code, snapshot), snapshot);
+        return new ComputePass(
+            device,
+            label,
+            await compile(device, label, code, snapshot),
+            snapshot
+        );
     }
 
-    private constructor(device: GPUDevice, label: string, pipeline: GPUComputePipeline, options: ComputePassOptions = {}) {
+    private constructor(
+        device: GPUDevice,
+        label: string,
+        pipeline: GPUComputePipeline,
+        options: ComputePassOptions = {}
+    ) {
         this._device = device;
         this.label = label;
         this.metadata = Object.freeze({
             shaderKey: options.shaderKey ?? `baseline:${label}`,
             constants: Object.freeze({ ...options.constants }),
-            assembledChunks: Object.freeze([...(options.assembledChunks ?? [])]),
+            assembledChunks: Object.freeze([...(options.assembledChunks ?? [])])
         });
         this.pipeline = pipeline;
     }
@@ -161,7 +196,7 @@ export class ComputePass {
         return this._device.createBindGroup({
             label: `upscale-${this.label}`,
             layout: this.pipeline.getBindGroupLayout(0),
-            entries: entries.map((resource, binding) => ({ binding, resource })),
+            entries: entries.map((resource, binding) => ({ binding, resource }))
         });
     }
 
@@ -176,7 +211,7 @@ export class ComputePass {
         encoder: GPUComputePassEncoder,
         bindGroup: GPUBindGroup,
         width: number,
-        height: number,
+        height: number
     ): void {
         const wg = ComputePass.WORKGROUP_SIZE;
         encoder.setPipeline(this.pipeline);

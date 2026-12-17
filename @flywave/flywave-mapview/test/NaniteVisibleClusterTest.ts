@@ -63,14 +63,34 @@ describe("NaniteVisibleCluster", () => {
     describe("packVisibleClusterWords vs UE WriteBits", () => {
         it("is bit-identical on hand-computed vectors", () => {
             // flags = TEST_LOD, view 0, instance 0, cluster 0 → dword0 = 1, dword1 = 0
-            assert.deepEqual(packVisibleCluster({ flags: 1, viewId: 0, instanceId: 0, clusterIndex: 0 }), [1, 0]);
-            assert.deepEqual(packVisibleClusterWords({ flags: 1, viewId: 0, instanceId: 0, clusterIndex: 0 }), [1, 0]);
+            assert.deepEqual(
+                packVisibleCluster({ flags: 1, viewId: 0, instanceId: 0, clusterIndex: 0 }),
+                [1, 0]
+            );
+            assert.deepEqual(
+                packVisibleClusterWords({ flags: 1, viewId: 0, instanceId: 0, clusterIndex: 0 }),
+                [1, 0]
+            );
             // instance = 1<<15 lands entirely in dword1's low bits
-            assert.deepEqual(packVisibleClusterWords({ flags: 0, viewId: 0, instanceId: 1 << 15, clusterIndex: 0 }), [0, 1]);
+            assert.deepEqual(
+                packVisibleClusterWords({
+                    flags: 0,
+                    viewId: 0,
+                    instanceId: 1 << 15,
+                    clusterIndex: 0
+                }),
+                [0, 1]
+            );
             // cluster = 1 sits at bit 9 of dword1
-            assert.deepEqual(packVisibleClusterWords({ flags: 0, viewId: 0, instanceId: 0, clusterIndex: 1 }), [0, 1 << 9]);
+            assert.deepEqual(
+                packVisibleClusterWords({ flags: 0, viewId: 0, instanceId: 0, clusterIndex: 1 }),
+                [0, 1 << 9]
+            );
             // view = 1 sits at bit 5 of dword0
-            assert.deepEqual(packVisibleClusterWords({ flags: 0, viewId: 1, instanceId: 0, clusterIndex: 0 }), [1 << 5, 0]);
+            assert.deepEqual(
+                packVisibleClusterWords({ flags: 0, viewId: 1, instanceId: 0, clusterIndex: 0 }),
+                [1 << 5, 0]
+            );
         });
 
         it("is bit-identical on field boundaries", () => {
@@ -83,7 +103,10 @@ describe("NaniteVisibleCluster", () => {
                     for (const i of instances) {
                         for (const c of clusters) {
                             const record = { flags: f, viewId: v, instanceId: i, clusterIndex: c };
-                            assert.deepEqual(packVisibleClusterWords(record), packVisibleCluster(record));
+                            assert.deepEqual(
+                                packVisibleClusterWords(record),
+                                packVisibleCluster(record)
+                            );
                         }
                     }
                 }
@@ -95,7 +118,9 @@ describe("NaniteVisibleCluster", () => {
             for (let k = 0; k < 100000; k++) {
                 const record = {
                     flags: Math.floor(rnd() * 32),
-                    viewId: Math.floor(rnd() * (1 << NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS)),
+                    viewId: Math.floor(
+                        rnd() * (1 << NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS)
+                    ),
                     instanceId: Math.floor(rnd() * (1 << NANITE_MAX_INSTANCES_BITS)),
                     clusterIndex: Math.floor(rnd() * (1 << NANITE_POOL_CLUSTER_REF_BITS))
                 };
@@ -136,17 +161,50 @@ describe("NaniteVisibleCluster", () => {
 
     describe("range checks", () => {
         it("rejects fields wider than UE allots", () => {
-            assert.throws(() => packVisibleClusterWords({ flags: 32, viewId: 0, instanceId: 0, clusterIndex: 0 }), RangeError);
-            assert.throws(() => packVisibleClusterWords({ flags: 0, viewId: 4096, instanceId: 0, clusterIndex: 0 }), RangeError);
             assert.throws(
-                () => packVisibleClusterWords({ flags: 0, viewId: 0, instanceId: 1 << 24, clusterIndex: 0 }),
+                () =>
+                    packVisibleClusterWords({
+                        flags: 32,
+                        viewId: 0,
+                        instanceId: 0,
+                        clusterIndex: 0
+                    }),
                 RangeError
             );
             assert.throws(
-                () => packVisibleClusterWords({ flags: 0, viewId: 0, instanceId: 0, clusterIndex: 1 << 23 }),
+                () =>
+                    packVisibleClusterWords({
+                        flags: 0,
+                        viewId: 4096,
+                        instanceId: 0,
+                        clusterIndex: 0
+                    }),
                 RangeError
             );
-            assert.throws(() => packVisibleCluster({ flags: -1, viewId: 0, instanceId: 0, clusterIndex: 0 }), RangeError);
+            assert.throws(
+                () =>
+                    packVisibleClusterWords({
+                        flags: 0,
+                        viewId: 0,
+                        instanceId: 1 << 24,
+                        clusterIndex: 0
+                    }),
+                RangeError
+            );
+            assert.throws(
+                () =>
+                    packVisibleClusterWords({
+                        flags: 0,
+                        viewId: 0,
+                        instanceId: 0,
+                        clusterIndex: 1 << 23
+                    }),
+                RangeError
+            );
+            assert.throws(
+                () => packVisibleCluster({ flags: -1, viewId: 0, instanceId: 0, clusterIndex: 0 }),
+                RangeError
+            );
         });
     });
 
@@ -157,7 +215,10 @@ describe("NaniteVisibleCluster", () => {
             assert.equal(packVisPixelX(0x1ffff, 0xff), ((0x1ffff + 1) << 8) | 0xff);
             for (let visible = 0; visible < 300; visible++) {
                 for (let tri = 0; tri < 128; tri++) {
-                    assert.deepEqual(unpackVisPixelX(packVisPixelX(visible, tri)), { visibleClusterIndex: visible, triIndex: tri });
+                    assert.deepEqual(unpackVisPixelX(packVisPixelX(visible, tri)), {
+                        visibleClusterIndex: visible,
+                        triIndex: tri
+                    });
                 }
             }
         });

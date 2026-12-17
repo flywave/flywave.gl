@@ -380,8 +380,7 @@ class BloomNode extends TempNode {
         // textures at half resolution, which the next pass then sampled
         // bilinearly; returning the weighted sum instead is equivalent for
         // constant weights and linear filtering, and removes that pass.
-        const lerpBloomFactor = factor =>
-            mix(factor, float(1.2).sub(factor), this.radius);
+        const lerpBloomFactor = factor => mix(factor, float(1.2).sub(factor), this.radius);
 
         const color0 = lerpBloomFactor(float(1.0)).mul(this._textureNodeBlur0);
         const color1 = lerpBloomFactor(float(0.8)).mul(this._textureNodeBlur1);
@@ -389,12 +388,7 @@ class BloomNode extends TempNode {
         const color3 = lerpBloomFactor(float(0.4)).mul(this._textureNodeBlur3);
         const color4 = lerpBloomFactor(float(0.2)).mul(this._textureNodeBlur4);
 
-        return color0
-            .add(color1)
-            .add(color2)
-            .add(color3)
-            .add(color4)
-            .mul(this.strength);
+        return color0.add(color1).add(color2).add(color3).add(color4).mul(this.strength);
     }
 
     /**
@@ -478,7 +472,6 @@ class BloomNode extends TempNode {
 
         return separableBlurMaterial;
     }
-
 }
 
 /**

@@ -191,12 +191,7 @@ export async function runProbeC(
     let records = new Uint32Array(0);
     try {
         records = new Uint32Array(
-            await renderer.getArrayBufferAsync(
-                recordAttribute,
-                null,
-                0,
-                THREADS * RECORD_SLOTS * 4
-            )
+            await renderer.getArrayBufferAsync(recordAttribute, null, 0, THREADS * RECORD_SLOTS * 4)
         );
     } catch (error) {
         tracker.push(`subgroup record readback: ${(error as Error)?.message ?? String(error)}`);
@@ -234,7 +229,9 @@ export async function runProbeC(
             if (records[o + 15] !== size - 1) failures.push(`local=${i} subgroupMax`);
             if (records[o + 16] !== expectedXor) failures.push(`local=${i} subgroupXor`);
             if (records[o + 17] !== 1) failures.push(`local=${i} subgroupMul`);
-            if (popcount([records[o + 3], records[o + 4], records[o + 5], records[o + 6]]) !== size) {
+            if (
+                popcount([records[o + 3], records[o + 4], records[o + 5], records[o + 6]]) !== size
+            ) {
                 failures.push(`local=${i} ballot popcount`);
             }
             const subgroupId = Math.floor(i / size);
@@ -310,9 +307,7 @@ export async function runProbeC(
             .add(countOneBits(ballotZero.z))
             .add(countOneBits(ballotZero.w));
         const xorLane = subgroupXor(lane);
-        const xorOk = xorLane
-            .equal(uint(0))
-            .or(size.bitAnd(uint(3)).notEqual(uint(0)));
+        const xorOk = xorLane.equal(uint(0)).or(size.bitAnd(uint(3)).notEqual(uint(0)));
         const allFalse = subgroupAll(uint(0).equal(uint(1)));
         const anyFalse = subgroupAny(uint(0).equal(uint(1)));
         const bitOf = (condition: any, shift: number) =>
@@ -352,7 +347,9 @@ export async function runProbeC(
             uint(0x00010000)
         );
         const clzValue = uint(31).sub(countLeadingZeros(clzProbe));
-        bits = bits.bitOr(bitOf(clzValue.equal(select(clzProbe.equal(uint(0)), uint(0xffffffff), uint(16))), 26));
+        bits = bits.bitOr(
+            bitOf(clzValue.equal(select(clzProbe.equal(uint(0)), uint(0xffffffff), uint(16))), 26)
+        );
         return packBitsToBytes(bits);
     })();
     const fragSetup = makeFullscreenSetup(fragMaterial);

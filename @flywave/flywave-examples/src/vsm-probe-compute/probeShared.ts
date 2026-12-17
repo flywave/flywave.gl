@@ -94,7 +94,10 @@ export function median(values: number[]): number {
 export function percentile(values: number[], fraction: number): number {
     if (values.length === 0) return NaN;
     const sorted = [...values].sort((a, b) => a - b);
-    const index = Math.min(sorted.length - 1, Math.max(0, Math.round((sorted.length - 1) * fraction)));
+    const index = Math.min(
+        sorted.length - 1,
+        Math.max(0, Math.round((sorted.length - 1) * fraction))
+    );
     return sorted[index];
 }
 

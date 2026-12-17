@@ -151,7 +151,13 @@ export async function runBytePackCalibration(
     renderer.setRenderTarget(target);
     renderer.render(scene, camera);
     renderer.setRenderTarget(null);
-    const data = (await renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size)) as Uint8Array;
+    const data = (await renderer.readRenderTargetPixelsAsync(
+        target,
+        0,
+        0,
+        size,
+        size
+    )) as Uint8Array;
     await settleDevice(renderer);
 
     let mismatches = 0;
@@ -249,9 +255,15 @@ export async function runProbeA(
                     If(value.equal(float(0)), () => {
                         alive.assign(uint(0));
                     });
-                    sx.assign(sx.add(bits.bitAnd(uint(7))).add(uint(1)).bitAnd(uint(2047)));
+                    sx.assign(
+                        sx
+                            .add(bits.bitAnd(uint(7)))
+                            .add(uint(1))
+                            .bitAnd(uint(2047))
+                    );
                     sy.assign(
-                        sy.add(bits.shiftRight(uint(3)).bitAnd(uint(7)))
+                        sy
+                            .add(bits.shiftRight(uint(3)).bitAnd(uint(7)))
                             .add(uint(1))
                             .bitAnd(uint(2047))
                     );
@@ -419,7 +431,13 @@ export async function runProbeA(
     renderer.setRenderTarget(small);
     renderer.render(noExitSetup.scene, noExitSetup.camera);
     renderer.setRenderTarget(null);
-    const smallData = (await renderer.readRenderTargetPixelsAsync(small, 0, 0, 64, 64)) as Uint8Array;
+    const smallData = (await renderer.readRenderTargetPixelsAsync(
+        small,
+        0,
+        0,
+        64,
+        64
+    )) as Uint8Array;
     await settleDevice(renderer);
     let uniformMismatches = 0;
     for (let y = 0; y < 64; y++) {

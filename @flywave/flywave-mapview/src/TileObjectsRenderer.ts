@@ -196,12 +196,8 @@ export class TileObjectRenderer {
 
         // Temporary workaround due to incorrect comparator type definition:
         // https://github.com/three-types/three-ts-types/issues/41
-        this.m_renderer.setOpaqueSort((a: RenderItem, b: RenderItem) =>
-            painterSortStable(a, b)
-        );
-        this.m_renderer.setTransparentSort((a: RenderItem, b: RenderItem) =>
-            transparentSort(a, b)
-        );
+        this.m_renderer.setOpaqueSort((a: RenderItem, b: RenderItem) => painterSortStable(a, b));
+        this.m_renderer.setTransparentSort((a: RenderItem, b: RenderItem) => transparentSort(a, b));
     }
 
     private updateStencilRef(object: TileObject) {

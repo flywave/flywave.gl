@@ -7,7 +7,7 @@
  */
 
 /** Formats of the textures this package publishes. */
-export type MotionTextureFormat = 'r32float' | 'rgba8unorm' | 'rgba16float';
+export type MotionTextureFormat = "r32float" | "rgba8unorm" | "rgba16float";
 
 /** What the analyzer asks an allocator for. */
 export interface MotionTextureDescriptor {
@@ -35,7 +35,9 @@ export interface MotionTexture<THandle = GPUTexture> {
 }
 
 /** Allocates a published texture; an engine adapter wraps its own texture type. */
-export type TextureAllocator<THandle = GPUTexture> = (descriptor: MotionTextureDescriptor) => MotionTexture<THandle>;
+export type TextureAllocator<THandle = GPUTexture> = (
+    descriptor: MotionTextureDescriptor
+) => MotionTexture<THandle>;
 
 /**
  * The default allocator: plain `device.createTexture()`, with the `GPUTexture`
@@ -44,12 +46,15 @@ export type TextureAllocator<THandle = GPUTexture> = (descriptor: MotionTextureD
  * @returns An allocator for {@link MotionAnalyzer}
  */
 export function createDeviceTextureAllocator(device: GPUDevice): TextureAllocator<GPUTexture> {
-    return (descriptor) => {
+    return descriptor => {
         const gpu = device.createTexture({
             label: descriptor.label,
             size: { width: descriptor.width, height: descriptor.height },
             format: descriptor.format,
-            usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+            usage:
+                GPUTextureUsage.TEXTURE_BINDING |
+                GPUTextureUsage.STORAGE_BINDING |
+                GPUTextureUsage.COPY_SRC
         });
         return { gpu, handle: gpu, destroy: () => gpu.destroy() };
     };

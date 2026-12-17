@@ -42,7 +42,12 @@ function createTheme(): Theme {
         extends: "resources/tilezen_base_globe.json",
         atmosphere: { enabled: true },
         clearColor: "#DDE3EA",
-        sky: { type: "gradient", topColor: "#BFD9EF", bottomColor: "#E9EDF2", groundColor: "#DDE3EA" },
+        sky: {
+            type: "gradient",
+            topColor: "#BFD9EF",
+            bottomColor: "#E9EDF2",
+            groundColor: "#DDE3EA"
+        },
         // 固定灯光：夜间大气太阳在地平线下，楼体无光全黑，测试台不受真实时间影响
         lights: [
             { type: "ambient", name: "ambientLight", color: "#ffffff", intensity: 0.6 },
@@ -236,10 +241,7 @@ async function main(): Promise<void> {
     // 被测对象：经自定义 DataSource 放置的 mesh
     const modelDataSource = new ModelDataSource();
     await mapView.addDataSource(modelDataSource);
-    const box = new Mesh(
-        new BoxGeometry(160, 60, 40),
-        new MeshBasicMaterial({ color: 0xff5a2a })
-    );
+    const box = new Mesh(new BoxGeometry(160, 60, 40), new MeshBasicMaterial({ color: 0xff5a2a }));
     box.position.copy(modelDataSource.projection.projectPoint(BOX_GEO));
     box.position.z += 20; // 半高：底面贴地
     modelDataSource.addObject(box);

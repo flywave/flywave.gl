@@ -66,8 +66,7 @@ const KIND_CLASS_MAP: Record<string, string | string[]> = {
  * 生成：boundaries 的 country/region 在 OMT 里是 admin_level 数值。
  */
 const KIND_STRUCTURED: Record<string, (layer: string) => unknown[] | null> = {
-    country: layer =>
-        layer === "boundary" ? ["<=", ["get", "admin_level"], 2] : null,
+    country: layer => (layer === "boundary" ? ["<=", ["get", "admin_level"], 2] : null),
     region: layer =>
         layer === "boundary"
             ? ["all", [">", ["get", "admin_level"], 2], ["<=", ["get", "admin_level"], 4]]
@@ -116,7 +115,7 @@ function rewriteOperand(operand: unknown, layer: string): unknown {
 
 function rewriteValue(field: string, value: unknown, layer: string): unknown {
     if (field === "$layer") {
-        return typeof value === "string" ? (LAYER_MAP[value] ?? value) : value;
+        return typeof value === "string" ? LAYER_MAP[value] ?? value : value;
     }
     if (field === "kind" && typeof value === "string") {
         const structured = KIND_STRUCTURED[value];
@@ -231,10 +230,7 @@ export async function loadTilezenStylesetForOpenMapTiles(
             adapted.attr = attr;
         }
         // 数据源给不出比 maxDataLevel 更细的瓦片，条目门槛必须放行
-        if (
-            typeof styleEntry.minZoomLevel === "number" &&
-            styleEntry.minZoomLevel > maxDataLevel
-        ) {
+        if (typeof styleEntry.minZoomLevel === "number" && styleEntry.minZoomLevel > maxDataLevel) {
             adapted.minZoomLevel = maxDataLevel;
         }
         alignToReference(adapted);

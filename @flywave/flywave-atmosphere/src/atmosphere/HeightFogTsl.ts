@@ -39,11 +39,7 @@ import { getIndirectLuminance } from "./runtime";
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { FnVar } from "../tsl/FnVar";
 import { TempNode } from "../tsl/node";
-import {
-    depthToViewZ,
-    scenePassLoad,
-    screenToPositionView
-} from "../tsl/transformations";
+import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
 import { isWebGPU } from "../tsl/utils";
 
 /** ln(2) — Taylor expansion constant of the fog line integral around Falloff≈0. */

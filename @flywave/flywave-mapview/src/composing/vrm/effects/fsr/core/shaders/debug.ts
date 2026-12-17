@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_COLOR, WGSL_CONSTANTS } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_COLOR, WGSL_CONSTANTS } from "./common";
+import { assembleShader } from "./wgsl";
 
 /**
  * Debug visualization pass. Replaces the RCAS output when a debug view is
@@ -83,5 +83,5 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
 
     textureStore(outputColor, gid.xy, vec4f(c, 1.0));
 }
-`,
+`
 );

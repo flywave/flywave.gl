@@ -445,12 +445,7 @@ export class QuantizedTerrainTileLoader extends TerrainTileLoader<
         const overlap = 1 / 512;
         const marginU = (uMax - uMin) * overlap;
         const marginV = (vMax - vMin) * overlap;
-        mesh.clipUvRect.set(
-            uMin - marginU,
-            vMin - marginV,
-            uMax + marginU,
-            vMax + marginV
-        );
+        mesh.clipUvRect.set(uMin - marginU, vMin - marginV, uMax + marginU, vMax + marginV);
         mesh.clipEnabled = 1;
     }
 

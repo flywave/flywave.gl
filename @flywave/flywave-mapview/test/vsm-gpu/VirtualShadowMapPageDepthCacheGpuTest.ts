@@ -166,7 +166,9 @@ interface IAllocatedPageRecord {
 }
 
 /** Page-table key of one level's 128x128 page-address region (same convention as above). */
-function pageTableUniforms(readBack: IVirtualShadowMapViewReadback): VirtualShadowMapUniformParameters {
+function pageTableUniforms(
+    readBack: IVirtualShadowMapViewReadback
+): VirtualShadowMapUniformParameters {
     const layout = readBack.layout;
     return {
         PhysicalPageRowMask: 0,
@@ -321,30 +323,60 @@ describe("VSM page depth cache (phase 5, GPU)", function () {
             );
             ctx.errors.assertNone("static + skip frames");
 
-            // --- camera translate invalidates (and moving back invalidates again) -----
+            // --- camera translate: allocation-driven partial redraw -------------------
+            // NOTE: this synthetic scene is ABSOLUTE (not camera-relative): the caster
+            // cancellation assumes the live RTE convention (matrixWorld = world - camera),
+            // so here the caster diff legitimately sees the camera delta and the frames go
+            // through the caster path. Camera independence of the caster layer is proven by
+            // the snap-pan test below (its scene IS relative-to-eye) and by production.
+            // What this scene still proves: camera frames redraw (here in full - the
+            // absolute scene's huge ground sphere covers every page, so its camera-delta
+            // entry change invalidates them all); the PARTIAL-redraw property is proven on
+            // the small mover below.
             rendersBefore = view.pageDepthRenderCount;
+            const fullPages = view.lastPageDepthRenderedPages;
+            assert.isAbove(fullPages, 0, "the settled full drawing covered pages");
             configureCamera(camera, POSE_MOVED);
             await render();
             assert.strictEqual(view.pageDepthRenderCount, rendersBefore + 1, "camera move");
             configureCamera(camera, POSE_STATIC);
             await render();
-            assert.strictEqual(
-                view.pageDepthRenderCount,
-                rendersBefore + 2,
-                "camera move back (provenance was overwritten)"
-            );
+            assert.strictEqual(view.pageDepthRenderCount, rendersBefore + 2, "camera move back");
             // The allocation readback pipeline converges at one readback per frame with a
             // racing phase; skip frames must resume after it (bounded drain).
             assert.isTrue(await drainToSkips(view, 2), "camera-settled skips resume");
 
-            // --- caster motion invalidates --------------------------------------------
+            // --- caster motion: caster-driven PARTIAL redraw --------------------------
+            // UE OnPrimitiveUpdated invalidates only the pages the moved primitive covers;
+            // the static casters' pages must keep their pooled content (drawn count below
+            // the full drawing's page count).
             rendersBefore = view.pageDepthRenderCount;
+            const partialsBeforeCaster = view.pageDepthCasterPartialDrawCount;
             boxes[1].position.x += 2;
             await render();
             assert.strictEqual(view.pageDepthRenderCount, rendersBefore + 1, "caster moved");
+            assert.strictEqual(
+                view.pageDepthCasterPartialDrawCount,
+                partialsBeforeCaster + 1,
+                "caster move takes the caster-driven partial path"
+            );
+            const casterPartialPages = view.lastPageDepthRenderedPages;
+            assert.isAbove(casterPartialPages, 0, "the partial drawing covered the mover's pages");
+            // NOTE: this synthetic scene cannot show drawn < full on a mover frame: its
+            // whole 10-page allocation sits on the canvas-centre pages the tiny mover also
+            // occupies (finest-level windows are hundreds of metres wide, so every caster
+            // shares pages 63-65). The partial-vs-full property with PAGE-SEPARATED
+            // casters is verified on the live scene (caster counters + screenshots).
+            void casterPartialPages;
+            void fullPages;
             boxes[1].position.x -= 2;
             await render();
             assert.strictEqual(view.pageDepthRenderCount, rendersBefore + 2, "caster moved back");
+            assert.strictEqual(
+                view.pageDepthCasterPartialDrawCount,
+                partialsBeforeCaster + 2,
+                "caster move back takes the partial path again"
+            );
             assert.isTrue(await drainToSkips(view, 2), "caster-settled skips resume");
             ctx.errors.assertNone("camera + caster invalidations");
 

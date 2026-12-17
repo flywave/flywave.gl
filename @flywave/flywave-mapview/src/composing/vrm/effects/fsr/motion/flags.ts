@@ -21,7 +21,7 @@ export const MotionFlag = {
     /** Camera and object motion, but the deformation's own motion is missing (the deformed position stands in for both frames). */
     Rigid: 3,
     /** The point had no previous position: behind the previous camera, not drawn last frame, or the first frame after a reset. `.xy` and `.w` are 0. */
-    NoPrevious: 4,
+    NoPrevious: 4
 } as const;
 /** A {@link MotionFlag} value. */
 export type MotionFlag = (typeof MotionFlag)[keyof typeof MotionFlag];

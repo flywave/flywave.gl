@@ -9,7 +9,15 @@
  * 比较得到每个纹素的深度分段（0 = 空，k = 深度大于前 k 个参考值）。
  */
 
-import { FloatType, NodeMaterial, QuadMesh, RGBAFormat, RenderTarget, type Node, type Texture } from "three/webgpu";
+import {
+    FloatType,
+    NodeMaterial,
+    QuadMesh,
+    RGBAFormat,
+    RenderTarget,
+    type Node,
+    type Texture
+} from "three/webgpu";
 import { float, screenCoordinate, texture, vec2, vec4 } from "three/tsl";
 
 /** 深度分段的参考值（reversed-Z 设备深度，升序） */
@@ -60,7 +68,10 @@ export async function dumpShadowMaps(
     scene: { traverse(callback: (object: never) => void): void },
     size = 512
 ): Promise<ShadowMapDump[]> {
-    const holders: Array<{ map: { width: number; height: number; depthTexture?: Texture | null }; extent: number }> = [];
+    const holders: Array<{
+        map: { width: number; height: number; depthTexture?: Texture | null };
+        extent: number;
+    }> = [];
     scene.traverse(((object: ShadowHolder) => {
         const shadow = object.shadow;
         const map = shadow?.map;
@@ -107,7 +118,13 @@ export async function dumpShadowMaps(
                 const quad = new QuadMesh(material);
                 renderer.setRenderTarget(target);
                 quad.render(renderer as never);
-                const pixels = (await renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size)) as unknown as Float32Array;
+                const pixels = (await renderer.readRenderTargetPixelsAsync(
+                    target,
+                    0,
+                    0,
+                    size,
+                    size
+                )) as unknown as Float32Array;
                 quad.geometry.dispose();
                 material.dispose();
                 for (let i = 0; i < size * size; i++) {

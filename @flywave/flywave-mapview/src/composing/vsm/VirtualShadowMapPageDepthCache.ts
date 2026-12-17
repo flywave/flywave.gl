@@ -21,13 +21,11 @@
  * drawing would produce, because every input of the drawing is bit-identical.
  */
 
-import {
-    VSM_LEVEL0_DIM_PAGES_XY,
-    VSM_NEXT_FLAG_KEEP_PAGE
-} from "./VirtualShadowMapDefinitions";
+import { VSM_LEVEL0_DIM_PAGES_XY, VSM_NEXT_FLAG_KEEP_PAGE } from "./VirtualShadowMapDefinitions";
 import { type IVsmNextVirtualShadowMapData } from "./reference/VirtualShadowMapPageManagementState";
 import { type Vector } from "./ue-math/Vector";
 import { type IVsmShadowCaster } from "./VirtualShadowMapCasterCollect";
+import { pageRectCoversPage, type VsmCasterPageRect } from "./VirtualShadowMapCasterCache";
 
 /** One allocated page: [canvasPageX, canvasPageY, poolPageX, poolPageY]. */
 export type VsmAllocatedPage = [number, number, number, number];
@@ -186,10 +184,12 @@ export function canSkipPageDepthRender(
     }
     if (numberSequenceChanged(state.casterSignature, casterSignature)) return false;
     for (const level of levels) {
-        if (worldComposedMatrixChanged(
-            state.composedMatrices.get(level.handleId),
-            level.worldComposedMatrix
-        )) {
+        if (
+            worldComposedMatrixChanged(
+                state.composedMatrices.get(level.handleId),
+                level.worldComposedMatrix
+            )
+        ) {
             return false;
         }
         if (
@@ -281,18 +281,10 @@ export function decidePageDepthDrawing(
         const offsetX = entry !== undefined ? entry.pageAddressOffset[0] | 0 : 0;
         const offsetY = entry !== undefined ? entry.pageAddressOffset[1] | 0 : 0;
         const stateMatrix = state.composedMatrices.get(level.handleId);
-        const matrixChanged = worldComposedMatrixChanged(
-            stateMatrix,
-            level.worldComposedMatrix
-        );
+        const matrixChanged = worldComposedMatrixChanged(stateMatrix, level.worldComposedMatrix);
         let pages: readonly VsmAllocatedPage[] | null;
         if (matrixChanged) {
-            pages = isCompensatedPagePan(
-                stateMatrix,
-                level.worldComposedMatrix,
-                offsetX,
-                offsetY
-            )
+            pages = isCompensatedPagePan(stateMatrix, level.worldComposedMatrix, offsetX, offsetY)
                 ? computeDirtyPages(level.allocatedPages, snapshot)
                 : null; // not a page pan the addresses compensate (Z range / anomaly): full
         } else if (offsetX === 0 && offsetY === 0) {
@@ -341,7 +333,7 @@ function computeDirtyPages(
 function packPageKey(page: VsmAllocatedPage): number {
     // Full 4-tuple key; ranges: canvas <= 128 (7+7 bits), pool <= 1024 (10+10 bits) - 34
     // bits total, exact in a float64 number.
-    return ((((page[0] * 128 + page[1]) * 1024) + page[2]) * 1024) + page[3];
+    return ((page[0] * 128 + page[1]) * 1024 + page[2]) * 1024 + page[3];
 }
 
 /**
@@ -350,4 +342,76 @@ function packPageKey(page: VsmAllocatedPage): number {
  */
 export function nextDataKeepsPages(entry: IVsmNextVirtualShadowMapData | undefined): boolean {
     return entry !== undefined && (entry.flags & VSM_NEXT_FLAG_KEEP_PAGE) !== 0;
+}
+
+/**
+ * Extra caster-driven dirty input for one level (UE static page cache, `OnPrimitiveUpdated`
+ * -> per-instance page overlap): the page rectangles of the casters that changed, were
+ * added, or were removed this frame, unioned over their previous and current attribution.
+ * `full` marks a degenerate attribution (non-affine projection): every allocated page of
+ * the level must redraw, the conservative equivalent of the pre-cache behaviour.
+ */
+export interface IVsmCasterDirtyInput {
+    readonly rects: readonly VsmCasterPageRect[];
+    readonly full: boolean;
+}
+
+/**
+ * Unions the structural dirty decision (allocation diff / snap-pan machinery) with the
+ * caster-driven rectangles: a page is drawn when its allocation is structurally dirty OR it
+ * is covered by any changed caster's rectangle. Every other allocated page keeps its pooled
+ * content - the UE static-cache property that one moving caster does not invalidate the
+ * pages of the static casters around it.
+ *
+ * Never merges into a `null` (full redraw) level: a full redraw already draws everything.
+ */
+export function mergeDecisionWithCasterDirty(
+    levels: readonly IVirtualShadowMapPageDepthCacheLevel[],
+    decision: IVirtualShadowMapPageDepthDrawDecision,
+    extraByHandle: ReadonlyMap<number, IVsmCasterDirtyInput>
+): IVirtualShadowMapPageDepthDrawDecision {
+    if (extraByHandle.size === 0) return decision;
+    const pagesToDraw = new Map<number, readonly VsmAllocatedPage[] | null>();
+    let dirtyPageCount = 0;
+    let nothingToDraw = true;
+    for (const level of levels) {
+        const extra = extraByHandle.get(level.handleId);
+        const structural = decision.pagesToDraw.get(level.handleId);
+        let pages: readonly VsmAllocatedPage[] | null;
+        if (extra !== undefined && extra.full) {
+            // Degenerate attribution: every allocated page of the level redraws.
+            pages = null;
+        } else if (structural === null) {
+            // The structural decision already redraws the full level; keep it.
+            pages = null;
+        } else {
+            const merged: VsmAllocatedPage[] = structural !== undefined ? structural.slice() : [];
+            if (extra !== undefined) {
+                const mergedKeys = new Set<number>();
+                for (const page of merged) mergedKeys.add(packPageKey(page));
+                for (const page of level.allocatedPages) {
+                    if (mergedKeys.has(packPageKey(page))) continue;
+                    for (const rect of extra.rects) {
+                        if (pageRectCoversPage(rect, page[0], page[1])) {
+                            merged.push(page);
+                            break;
+                        }
+                    }
+                }
+            }
+            pages = merged;
+        }
+        if (pages === null) {
+            pagesToDraw.set(level.handleId, null);
+            dirtyPageCount += level.allocatedPages.length;
+            if (level.allocatedPages.length > 0) nothingToDraw = false;
+        } else if (pages.length > 0) {
+            pagesToDraw.set(level.handleId, pages);
+            dirtyPageCount += pages.length;
+            nothingToDraw = false;
+        }
+        // An empty non-null page set draws nothing: the handle stays out of the map,
+        // matching decidePageDepthDrawing's convention (buildSubmittedLevels skips it).
+    }
+    return { nothingToDraw, dirtyPageCount, pagesToDraw };
 }

@@ -34,12 +34,7 @@ import {
     TransferManager
 } from "@flywave/flywave.gl";
 
-import {
-    applyPanelStyle,
-    createExampleGui,
-    createExampleMap,
-    logExampleInfo
-} from "../common";
+import { applyPanelStyle, createExampleGui, createExampleMap, logExampleInfo } from "../common";
 
 /** Scene center: the Forbidden City, Beijing (matches `complex-features.json`). */
 const CENTER = new GeoCoordinates(39.9135, 116.3975);
@@ -61,7 +56,12 @@ function createUserFeaturesTheme(
         atmosphere: { enabled: true },
         // Lighting note: the factory clears theme lights on globes
         // (applyGlobeLightingRule) — the atmosphere sun lights the scene.
-        sky: { type: "gradient", topColor: "#BFD9EF", bottomColor: "#E9EDF2", groundColor: "#DDE3EA" },
+        sky: {
+            type: "gradient",
+            topColor: "#BFD9EF",
+            bottomColor: "#E9EDF2",
+            groundColor: "#DDE3EA"
+        },
         clearColor: "#DDE3EA",
         definitions: {
             defaultTextStyle: {
@@ -145,7 +145,9 @@ function createUserFeaturesTheme(
  * Create the runtime features data source. `styleSetName` binds it to the
  * "user-features" style set declared in the theme above.
  */
-async function createFeaturesDataSource(mapView: Awaited<ReturnType<typeof createExampleMap>>["mapView"]) {
+async function createFeaturesDataSource(
+    mapView: Awaited<ReturnType<typeof createExampleMap>>["mapView"]
+) {
     const featuresDataSource = new FeaturesDataSource({
         styleSetName: "user-features",
         maxDataLevel: 20
@@ -202,10 +204,7 @@ function makeRandomFeature(state: IRuntimeState): MapViewFeature {
     state.counter += 1;
     const name = `Runtime #${state.counter}`;
     const rnd = (span: number): number => (Math.random() - 0.5) * span;
-    const offset = (): [number, number] => [
-        CENTER.lng + rnd(0.02),
-        CENTER.lat + rnd(0.014)
-    ];
+    const offset = (): [number, number] => [CENTER.lng + rnd(0.02), CENTER.lat + rnd(0.014)];
     switch (state.counter % 3) {
         case 0: {
             // A small triangle (rings must be closed: first == last point).

@@ -286,4 +286,3 @@ export class UnwarpEpipolarNode extends Node {
         super.dispose();
     }
 }
-

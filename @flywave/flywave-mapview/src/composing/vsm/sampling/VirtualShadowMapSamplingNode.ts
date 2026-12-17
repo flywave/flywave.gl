@@ -154,9 +154,7 @@ export function createVirtualShadowMapDirectionalShadowNode(
 
     // `GetNormalBiasForShader()` (VirtualShadowMapArray.cpp:886-888): the shader-side receiver
     // offset strength is `r.Shadow.Virtual.NormalBias / 1000`.
-    const normalBias = uniform(
-        cvarNumber(cvarOverrides, "r.Shadow.Virtual.NormalBias") / 1000
-    );
+    const normalBias = uniform(cvarNumber(cvarOverrides, "r.Shadow.Virtual.NormalBias") / 1000);
 
     const settingsUniforms = {
         AdaptiveRayCount: uniform(
@@ -365,9 +363,7 @@ export function createVirtualShadowMapDirectionalDebugNode(
         lightSourceRadius: uniform(0),
         cotanHalfFieldOfViewX: uniform(1)
     };
-    const normalBias = uniform(
-        cvarNumber(cvarOverrides, "r.Shadow.Virtual.NormalBias") / 1000
-    );
+    const normalBias = uniform(cvarNumber(cvarOverrides, "r.Shadow.Virtual.NormalBias") / 1000);
     const ctx: IVirtualShadowMapSamplingContext = {
         projectionData: storageOf(
             resources.projectionDataAttribute,
@@ -422,11 +418,7 @@ export function createVirtualShadowMapDirectionalDebugNode(
                 int(VSM_PACKED_CLIP_LEVEL_BIAS),
                 packed.shiftRight(16).sub(VSM_PACKED_CLIP_LEVEL_BIAS)
             ).toVar();
-            const remaining = select(
-                packed.equal(-1),
-                int(-1),
-                packed.bitAnd(0xff)
-            ).toVar();
+            const remaining = select(packed.equal(-1), int(-1), packed.bitAnd(0xff)).toVar();
             const clipmapIndex = max(int(0), clipmapLevel.sub(baseLevel)).toVar();
             If(clipmapIndex.lessThan(remaining), () => {
                 const handle = baseHandleId.add(uint(clipmapIndex)).toVar();
@@ -457,12 +449,7 @@ export function createVirtualShadowMapDirectionalDebugNode(
                     float(0.0)
                 );
                 out.assign(
-                    vec4(
-                        float(clipmapIndex.add(baseLevel)),
-                        smSample.Depth,
-                        uvz.z,
-                        verdict
-                    )
+                    vec4(float(clipmapIndex.add(baseLevel)), smSample.Depth, uvz.z, verdict)
                 );
             }).Else(() => {
                 out.assign(vec4(-1, 0, 0, 0));

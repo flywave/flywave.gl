@@ -1,11 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
-import {
-    GeoCoordinates,
-    PickObjectType,
-    type MapView,
-    type PickResult
-} from "@flywave/flywave.gl";
+import { GeoCoordinates, PickObjectType, type MapView, type PickResult } from "@flywave/flywave.gl";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import * as THREE from "three/webgpu";
 
@@ -132,7 +127,11 @@ function setHighlight(mapView: MapView, entry: ModelEntry | undefined): void {
 /** Place a procedural box on the terrain, anchored at {@link SITE}. */
 function addBoxModel(mapView: MapView, models: ModelEntry[], index: number): void {
     const height = 40 + Math.random() * 80;
-    const geometry = new THREE.BoxGeometry(24 + Math.random() * 20, height, 24 + Math.random() * 20);
+    const geometry = new THREE.BoxGeometry(
+        24 + Math.random() * 20,
+        height,
+        24 + Math.random() * 20
+    );
     const material = new THREE.MeshStandardNodeMaterial({
         color: new THREE.Color().setHSL(Math.random(), 0.6, 0.5),
         roughness: 0.6,
@@ -255,7 +254,10 @@ function setupPicking(
             stats.misses++;
             // With `useGpuPick: true` a miss never falls back to CPU. Probe
             // the CPU path once to show what "auto" would have recovered.
-            if (stats.mode === "gpu" && mapView.intersectMapObjects(e.layerX, e.layerY, { useGpuPick: false }).length > 0) {
+            if (
+                stats.mode === "gpu" &&
+                mapView.intersectMapObjects(e.layerX, e.layerY, { useGpuPick: false }).length > 0
+            ) {
                 stats.cpuRecoveries++;
             }
             infoWindow.hide();
@@ -295,7 +297,11 @@ async function main(): Promise<void> {
     const { mapView } = await createExampleMap(canvas, {
         theme: "resources/tilezen_base_globe.json",
         controlsUi: "compact",
-        lookAt: { target: { lat: SITE.lat, lng: SITE.lng, alt: SITE.alt }, tilt: 52, zoomLevel: 15.2 }
+        lookAt: {
+            target: { lat: SITE.lat, lng: SITE.lng, alt: SITE.alt },
+            tilt: 52,
+            zoomLevel: 15.2
+        }
     });
 
     // Local DEM terrain, draped with Esri imagery; the standalone imagery

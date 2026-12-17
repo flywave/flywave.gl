@@ -312,7 +312,9 @@ export async function runR6(env: ProbeEnv): Promise<ProbeResult> {
     for (const size of ["4096x2048", "16384x2048"]) {
         for (const method of ["R2", "R3", "R4"]) {
             const on = rows.find(row => row.size === size && row.method.startsWith(`${method} ON`));
-            const off = rows.find(row => row.size === size && row.method.startsWith(`${method} OFF`));
+            const off = rows.find(
+                row => row.size === size && row.method.startsWith(`${method} OFF`)
+            );
             if (on && off) {
                 deltaRows.push(
                     `${size} ${method} delta: cpu ${formatMs(on.cpuMs - off.cpuMs)} ms, ` +
@@ -396,6 +398,8 @@ export async function runR7(env: ProbeEnv): Promise<ProbeResult> {
     return makeResult(
         "R7 pool size limit",
         pass,
-        `${details.join(" | ")}${newErrors.length > 0 ? ` | gpu errors: ${newErrors.join("; ")}` : ""}`
+        `${details.join(" | ")}${
+            newErrors.length > 0 ? ` | gpu errors: ${newErrors.join("; ")}` : ""
+        }`
     );
 }

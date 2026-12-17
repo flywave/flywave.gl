@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_CONSTANTS, WGSL_DEPTH } from './common';
-import { assembleShader } from './wgsl';
+import { WGSL_CONSTANTS, WGSL_DEPTH } from "./common";
+import { assembleShader } from "./wgsl";
 
 /**
  * Bench-only reconstruct identities for issue #67, handed to `Upscaler`
@@ -197,7 +197,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);
     textureStore(maskOutput, gid.xy, vec4f(disocclusion, 0.0, 0.0, 1.0));
 }
-`,
+`
 );
 
 /** Side uniform for the `camera` variant (kept out of `FsrConstants` so the
@@ -339,9 +339,8 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);
     textureStore(maskOutput, gid.xy, vec4f(disocclusion, 0.0, 0.0, 1.0));
 }
-`,
+`
 );
-
 
 /** Options for {@link buildDepthClipVariant} (issue #79). */
 export interface DepthClipVariantOptions {
@@ -351,7 +350,7 @@ export interface DepthClipVariantOptions {
      * ffx_fsr2_depth_clip.h actually computes it — its `fHalfViewportWidth` is
      * the full diagonal, and `Kfov` = |corner| / |center| of the view plane.
      */
-    tolerance: 'ours' | 'upstream';
+    tolerance: "ours" | "upstream";
     /** Widen the tolerance by the 3×3 depth relief (production). */
     relief: boolean;
     /**
@@ -359,7 +358,7 @@ export interface DepthClipVariantOptions {
      * `upstream`: weighted mean over the positive-separation taps of
      * `saturate(required / difference)^power`, power 1 → 3 with render size.
      */
-    vote: 'best-tap' | 'upstream';
+    vote: "best-tap" | "upstream";
     /**
      * Upstream's `EvaluateSurface`: no disocclusion where the reconstructed
      * depth falls monotonically by > 1% per texel down the column (a plane
@@ -382,12 +381,12 @@ export interface DepthClipVariantOptions {
  */
 export function buildDepthClipVariant(options: DepthClipVariantOptions): string {
     const required =
-        options.tolerance === 'upstream'
-            ? 'DEPTH_SEPARATION_CONSTANT * kfov() * length(C.renderSize) * max(curDepth, tapDepth)'
-            : 'DEPTH_SEPARATION_CONSTANT * length(C.renderSize * 0.5) * max(curDepth, tapDepth)';
+        options.tolerance === "upstream"
+            ? "DEPTH_SEPARATION_CONSTANT * kfov() * length(C.renderSize) * max(curDepth, tapDepth)"
+            : "DEPTH_SEPARATION_CONSTANT * length(C.renderSize * 0.5) * max(curDepth, tapDepth)";
     const tolerance = options.relief ? `max(${required}, localRelief)` : required;
     const vote =
-        options.vote === 'upstream'
+        options.vote === "upstream"
             ? /* wgsl */ `
         if (difference > 0.0) {
             let ratio = clamp(${tolerance} / max(difference, 1.0e-7), 0.0, 1.0);
@@ -402,9 +401,9 @@ export function buildDepthClipVariant(options: DepthClipVariantOptions): string 
         surfaceConfidence = max(surfaceConfidence, tapConfidence);
         sawValidTap = true;`;
     const resolve =
-        options.vote === 'upstream'
-            ? 'var disocclusion = select(0.0, clamp(1.0 - confidenceSum / weightSum, 0.0, 1.0), weightSum > 0.0);'
-            : 'var disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);';
+        options.vote === "upstream"
+            ? "var disocclusion = select(0.0, clamp(1.0 - confidenceSum / weightSum, 0.0, 1.0), weightSum > 0.0);"
+            : "var disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);";
     const surface = options.surfaceCheck
         ? /* wgsl */ `
     // Upstream EvaluateSurface: a column of reconstructed depth falling by
@@ -413,7 +412,7 @@ export function buildDepthClipVariant(options: DepthClipVariantOptions): string 
     let d1 = reconstructedAt(center);
     let d2 = reconstructedAt(center + vec2i(0, 1));
     if (((d0 - d1) > (d1 * 0.01)) && ((d1 - d2) > (d2 * 0.01))) { disocclusion = 0.0; }`
-        : '';
+        : "";
     return assembleShader(
         WGSL_CONSTANTS,
         /* wgsl */ `
@@ -486,14 +485,34 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     ${resolve}${surface}
     textureStore(maskOutput, gid.xy, vec4f(select(disocclusion, 1.0, reset), 0.0, 0.0, 1.0));
 }
-`,
+`
     );
 }
 
 /** The #79 matrix by bench identity: one change at a time, then all of upstream. */
 export const DEPTH_CLIP_VARIANTS = {
-    'depth-clip-no-relief-v1': { tolerance: 'ours', relief: false, vote: 'best-tap', surfaceCheck: false },
-    'depth-clip-mean-vote-v1': { tolerance: 'ours', relief: true, vote: 'upstream', surfaceCheck: false },
-    'depth-clip-upstream-tolerance-v1': { tolerance: 'upstream', relief: true, vote: 'best-tap', surfaceCheck: false },
-    'depth-clip-upstream-v1': { tolerance: 'upstream', relief: false, vote: 'upstream', surfaceCheck: true },
+    "depth-clip-no-relief-v1": {
+        tolerance: "ours",
+        relief: false,
+        vote: "best-tap",
+        surfaceCheck: false
+    },
+    "depth-clip-mean-vote-v1": {
+        tolerance: "ours",
+        relief: true,
+        vote: "upstream",
+        surfaceCheck: false
+    },
+    "depth-clip-upstream-tolerance-v1": {
+        tolerance: "upstream",
+        relief: true,
+        vote: "best-tap",
+        surfaceCheck: false
+    },
+    "depth-clip-upstream-v1": {
+        tolerance: "upstream",
+        relief: false,
+        vote: "upstream",
+        surfaceCheck: true
+    }
 } as const satisfies Record<string, DepthClipVariantOptions>;

@@ -146,14 +146,10 @@ export function initialTilePixelPositionForReduction2x2(
  * same bijection as {@link initialTilePixelPositionForReduction2x2} (the GPU form cannot be
  * evaluated CPU-side). Keep in lockstep with {@link initialTilePosition4Gpu}.
  */
-export function initialTilePositionUnrolledCpu(
-    sharedArrayId: number
-): { x: number; y: number } {
+export function initialTilePositionUnrolledCpu(sharedArrayId: number): { x: number; y: number } {
     const id = sharedArrayId >>> 0;
-    const x =
-        (((id << 3) & 8) | (id & 4) | ((id >>> 3) & 2) | ((id >>> 6) & 1)) >>> 0;
-    const y =
-        (((id << 2) & 8) | ((id >>> 1) & 4) | ((id >>> 4) & 2) | ((id >>> 7) & 1)) >>> 0;
+    const x = (((id << 3) & 8) | (id & 4) | ((id >>> 3) & 2) | ((id >>> 6) & 1)) >>> 0;
+    const y = (((id << 2) & 8) | ((id >>> 1) & 4) | ((id >>> 4) & 2) | ((id >>> 7) & 1)) >>> 0;
     return { x, y };
 }
 

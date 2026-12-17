@@ -26,6 +26,17 @@ describe("FlywaveStandardMaterial foliage shading (UE Two Sided Foliage)", funct
         });
     });
 
+    describe("masked alpha cutoff", function () {
+        it("keeps the fixed alphaTest cutoff (no per-mip threshold fade node)", function () {
+            const material = new FlywaveStandardMaterial({
+                alphaTest: 0.5,
+                alphaCoverage: { texture: {} as any, uvChannel: 0 }
+            });
+            expect(material.alphaTest).to.equal(0.5);
+            expect(material.alphaTestNode).to.equal(null);
+        });
+    });
+
     describe("#clone()", function () {
         it("keeps the foliage flag and the lighting model on nanite batch/resolve clones", function () {
             const material = new FlywaveStandardMaterial({ foliage: true });

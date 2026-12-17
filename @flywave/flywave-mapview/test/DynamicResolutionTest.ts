@@ -25,7 +25,9 @@ const TARGET = BUDGET * (1 - DYNAMIC_RESOLUTION_DEFAULTS.targetedHeadRoom); // *
 const near = (a: number, b: number, eps = 1e-9): boolean => Math.abs(a - b) <= eps;
 
 /** Settings with UE's defaults, bar the overrides. */
-const settings = (overrides: Partial<IDynamicResolutionSettings> = {}): IDynamicResolutionSettings => ({
+const settings = (
+    overrides: Partial<IDynamicResolutionSettings> = {}
+): IDynamicResolutionSettings => ({
     ...DYNAMIC_RESOLUTION_DEFAULTS,
     ...overrides
 });
@@ -39,7 +41,11 @@ const timeForSuggestion = (suggestion: number, fraction: number): number =>
     TARGET * (fraction / suggestion) ** 2;
 
 /** Runs the heuristic until its change period has elapsed, on `frameTimeMs` frames. */
-const runUntilCanChange = (h: DynamicResolutionHeuristic, frameTimeMs: number, maxFrames = 1000): void => {
+const runUntilCanChange = (
+    h: DynamicResolutionHeuristic,
+    frameTimeMs: number,
+    maxFrames = 1000
+): void => {
     let n = 0;
     while (!h.canChangeResolution && n++ < maxFrames) {
         h.pushFrameTime(frameTimeMs);
@@ -83,7 +89,10 @@ describe("DynamicResolutionHeuristic", () => {
     });
 
     it("never drops below min or exceeds max resolution", () => {
-        const h = new DynamicResolutionHeuristic({ minResolutionFraction: 0.5, maxResolutionFraction: 1 });
+        const h = new DynamicResolutionHeuristic({
+            minResolutionFraction: 0.5,
+            maxResolutionFraction: 1
+        });
         for (let i = 0; i < 120; i++) {
             h.pushFrameTime(400); // hopelessly over budget
         }
@@ -98,7 +107,10 @@ describe("DynamicResolutionHeuristic", () => {
         // OVER target (so the fraction should come down) but UNDER the
         // budget (so no panic short-circuits the period): 16 ms is between
         // the 15 ms target and the 16.7 ms budget.
-        const fractions = engineFractions(new Array(200).fill(16), { historySize: 1, changeThreshold: 0 });
+        const fractions = engineFractions(new Array(200).fill(16), {
+            historySize: 1,
+            changeThreshold: 0
+        });
         let changes = 0;
         let sinceChange = 0;
         let minGap = Infinity;
@@ -166,8 +178,14 @@ describe("DynamicResolutionHeuristic", () => {
         const low = up.resolutionFraction;
         up.pushFrameTime(timeForSuggestion(0.9, low));
         assert.isTrue(
-            near(up.resolutionFraction, low + (0.9 - low) * DYNAMIC_RESOLUTION_DEFAULTS.increaseAmortizationFactor, 1e-6),
-            `up: got ${up.resolutionFraction}, UE's lerp gives ${low + (0.9 - low) * DYNAMIC_RESOLUTION_DEFAULTS.increaseAmortizationFactor}`
+            near(
+                up.resolutionFraction,
+                low + (0.9 - low) * DYNAMIC_RESOLUTION_DEFAULTS.increaseAmortizationFactor,
+                1e-6
+            ),
+            `up: got ${up.resolutionFraction}, UE's lerp gives ${
+                low + (0.9 - low) * DYNAMIC_RESOLUTION_DEFAULTS.increaseAmortizationFactor
+            }`
         );
 
         const down = settle();
@@ -207,7 +225,10 @@ describe("DynamicResolutionHeuristic", () => {
             h.pushFrameTime(baseTime * h.resolutionFraction * h.resolutionFraction);
         }
         const expected = Math.sqrt(TARGET / baseTime);
-        assert.isTrue(near(h.resolutionFraction, expected, 1e-4), `got ${h.resolutionFraction}, expected ${expected}`);
+        assert.isTrue(
+            near(h.resolutionFraction, expected, 1e-4),
+            `got ${h.resolutionFraction}, expected ${expected}`
+        );
     });
 
     it("reset() forgets the history and resumes at full resolution, ignoring one frame", () => {
