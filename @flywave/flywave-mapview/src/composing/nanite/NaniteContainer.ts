@@ -8,8 +8,8 @@
  * 布局与 v1 相同，但版本号不同；本读取器对 v4 直接拒绝，只接受 v1 容器。
  * v4 资产需用 v1 构建工具重新生成。
  *
- * v3 的多文件布局（manifest / structure / pages / textures）已由
- * `@flywave/flywave-nanite-tools` 打包成 header + TOC + 对齐 payload 的单文件；
+ * v3 的多文件布局（manifest / structure / pages / textures）已由外部 C++
+ * 构建工具 `flywave-nanite` 打包成 header + TOC + 对齐 payload 的单文件；
  * 本类按 HTTP Range 只取需要的块：
  *
  * - 首次 `bytes=0-65535` 一次拿到 header + TOC +（通常）manifest；
@@ -24,6 +24,10 @@
  * 格式常量与 C++ 构建工具 `flywave-nanite-tools/src/container.h` 保持一致。
  */
 
+import {
+    type AlphaCutoutMipOptions,
+    applyAlphaCutoutMipsToTexture
+} from "@flywave/flywave-materials";
 import { TransferManager } from "@flywave/flywave-transfer-manager";
 import { Texture } from "three/webgpu";
 
@@ -458,6 +462,14 @@ class NaniteContainerTextureLoader implements TextureLoaderLike {
     constructor(private readonly m_container: NaniteContainer) {}
 
     load(url: string): Texture {
+        return this.createTexture(url, null);
+    }
+
+    loadAlphaCutout(url: string, options: AlphaCutoutMipOptions = {}): Texture {
+        return this.createTexture(url, options);
+    }
+
+    private createTexture(url: string, cutout: AlphaCutoutMipOptions | null): Texture {
         const texture = new Texture();
         const match = /^nanite-container-tex:(\d+)$/.exec(url);
         if (!match) {
@@ -473,6 +485,14 @@ class NaniteContainerTextureLoader implements TextureLoaderLike {
         image
             .then(decoded => {
                 texture.image = decoded;
+                if (cutout && applyAlphaCutoutMipsToTexture(texture, cutout)) {
+                    return;
+                }
+                // Fallback: decoded image but no readable pixels / DOM support —
+                // let the GPU generate regular straight-alpha mipmaps.
+                if (cutout) {
+                    texture.generateMipmaps = true;
+                }
                 texture.needsUpdate = true;
             })
             .catch(error => {
@@ -494,9 +514,12 @@ class NaniteContainerTextureLoader implements TextureLoaderLike {
         try {
             return await new Promise<HTMLImageElement>((resolve, reject) => {
                 const image = new Image();
-                image.onload = () => resolve(image);
-                image.onerror = () =>
+                image.onload = () => {
+                    resolve(image);
+                };
+                image.onerror = () => {
                     reject(new Error(`Image 解码失败（texture ${index}, ${mime}）`));
+                };
                 image.src = objectUrl;
             });
         } finally {

@@ -366,7 +366,8 @@ export function simulateRollingCache(slots: ArrayLike<number>, vertexCount: numb
                 : new Int32Array(3);
             const tv = new Int32Array(3);
             for (let k = 0; k < 3; k++) {
-                tv[k] = ((s[k] - numCachedVerts) >>> 0) & 32 ? cached0[s[k] & 31] : cached1[s[k] & 31];
+                tv[k] =
+                    ((s[k] - numCachedVerts) >>> 0) & 32 ? cached0[s[k] & 31] : cached1[s[k] & 31];
             }
             resolved.push({ tri, s, tv });
         }
@@ -410,12 +411,7 @@ export function findConstraintViolation(slots: ArrayLike<number>, cacheSize = 32
     let maxVertexIndex = 0;
     for (let i = 0; i < triCount; i++) {
         // MaxVertexIndex = Max(MaxVertexIndex, Max3(Index0, Index1, Index2));
-        maxVertexIndex = Math.max(
-            maxVertexIndex,
-            slots[i * 3],
-            slots[i * 3 + 1],
-            slots[i * 3 + 2]
-        );
+        maxVertexIndex = Math.max(maxVertexIndex, slots[i * 3], slots[i * 3 + 1], slots[i * 3 + 2]);
         // check(MaxVertexIndex - IndexN < NANITE_CONSTRAINED_CLUSTER_CACHE_SIZE)
         for (let k = 0; k < 3; k++) {
             if (maxVertexIndex - slots[i * 3 + k] >= cacheSize) return i;

@@ -802,6 +802,171 @@ UE 的 `AddPass_NodeAndClusterCull`（NaniteCullRaster.cpp:4500-4625）是**候�
   否则 `occlusionPost` 用例丢 52/8730 条（根候选单线程栈溢出）。改 SUBSTACK 时 counter 的
   每行栈区（`SEED_CAP × SUBSTACK`）与 `m_postWave` 同步放大，容量刚好等于后遍线程数×SUBSTACK。
 
+### 页流式与按需渲染（2026-12-16 落地）
+
+- **规则**：顶点页只在 `NaniteSystem.update()`（渲染帧内）调度，每资产一页在途；MapView 的按需
+  渲染循环必须靠 `NaniteSystem.isStreaming` 保活（视图需要的页在途、或上一帧之后有页解码），
+  页到齐后循环自动回到空闲（实测到齐后 0 帧）。没有这个信号时的症状：加载后相机静止 = 大面积
+  "镂空"（树只剩树干）。
+- **根因不是剔除 / 资产**：淡入一结束循环就停（实测 0 帧），页停在 2–4/N，割集冻结在流式前沿——
+  子页未到齐的 DAG 组按设计画粗父簇。hlod-volume 的 72 棵树瓦片停在 L5/L6 = 116 簇 9198 三角形，
+  页到齐后同一机位 1695 簇 20.7 万三角形。
+- **取证坑**：① `?nooccl=1` 的 A/B 是时间差假象（关遮挡那一次页恰好流得更多）；判断必须回读割集
+  （`readbackForTest` 记录按 mip 分桶）与页数，不能只看截图；② 在帧外强制 `loadNextPage()` 到齐、
+  之后不渲染帧，画面同样停在旧割集；③ 按用户流程复现用真实滚轮（CDP `Input.dispatchMouseEvent`），
+  滚轮一停帧立即停；④ `toDataURL` 可读 IAB 用户页的 WebGPU 画布（`tab.screenshot()` 3s 超时）。
+- **`isStreaming` 只对"视图需要的页"置位**：无字节预算 = 全部；有预算时 = 镜像割的 wanted 页
+  （`streamingOrder`），回填被页 LRU 淘汰的无用页不保活（否则逐页到达 → 再请求帧 → 永不空闲）；
+  加载失败不保活（下一个自然帧照旧重试）。测试 `test/NaniteStreamingKeepAliveTest.ts`。
+- 同一页的另一个真问题：`clusterSphere` 约 60% 的簇不包本簇顶点（最大 42.6 m），而它当时是剔除
+  包围体——树贴屏幕边缘时会丢可见簇。已随「剔除包围体 = 顶点精确盒」修掉（不是镂空的成因）。
+
+### HLOD 跨层"卡一下"= 首次使用构建（2026-12-17 定性并修复）
+
+**定性**（实机归因，hlod-volume 800m→7000m 首次跨 900m 层阈值，修复前约 1.9s 停顿簇）：
+① L1 容器结构主线程解析（structureMs 只盖 Range 取字节，真正的表视图+竞技场分配在
+`new NaniteResource`，此前无计时）＋并发=2 时两容器同帧解析；② 顶点竞技场页上传单帧 166MB
+（u16→f32 展开数倍于压缩页字节）；③ TSL/管线首用编译 182 builders/51 WGSL/148 GPU 管线
+（只占小头；第二次跨阈值三级缓存全命中=0 编译——哨兵/PrewarmCoordinator 管的缓存失效类问题
+与此不同层）；④ ~600MB GPU 缓冲分配（5×126MB 顶点竞技场等）。页解码本身极快（~0.6ms/页）。
+
+**修复**（engine 侧，四处）：
+1. **粗层预加载带**（`HlodSystem.evaluate`）：相机在细层侧、距切层距离 < 2×粗层 fadeRange 时
+   预请求紧邻粗层代理（镜像既有细侧 fade-band 预载规则）；开机在带内即预载。
+2. **代理就绪预热**（`NaniteSystem.prewarm` 队列 + `NaniteRenderer.prewarm` + 代理工厂接线）：
+   每渲染帧排空一个资产，构建割管线/顶点 GPU 缓冲/硬件段/软光栅（UE"注册时建渲染态"语义）。
+   resolve 网格预热期即挂场景（幂等），让 boot 的 compileScene 盖住其材质。
+3. **流式字节预算**（`NaniteSystem.pageBytesBudgetPerFrame`，默认 4MB 压缩字节）：页数预算之外
+   按压缩页字节封顶，避免大页展开的单帧上传洪水（`NaniteAsset.peekNextPage`）。
+4. **解析 CPU 闸门**（`NaniteLoader.enqueueCpu`）：容器解析严格每帧一个（rAF 对齐错帧），
+   `nanitePerf.resourceMs` 新增解析计时。
+
+**实测（修复后）**：首次跨阈值最差帧 716ms→195ms（38 builders/4 programs/8 renderPipes/0
+computePipes——compute 的 WGSL 在开机被既有 PrewarmCoordinator 的 compileComputeAsync 盖住，
+渲染材质残留为 lights 变体无法离场编译）；第二/三次跨阈值全净（≤41ms）；画面/fps 60 不变；
+代价 = 开机多付对侧层的解析+预热（长帧仍在 boot，单次解析 ~300-500ms 是闸门也拆不掉的整块）。
+
+**坑**：曾把"预热排空→重触 MapView 增量编译"接进渲染循环，结果增量 `compileAsync(整场景)` 撞上
+切层+流式中途 → 1545ms 大帧，已回退——增量编译的触发时机（tilesChanged/相机静止）不可与预热
+排空强耦合。`writeBuffer` 计账必须按 `size` 参数（three 传整数组+子区间参数，按 byteLength
+记账会虚报几个 GB）。
+
+### HLOD 远层树冠"网眼"= 代理资产的简化比例（2026-12-17 定案并修复）
+
+- **症状**：簇全在（割集按 mip 分桶是 L0/L1）、页全到齐，但树冠是散点网眼；同一批树 850 m 走 L0（GLB）
+  密实、950 m 切 L1（Nanite）立刻透。
+- **原因**：hlod-volume 的 L1 用 `mesh-simplify`，生成器对每个材质图元用 meshoptimizer
+  `meshopt_SimplifyPrune` 按比例简化；叶片是互不相连的卡片，每个顶点都在开放边上，边塌缩 = 整张卡片
+  消失，L1 只留源三角形的 20%（叶片贴图二值 alpha 只有 15.7% 不透明，像素透光概率 = 0.843^视线上的
+  卡片层数）。hlod-test 的 L1 是 `mesh-merge`（不简化），同距离是密的。
+- **修法（生成端，用户授权改 toolkit）**：`tools/flywave-hlod-tools/src/mesh_simplify.cpp`——alpha 测试
+  材质（glTF `alphaMode` MASK/BLEND）的图元一律 `meshopt_SimplifyLockBorder`，不再 `Prune`；简化器版本号
+  `hlod-simplify-1 → 2` 进瓦片缓存摘要（旧缓存自动失效）。工具自带 ctest 4/4。重建 hlod-volume：两级叶片
+  100% 保留、枝干照常简化；三角形 124 万 → 225 万，266 → 343 MB。实机：默认视角树冠区叶片像素
+  52% → 63%；L1@950m 的叶片像素 = L0@850m 的 105%（距离面积换算后），两级连续。
+- **构建配置**：此前没落盘。92 个实例的摆放是从旧 L0 瓦片用叶片卡片投票反求的（一张保留下来的卡片
+  给出候选变换，同树其余卡片确认；每块瓦片源三角形数与旧缓存逐一相等），配置现存
+  `flywave-web-toolkit/examples/hlod-volume/hlod-build.json`（物种 = `/Users/wh/data/植被` 的 tree*.glb）。
+- **不是这些**：解析 mip（`?viz=mip` 已接近顶；覆盖率保持的 mip 链本来就逐级保持镂空比例）、遮挡剔除、
+  剔除包围盒。TAA 也救不了散点：软光栅读的是抖动前的投影、按需渲染静止即停帧。
+- **同批其它数据集**（hlod-volume-tex512、hlod-instancing-*、hlod-volume-allnanite*）仍是旧简化器生成，
+  要密实需用新生成器重建。hlod-test 示例已加 `?viz=flat|uv|mip|tex|norm`（同 nanite-test）。
+
+### 2026-12-17 晚终版：远景 foliage 三问题的最终解 = 按层门控的形状保持（UE 选项 + 层门控）
+
+（前一轮的自创修法链——构建器"锁定=拒绝"、超编父簇、层停滞守卫——已全部回退，见下方失败
+存档；数据集已恢复并重新生成。）
+
+**最终方案**：`flywave-nanite-tools` 的 `Build()` 层循环按**层门控**应用 UE 自己的
+`ENaniteShapePreservation::PreserveArea`：层簇数 ≤ `FClusterSettings.ShapePreservationCoarseLevelCount`
+（默认 500）的粗侧层级用面积保持，细/中层用普通简化。`ReduceGroup` 增加层保持参数，
+`hlod-build.json` 配置 `shapePreservation: "preserve-area"` 照常填写。全部为本仓扩展（门控本身
+非 UE 原文），已在注释与 README 声明。
+
+**原理**：面积保持的塌缩链会在中层簇里拉出 bark 纹理的长条拉伸三角形（1200 m 视距 = "悬浮
+横枝"），但恰好在最粗几层保留叶冠投影面积（远距离树冠读成"一团"——UE 该选项的设计目的，
+注释 Cluster.cpp:1063-1066 "Legacy foliage technique"）。两个消费距离带消费的是 DAG 的不同层：
+1200 m 割集画细/中层，7–20 km 画最粗几层——门控让两个距离带各取所需。
+
+**实测**（hlod-volume 92 实例巨树林，全距离 fps 60 零报错）：
+- 1200 m：密实彩色森林，无横枝/斜带（横枝区域特写干净）；
+- 7 km / 10 km：带叶色的森林色块；
+- 20 km：树冠团块（树的形状，绿+黄冠团）——此前无 PreserveArea 时同距离 = 几个黑点+竖线
+  （粗层叶三角形简化成不可见细长条，实测截图对照）。
+- 容器 328 MB，5 瓦片 verify 全过，13 层标准 DAG。
+
+**遗留（诚实）**：① `PreserveSurfaceArea` 的门控阈值 500 是本数据集的实测校准值（内容相关）；
+② 远景 blob 上仍有零星枝干暗点（巨树真实枝干，亚像素-几像素级）；③ 门控本身是本仓扩展，
+UE 原文为每网格统一应用——已注释声明。
+
+### （失败存档）2026-12-17 晚：自创修法链的崩溃与全部回退
+
+第一层（代理简化比例）修完用户仍报问题。后续尝试**偏离 UE 的自创修法层层叠加，最终崩溃**，
+已全部回退。此处诚实存档失败链，防止重蹈：
+
+- **运行时 alpha mip 偏置**（`NaniteSoftwareRaster.ts` resolve masked alpha 判定采样
+  `min(mipVar+2, mipMax)`）：**非 UE 原文的自创平台适配**。依据：同机位三方对照软光栅洗色像素
+  33% vs 纯 GLB 5%，`?viz=tex` 证明抠洞/覆盖正确、洗的是通过像素的颜色（像素 mip 4–8 上"刚好
+  过阈值"的叶绿+抗锯齿青边半混纹素）。实测洗色 0.33→0.07。**当前仍在工作树，待用户裁定**（UE
+  的正解 = 材质 Dither Opacity Mask + TAA，本仓按需渲染 TAA 不收敛，见下）。
+- **构建器"锁定=拒绝"**（MeshSimplify 塌缩时任一端点 locked 直接跳过；UE 原文只加 LockPenalty
+  排序）：改变了 UE 的塌缩选择 → **已回退**（flywave-nanite-tools 全部 7 文件与改前快照逐字节
+  一致，ctest 4/4）。
+- **超编父簇 + 层停滞守卫**：为补拒绝语义导致叶密集组无法缩到硬性三角形目标（UE 判失败不产
+  父簇）而自创——产出 UE 从不生成的 2 层扁平 DAG（4026 根簇），运行时 `createBuffer size (12)
+  too large` + GPU 进程崩溃 + 页面卡死。**已回退**。
+- **PreserveArea 撤除与 tree-047/048 删除**：基于未隔离的归因（横枝可能是巨树真实枝干，拉伸带
+  归因混淆）。**构建器已回退，但 hlod-build.json/数据集维持原始版本**（重建配置在
+  `/private/var/tmp/hlod-recover/build/hlod-build.json`，92 实例）。
+- **数据事实（可靠）**：`植被` 的 tree*.glb 源资产高 49–108 m（accessor bounds 实测），两代数据
+  集的树都是百米级——"横枝"是巨树真实枝干在无参照背景下的观感，不是几何错误。
+- **远距离黑点 = 页流式瞬态**（3000 m 流式中只有骨架簇，240/240 页到齐后成实心团）——此判断
+  在 3000 m 实测成立；用户 10 km/10 min 仍黑点未复现定位（其页签已关）。
+- **UE 的正解（本仓缺失的能力）**：远景/中景 foliage 的观感问题，UE 的设计答案是材质
+  **Dither Opacity Mask（STBN 抖动）+ TAA 时域收敛**——稀疏叶覆盖以概率性像素绘制、TAA 收敛为
+  半透明团。本仓按需渲染 TAA 不收敛（软光栅读抖动前投影+静止停帧，既有定案），STBN 在
+  flywave-atmosphere 已有。**这是引擎能力缺口，需要立项移植，不是数据/构建器问题。**
+
+**教训**：自创修法一个补一个（拒绝 → 超编 → 守卫），层层叠加产出 UE 不会生成的 DAG 结构直接
+崩溃。正确路径 = 先实现 UE 的既有机制（dithered mask + TAA），不够再说。
+
+
+
+### 剔除包围体 = 顶点精确盒（2026-12-17 落地）
+
+- **UE 真值**（本地 5.8.4）：`FCluster::Bound()`（`Cluster.cpp:1400-1414`）= 顶点 AABB `Bounds` +
+  Ritter `SphereBounds`（`LODBounds = SphereBounds`）；GPU 数据只带盒：`BoxBoundsCenter = (Min+Max)/2`、
+  `BoxBoundsExtent = (Max−Min)/2`（`NaniteEncode.cpp:155-159`）；簇级剔除 `InitNodeCullingBounds` 取
+  `Cluster.BoxBoundsCenter/Extent`（`NaniteCullingCommon.ush:54-61`）；节点级（是否下探）取
+  `HierarchyNodeSlice.BoxBoundsCenter/Extent` = 组部件的簇盒并集（`Bounds += Cluster.Bounds`，
+  `NaniteEncodePageAssignment.cpp:346-361`；`HNode.Bounds = Part.Bounds`，`NaniteEncodeHierarchy.cpp:239`）。
+  **UE 从不拿 `SphereBounds` 做剔除**——生成器的 `Sphere.h` shim 与 `Sphere.cpp` 逐字一致（`WSqr` 在调整
+  循环外只算一次是 UE 自己的写法），容器里的 `clusterSphere` 就是 UE 会算的值，只是不保证包住顶点。
+- **本仓**（`NaniteCullBounds.ts` + `NaniteCutPipeline`）：容器没有逐簇盒，所以页解码后按同一定义从顶点
+  重建——簇级 = 该簇顶点的 AABB（`writeClusterCullBox`）；节点级 = **整棵子树的并集**（直接子簇自身盒 ∪
+  各子簇节点盒，自底向上，`writeNodeCullBox`）。两张表在 float 缓冲 `fBounds` / `fNode`（各 6 float/簇），
+  `refreshAvailability` 在页位图变化时重建并显式 ranged 上传；页未就绪的部分跳过（不会被画，页到了重建）；
+  未派生前填存储球的立方体占位，走不到判定（`uAvail` 门在前）。CPU 复算入口 `cullBoxFor(c)` /
+  `nodeCullBoxFor(c)`（nanite-test 的 CPU 孪生读它，不再读 `resource.clusterSphere`）。
+- **为什么节点级取子树并集而不是 UE 的"直接子簇并集"**：UE 依赖建树器让簇的几何包住自己的子树；C++
+  工具产出的 DAG 不满足——hlod-volume L1 的根簇自身盒与直接子簇自身盒全在屏外，再下一层的并集却伸进
+  屏幕（p4 根 c403：子簇矩形 x≥1142，孙辈并集 x=1092..1141）。只并直接子簇会把整条管线剔成 0（实测
+  1200/950m 两个机位 p4 drawn=0，10 个簇盖着像素中心）。对嵌套良好的 DAG 两者相等。
+- **证据**（hlod-volume，1142×1230，34 机位 × 三种包围体：精确盒 / 存储球立方体 / 顶点外接球立方体
+  [偏大参照]）：存储球共丢 33 个簇，其中 6 个三角形盖着像素中心（分布在 4 个贴屏幕右缘的机位，
+  单机位最多 2 个，一个盖 86 个像素中心）——但它们都在别的树冠后面，截图逐像素相同（>12% 差异 0 px）；
+  精确盒对偏大参照：33 个机位 0 个可见簇被多剔，1 个机位出现 1 个盖 2 个像素中心的簇（p3#593），
+  同机位单独复测 3 次均为 0，归因相机缓动残留。默认视角下精确盒比存储球少画 12 个整簇在屏外的 p4 簇
+  （152→140），画面不变。派生盒完整性：五条管线全部可用簇的顶点越界轴数 = 0。
+- **排除项**："相机移动后第一帧按上一帧 HZB 误判遮挡、割集缓存把误判冻住"——5 次平移/缩放后强制
+  重割只差 0–2 个簇、0 个盖像素，不成立。
+- **取证坑**：①"顶点外接球的立方体"当紧包围体会把屏外簇判成可见（外接球立方体偏大）——它只能当
+  保守参照，不能当"正确答案"；②`lookAt` 后 1.4s 相机仍在缓动，两次回读机位不同会造出假的"可见缺失"，
+  沉降 ≥3s 并比对 `cullInputsForTest().uvpRows`；③同页切换包围体后必须 `mapView.update()` 请求帧，
+  否则割集不重算（按需渲染），对照变成空操作。
+- 测试：`test/NaniteCullBoundsTest.ts`（盒 / 节点盒表驱动 + 随机包含性）、`NanitePipelineLayoutTest`
+  （两张表的金值偏移）。
+
 ### HZB 判定（UE 原式）与视图槽（2026-12-05 下午落地——此前是自拟的"球投影正方形 + 1.02×/5cm 余量"）
 
 UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`GpuCutPipeline.cullBounds` 逐步对应：
@@ -822,8 +987,9 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
 5. **足迹**（`GetMinDepthFromHZB` 逐采样分支 :167-201）：所选级 x ∈ [x0, min(x0+3, x1)]、y 同理，全部纹素
    取最远表面；`visible ⟺ Rect.Depth >= MinDepth`。本仓金字塔存视轴距离 W（`BuildHZBFurthest` 的 furthest），
    同一投影下与设备深度单调对应：`visible ⟺ W_near <= max(W_footprint)`。无余量、无"投影过大不判"。
-   **剔除包围体 = `Cluster.SphereBounds`（簇自身几何球，`resource.clusterSphere`）外接立方体**，保守包含
-   UE 的 `Cluster.BoxBounds`（本仓资产格式没有逐簇盒）。**不得用 `clusterLodBounds` 做剔除**：UE 里
+   **剔除包围体 = 簇顶点的精确盒**（UE `Cluster.BoxBoundsCenter / BoxBoundsExtent`，2026-12-17 起由
+   解码顶点重建，见「剔除包围体 = 顶点精确盒」；此前用 `Cluster.SphereBounds` 的外接立方体顶替，那个球
+   不保证包住顶点）。**不得用 `clusterLodBounds` 做剔除**：UE 里
    `LODBounds` 对父簇 = 生成组的组球（`ClusterDAG.cpp:1592`），可覆盖整棵树，rect 恒 300px+，HZB 粗 mip
    足迹必然混进背景 → 局部遮挡净剔除恒 0（实测 40m 盒 0 簇；修复后 60m 盒 8683→7094 簇 /
    714846→573043 三角形）。`LODBounds` 只用于 LOD 误差与 `SmallEnoughToDraw` 的
@@ -1079,11 +1245,9 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
   （2026-12-14 复验；修复设计正在起草）。
 - **空闲仍 30 fps**：页面自己的 tick 调度隔帧渲染（见本文「本引擎的派发陷阱」的 `nanite-test`
   tick 条），且空闲 GPU p50 24.6 ms 仍高于 16.7 ms 预算；未进一步调查。
-- **剔除包围体是簇自身几何球的外接立方体**（`NaniteCutPipeline.cullBounds`，`half = vec3(radius)`）：
-  UE 用逐簇精确盒（`Cluster.BoxBounds` / `NaniteCullingCommon.ush`）；且 C++ 构建的资产的
-  `clusterSphere` 并不包含全部顶点（hornbeam 479/697 簇，最远 ~2 m，`sphBad=479/1.995`，
-  `/tmp/nanite-audit-data/table.txt`）。这是与 UE 的保真差，不是黑树冠的成因（后者已由视图
-  尺寸修复解决）。
+- [已修 2026-12-17] **剔除包围体是簇自身几何球的外接立方体**：UE 用逐簇精确盒；C++ 构建的
+  `clusterSphere` 不包全部顶点（hornbeam 479/697 簇）。现由解码顶点重建精确盒，见
+  「剔除包围体 = 顶点精确盒」。它不是黑树冠的成因（后者由视图尺寸修复解决）。
 - **帧中 HZB 在场景 pass 小于绘制缓冲时没有场景深度**（`NaniteRenderer.buildPostHzb` 只在
   深度图尺寸 == 目标尺寸时并入 `sceneDepth`）：预先存在的限制，视图尺寸修复后仍如此。
 - **HZB mip 0 没按 UE 向上取到 2 的幂**：UE 是 `RoundUpToPowerOfTwo(ViewRect.Width())`

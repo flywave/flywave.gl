@@ -112,8 +112,19 @@ export interface SmallEnoughInput {
  *   bVisible      = ProjectedEdgeScale > UniformScale · LODError · LODScale
  *   bUseHWRaster |= ProjectedEdgeScale < HWEdgeScale · |EdgeLength| · LODScaleHW  （FORCE_HW_RASTER 时恒 true）
  */
-export function smallEnoughToDraw(input: SmallEnoughInput): { visible: boolean; useHardwareRaster: boolean } {
-    const { projectedEdgeScaleMin: pes, lodError, edgeLength, uniformScale, maxScale, lodScale, lodScaleHW } = input;
+export function smallEnoughToDraw(input: SmallEnoughInput): {
+    visible: boolean;
+    useHardwareRaster: boolean;
+} {
+    const {
+        projectedEdgeScaleMin: pes,
+        lodError,
+        edgeLength,
+        uniformScale,
+        maxScale,
+        lodScale,
+        lodScaleHW
+    } = input;
     const visible = pes > uniformScale * lodError * lodScale;
     let useHardwareRaster = false;
     if (input.forceHardwareRaster) {
@@ -172,7 +183,11 @@ export function boxCullFrustumPerspective(
     const r2 = col(M, 2);
     const r3 = col(M, 3);
     // PC = (Center − Extent 对应分量带符号) · rows：P000 = M × (Center − Extent, 1)
-    const lo: Vec3 = [centerLocal[0] - extentLocal[0], centerLocal[1] - extentLocal[1], centerLocal[2] - extentLocal[2]];
+    const lo: Vec3 = [
+        centerLocal[0] - extentLocal[0],
+        centerLocal[1] - extentLocal[1],
+        centerLocal[2] - extentLocal[2]
+    ];
     const point = (sx: number, sy: number, sz: number): [number, number, number, number] => {
         const x = lo[0] + (sx ? 2 * extentLocal[0] : 0);
         const y = lo[1] + (sy ? 2 * extentLocal[1] : 0);
@@ -186,8 +201,14 @@ export function boxCullFrustumPerspective(
     };
     // UE 以两个隔离 pass 依次评估 8 个角点；这里逐角点评估，结果相同
     const corners = [
-        point(0, 0, 0), point(0, 0, 1), point(1, 0, 0), point(1, 0, 1),
-        point(1, 1, 0), point(1, 1, 1), point(0, 1, 0), point(0, 1, 1)
+        point(0, 0, 0),
+        point(0, 0, 1),
+        point(1, 0, 0),
+        point(1, 0, 1),
+        point(1, 1, 0),
+        point(1, 1, 1),
+        point(0, 1, 0),
+        point(0, 1, 1)
     ];
     let minW = Number.POSITIVE_INFINITY;
     let maxW = Number.NEGATIVE_INFINITY;
@@ -199,7 +220,12 @@ export function boxCullFrustumPerspective(
         maxW = Math.max(maxW, pc[3]);
         // PlanesMin = min(PlanesMin, float4(PC.xy, -PC.xy) - PC.w)
         const p = [pc[0] - pc[3], pc[1] - pc[3], -pc[0] - pc[3], -pc[1] - pc[3]];
-        planesMin = [Math.min(planesMin[0], p[0]), Math.min(planesMin[1], p[1]), Math.min(planesMin[2], p[2]), Math.min(planesMin[3], p[3])];
+        planesMin = [
+            Math.min(planesMin[0], p[0]),
+            Math.min(planesMin[1], p[1]),
+            Math.min(planesMin[2], p[2]),
+            Math.min(planesMin[3], p[3])
+        ];
         const psx = pc[0] / pc[3];
         const psy = pc[1] / pc[3];
         rectMin = [Math.min(rectMin[0], psx), Math.min(rectMin[1], psy), rectMin[2]];
@@ -268,7 +294,11 @@ export interface MirrorView {
  *     bVisible = ProjectedEdgeScale > UniformScale · LODError · LODScale
  * 两者都 ⟺ LODError · UniformScale · LODScale / pes 与 1 比较。
  */
-export function screenErrorRatio(lodError: number, sphereLocal: ArrayLike<number>, view: MirrorView): number {
+export function screenErrorRatio(
+    lodError: number,
+    sphereLocal: ArrayLike<number>,
+    view: MirrorView
+): number {
     // UE InitNodeCullingBounds → TransformNodeCullingBounds：LOD 球经 LocalToTranslatedWorld 变换到
     // 相机在原点的世界空间，半径乘 NonUniformScale.w（GPU projectEdgeScaleMin 同式）
     const m = view.model;
@@ -283,7 +313,12 @@ export function screenErrorRatio(lodError: number, sphereLocal: ArrayLike<number
     // float2 GetProjectedEdgeScales(…): if (NaniteView.ViewToClip[3][3] >= 1.0f) return float2(1, 1); // Ortho
     const pes = view.ortho
         ? 1
-        : getProjectedEdgeScaleMin(center, sphereLocal[3] * view.maxScale, view.viewForward, view.nearPlane);
+        : getProjectedEdgeScaleMin(
+              center,
+              sphereLocal[3] * view.maxScale,
+              view.viewForward,
+              view.nearPlane
+          );
     if (pes <= 0) {
         // 整个球在近平面后面：UE 判不可见，不贡献细化需求
         return 0;
@@ -371,7 +406,9 @@ export function boxCullFrustumOrtho(
     const rectMax: [number, number, number] = [0, 0, 0];
     for (let i = 0; i < 3; i++) {
         clipDelta[i] =
-            Math.abs(extentLocal[0] * r0[i]) + Math.abs(extentLocal[1] * r1[i]) + Math.abs(extentLocal[2] * r2[i]);
+            Math.abs(extentLocal[0] * r0[i]) +
+            Math.abs(extentLocal[1] * r1[i]) +
+            Math.abs(extentLocal[2] * r2[i]);
         rectMin[i] = centerClip[i] - clipDelta[i];
         rectMax[i] = centerClip[i] + clipDelta[i];
     }
@@ -428,7 +465,8 @@ export function mipLevelForRect(texels: ArrayLike<number>, footprint: number): n
     const mipOffset = Math.log2(footprint) - 1;
     const maxPixelOffset = footprint - 1;
     let level = Math.max(
-        Math.max(firstBitHigh(texels[2] - texels[0]), firstBitHigh(texels[3] - texels[1])) - mipOffset,
+        Math.max(firstBitHigh(texels[2] - texels[0]), firstBitHigh(texels[3] - texels[1])) -
+            mipOffset,
         0
     );
     const spanX = (texels[2] >> level) - (texels[0] >> level);

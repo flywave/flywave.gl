@@ -634,6 +634,21 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         const isDesired = tile.level.index === desiredIndex;
         const isActive = tile.level.index === activeIndex;
         let cover = 0;
+        // Coarse-side preload (mirror of the finer-side fade-band rule below):
+        // while the camera is still on the finer side of a level switch, start
+        // loading the next-coarser level within twice its fadeRange of the
+        // switch distance. The switch frame then pays only what cannot move
+        // earlier (GPU first-use compile), not container parse nor pipeline
+        // construction. In-frustum only: off-screen coarse tiles must not
+        // trigger loads.
+        if (
+            tile.status === "idle" &&
+            tile.level.index === desiredIndex + 1 &&
+            inFrustum &&
+            tile.distance >= tile.level.minVisibleDistance - 2 * tile.level.fadeRange
+        ) {
+            tile.requestProxy();
+        }
         if (inFrustum && (isDesired || isActive)) {
             if (isDesired) {
                 // The direct finer level is part of the same transition: load it

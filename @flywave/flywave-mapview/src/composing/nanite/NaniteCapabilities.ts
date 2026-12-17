@@ -92,8 +92,8 @@ export function detectNaniteCapabilities(renderer: WebGPURenderer): NaniteCapabi
         atomic.native64.length > 0
             ? "native64"
             : atomic.vec2u.length > 0
-              ? "vec2u64"
-              : "fallback32";
+            ? "vec2u64"
+            : "fallback32";
     return {
         compute: true,
         storageBufferAtomics: true,

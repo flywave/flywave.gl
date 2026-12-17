@@ -1,9 +1,9 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 // @ts-nocheck — TSL-typed node graph (same convention as ViewRenderManager)
 
-import { Matrix4, Sphere, Vector2, Vector3 } from 'three/webgpu';
-import type { BufferAttribute, Camera, ComputeNode, Node, Texture } from 'three/webgpu';
-import { IndirectStorageBufferAttribute, StorageBufferAttribute } from 'three/webgpu';
+import { Matrix4, Sphere, Vector2, Vector3 } from "three/webgpu";
+import type { BufferAttribute, Camera, ComputeNode, Node, Texture } from "three/webgpu";
+import { IndirectStorageBufferAttribute, StorageBufferAttribute } from "three/webgpu";
 import {
     Fn,
     If,
@@ -36,7 +36,8 @@ import {
     vec2,
     vec3,
     vec4
-} from 'three/tsl';
+} from "three/tsl";
+import { CULL_BOX_FLOATS, writeClusterCullBox, writeNodeCullBox } from "./NaniteCullBounds";
 import { effectiveMinPixelsPerEdgeHW } from "./NaniteCullingRules";
 import {
     HZB_BASE_TILE,
@@ -46,6 +47,11 @@ import {
     hzbLevels,
     type HzbLevel
 } from "./NaniteHzbLayout";
+import {
+    computeNanitePipelineTableLayout,
+    createNanitePipelineRuntimeUniforms,
+    type NanitePipelineRuntimeUniforms
+} from "./NanitePipelineLayout";
 import type { NaniteInstanceWpo } from "./NaniteWorldPositionOffset";
 import type { NaniteResource } from "./NaniteResource";
 import type { NaniteViewSize } from "./NaniteViewSize";
@@ -54,6 +60,13 @@ import {
     VISIBLE_CLUSTER_COUNTER,
     VISIBLE_CLUSTER_DWORDS
 } from "./NaniteVisibleCluster";
+import { swDispatchChunks } from "./NaniteSwDispatchChunks";
+import {
+    buildQueueCullSteps,
+    resolvePostBinningView,
+    runNaniteComputeBatch,
+    type NaniteComputeDispatch
+} from "./NaniteComputeBatch";
 
 /**
  * GPU 选割 + 视锥剔除 + 可见簇发射（Phase C）。
@@ -124,9 +137,9 @@ export interface ComputeRenderer {
 
 export function supportsCompute(renderer: unknown): renderer is ComputeRenderer {
     return (
-        typeof renderer === 'object' &&
+        typeof renderer === "object" &&
         renderer !== null &&
-        typeof (renderer as { compute?: unknown }).compute === 'function'
+        typeof (renderer as { compute?: unknown }).compute === "function"
     );
 }
 
@@ -241,6 +254,12 @@ interface PostHzbScene {
 export { HZB_BASE_TILE } from "./NaniteHzbLayout";
 /** HZB 足迹采样窗口的边长：GetScreenRect(…, DesiredFootprintPixels = 4)（NaniteCullingCommon.ush:596/:601/:638/:641） */
 export const HZB_FOOTPRINT = 4;
+
+/** 渲染器后端里"原地按区间上传 storage 属性"的那一面（显式 ranged 上传用）。 */
+interface RangeUploadBackend {
+    get?(attribute: StorageBufferAttribute): { buffer?: object } | undefined;
+    updateAttribute?(attribute: StorageBufferAttribute): void;
+}
 /** 空像素（清屏值 0）的视轴距离：任何簇都在它前面 = 不遮挡 */
 const HZB_EMPTY_FAR = 1e9;
 /**
@@ -460,7 +479,8 @@ export function setNaniteDebugFlags(flags: {
 }): void {
     if (flags.skipHzb !== undefined) g_skipHzb = flags.skipHzb;
     if (flags.disableOcclusion !== undefined) g_disableOcclusion = flags.disableOcclusion;
-    if (flags.skipPixelCenter !== undefined) g_uSkipPixelCenter.value = flags.skipPixelCenter ? 1 : 0;
+    if (flags.skipPixelCenter !== undefined)
+        g_uSkipPixelCenter.value = flags.skipPixelCenter ? 1 : 0;
     g_forgeInPlace = flags.forgeInPlace ?? null;
     if (flags.resolveViz !== undefined) g_resolveViz = flags.resolveViz;
 }
@@ -589,18 +609,17 @@ export function buildGpuCutData(resource: NaniteResource): GpuCutData {
         runCount[c] = runs.length / 3 - runOffset[c];
     }
 
-        return {
-            clusterCount,
-            materialCount,
-            runs: new Uint32Array(runs),
-            runOffset,
-            runCount,
-            srcIndex: new Uint32Array(srcIndex)
-        };
-    }
+    return {
+        clusterCount,
+        materialCount,
+        runs: new Uint32Array(runs),
+        runOffset,
+        runCount,
+        srcIndex: new Uint32Array(srcIndex)
+    };
+}
 
 type StorageNode = ReturnType<typeof storage>;
-
 
 /** 金字塔单元的读写器：下标 → 该金字塔里一个 float 单元（下标 = 槽内下标，含开头的 (w, h, base) 表） */
 type HzbCell = (index: Node) => Node;
@@ -643,7 +662,7 @@ interface HzbSlot {
 
 function emptyHzbSlot(): HzbSlot {
     return {
-        key: 'none',
+        key: "none",
         source: null,
         raster: null,
         samples: 1,
@@ -694,7 +713,7 @@ export class NaniteSharedCutResources {
     readonly uDepthB = uniform(1);
     readonly uOcclusion = uniform(0);
     /** 当前激活槽在 hzb 缓冲里的起始 float 下标（内核经 hzAccessor 读金字塔：槽切换不用重编内核） */
-    readonly uHzbOffset = uniform(0, 'uint');
+    readonly uHzbOffset = uniform(0, "uint");
     /** 激活槽的深度来源是否正交投影（设备深度 → 视轴距离的换算分支） */
     readonly uOrthoDepth = uniform(0);
     /**
@@ -702,10 +721,10 @@ export class NaniteSharedCutResources {
      * store 以 `first < uHzbLevels` / `first + j < uHzbLevels` 门控，表由 writeLevelTable 写成
      * 活动尺寸。activateSlot 落值——dispatchHzb / dispatchPostHzb 之前必先激活所属槽。
      */
-    readonly uHzbLevels = uniform(1, 'uint');
+    readonly uHzbLevels = uniform(1, "uint");
     /** 激活槽活动视图的全分辨率像素尺寸（深度来源的取样边界；容量可以大于它） */
-    readonly uHzbViewW = uniform(1, 'uint');
-    readonly uHzbViewH = uniform(1, 'uint');
+    readonly uHzbViewW = uniform(1, "uint");
+    readonly uHzbViewH = uniform(1, "uint");
 
     /**
      * 帧中 HZB（两遍遮挡的后遍用，UE "Nanite.PreviousOccluderHZB"）：主遍光栅后由本帧深度起算的第二座
@@ -715,26 +734,26 @@ export class NaniteSharedCutResources {
     hzbPost: StorageNode;
     hzbPostKernels: ComputeNode[] = [];
     /** 帧中金字塔建成时的深度约定（本帧视图） */
-    readonly uPostDepthA = uniform(0, 'float');
-    readonly uPostDepthB = uniform(1, 'float');
-    readonly uPostOrtho = uniform(0, 'float');
+    readonly uPostDepthA = uniform(0, "float");
+    readonly uPostDepthB = uniform(1, "float");
+    readonly uPostOrtho = uniform(0, "float");
     /**
      * 帧中 HZB 的场景深度输入（UE `BuildHZBFurthest(SceneDepth, RasterizedDepth)` 的 SceneDepth，
      * NaniteCullRaster.cpp:7040-7055）的视距换算系数。本引擎割在场景 pass 之前跑，唯一可得的
      * 场景深度是上一帧那张（与主遍 HZB 同源），系数取它的投影。
      */
-    readonly uPostSceneA = uniform(0, 'float');
-    readonly uPostSceneB = uniform(1, 'float');
-    readonly uPostSceneOrtho = uniform(0, 'float');
+    readonly uPostSceneA = uniform(0, "float");
+    readonly uPostSceneB = uniform(1, "float");
+    readonly uPostSceneOrtho = uniform(0, "float");
     /**
      * 场景深度输入的有效范围（像素；0 = 不参与）。UE 的 `BuildHZBFurthest(SceneDepth,
      * RasterizedDepth)` 两项都按同一个 ViewRect 建塔，范围外的像素没有场景深度 —— 它们按"远"
      * 处理（不并入光栅深度），与旧实现"尺寸不一致就整张丢弃"逐像素一致。范围是 uniform，
      * 所以 FSR 跨过 1.0 时不再重编帧中 HZB（旧键里带 sceneDepth 的 id/尺寸，跨界一次重建一次）。
      */
-    readonly uPostSceneW = uniform(0, 'uint');
-    readonly uPostSceneH = uniform(0, 'uint');
-    private m_postHzbKey = '';
+    readonly uPostSceneW = uniform(0, "uint");
+    readonly uPostSceneH = uniform(0, "uint");
+    private m_postHzbKey = "";
     private readonly m_postHzbRebuildListeners: Array<() => void> = [];
 
     /**
@@ -762,7 +781,7 @@ export class NaniteSharedCutResources {
         this.m_slots.push(emptyHzbSlot());
         this.rebuildAll();
         this.rebuildHzbPost(null, 1, 1, null);
-        this.hzbDebug = storage(this.hzbDebugAttr, 'uint', 8).toAtomic();
+        this.hzbDebug = storage(this.hzbDebugAttr, "uint", 8).toAtomic();
     }
 
     /** 当前激活槽的内核（只读；派发用 dispatchHzb） */
@@ -828,9 +847,9 @@ export class NaniteSharedCutResources {
         const current = this.m_slots[slot] ?? emptyHzbSlot();
         const e = current.source?.projection.elements;
         const coefficients =
-            current.source && current.kernels.length > 0 ?
-                { depthA: e?.[10] ?? 0, depthB: e?.[14] ?? 1, ortho: current.ortho }
-            :   current.built;
+            current.source && current.kernels.length > 0
+                ? { depthA: e?.[10] ?? 0, depthB: e?.[14] ?? 1, ortho: current.ortho }
+                : current.built;
         if (g_disableOcclusion || !coefficients) {
             return null;
         }
@@ -849,9 +868,7 @@ export class NaniteSharedCutResources {
 
     /** 读帧中金字塔的访问器（后遍内核用） */
     hzPostAccessor(): HzbReader {
-        return this.postInPlace
-            ? this.hzAccessor()
-            : index => this.hzbPost.element(uint(index));
+        return this.postInPlace ? this.hzAccessor() : index => this.hzbPost.element(uint(index));
     }
 
     private hzAt(index: Node): Node {
@@ -913,7 +930,7 @@ export class NaniteSharedCutResources {
         const rawWidth = image?.width ?? 0;
         const rawHeight = image?.height ?? 0;
         if (!source || !tex || !(rawWidth > 0) || !(rawHeight > 0)) {
-            if (current.key !== 'none') {
+            if (current.key !== "none") {
                 this.m_slots[slot] = emptyHzbSlot();
                 this.rebuildAll();
             }
@@ -927,9 +944,13 @@ export class NaniteSharedCutResources {
             height,
             rasterContext ? wholeExtent(rasterContext.height) : height
         );
-        const backend = (renderer as unknown as {
-            backend?: { utils?: { getTextureSampleData?(t: Texture): { primarySamples: number } } };
-        }).backend;
+        const backend = (
+            renderer as unknown as {
+                backend?: {
+                    utils?: { getTextureSampleData?(t: Texture): { primarySamples: number } };
+                };
+            }
+        ).backend;
         let samples = 1;
         try {
             samples =
@@ -942,14 +963,14 @@ export class NaniteSharedCutResources {
             // WebGPU 多采样深度附件不能采样：HZB 全 0（天空）→ 遮挡剔除静默失效
             this.m_msaaWarned = true;
             console.warn(
-                '[nanite] 深度纹理为多采样（samples=%d），无法被 compute 采样，遮挡剔除禁用——把场景 AA 配成 taa/smaa 单采样 pass',
+                "[nanite] 深度纹理为多采样（samples=%d），无法被 compute 采样，遮挡剔除禁用——把场景 AA 配成 taa/smaa 单采样 pass",
                 samples
             );
         }
         // 键 = 来源对象身份 + 采样数。尺寸不进键：UE 的 HZB 布局只依赖 HZBSize 这个 uniform
         // （NaniteCullRaster.cpp:6788），而 FSR 每改一次比例就换一次场景 pass 尺寸——键里带尺寸
         // 就是每步一次缓冲重建 + 全管线内核重建。
-        const key = `${samples}#${(tex as { id?: number }).id ?? ''}`;
+        const key = `${samples}#${(tex as { id?: number }).id ?? ""}`;
         if (key === current.key) {
             // 同一张纹理：投影系数来源（相机每帧可变）与容量 / 活动尺寸
             current.source = source;
@@ -1008,30 +1029,29 @@ export class NaniteSharedCutResources {
             this.m_slots.push(emptyHzbSlot());
         }
         const current = this.m_slots[slot];
-        const key = source ? `raster:${source.id}:${source.width}x${source.height}` : 'none';
+        const key = source ? `raster:${source.id}:${source.width}x${source.height}` : "none";
         if (key === current.key) {
             return;
         }
-        this.m_slots[slot] =
-            source ?
-                {
-                    key,
-                    source: null,
-                    raster: source,
-                    samples: 1,
-                    width: wholeExtent(source.width),
-                    height: wholeExtent(source.height),
-                    // 阴影视图的尺寸就是 raster 上下文（阴影图集没有动态分辨率）：容量 = 精确尺寸，
-                    // 与旧的逐槽布局逐字节一致
-                    capWidth: wholeExtent(source.width),
-                    capHeight: wholeExtent(source.height),
-                    ortho: source.ortho,
-                    built: null,
-                    offset: current.offset,
-                    kernels: [],
-                    postKernels: []
-                }
-            :   emptyHzbSlot();
+        this.m_slots[slot] = source
+            ? {
+                  key,
+                  source: null,
+                  raster: source,
+                  samples: 1,
+                  width: wholeExtent(source.width),
+                  height: wholeExtent(source.height),
+                  // 阴影视图的尺寸就是 raster 上下文（阴影图集没有动态分辨率）：容量 = 精确尺寸，
+                  // 与旧的逐槽布局逐字节一致
+                  capWidth: wholeExtent(source.width),
+                  capHeight: wholeExtent(source.height),
+                  ortho: source.ortho,
+                  built: null,
+                  offset: current.offset,
+                  kernels: [],
+                  postKernels: []
+              }
+            : emptyHzbSlot();
         this.rebuildAll();
     }
 
@@ -1046,9 +1066,9 @@ export class NaniteSharedCutResources {
         const current = this.m_slots[slot] ?? emptyHzbSlot();
         const e = current.source?.projection.elements;
         const coefficients =
-            current.source && current.kernels.length > 0 ?
-                { depthA: e?.[10] ?? 0, depthB: e?.[14] ?? 1, ortho: current.ortho }
-            :   current.built;
+            current.source && current.kernels.length > 0
+                ? { depthA: e?.[10] ?? 0, depthB: e?.[14] ?? 1, ortho: current.ortho }
+                : current.built;
         if (g_disableOcclusion || !coefficients) {
             this.m_lastOcclusion = false;
             this.uOcclusion.value = 0;
@@ -1114,7 +1134,7 @@ export class NaniteSharedCutResources {
         });
         this.m_hzbData = data;
         this.hzbAttr = new StorageBufferAttribute(data, 1);
-        this.hzb = storage(this.hzbAttr, 'float', total);
+        this.hzb = storage(this.hzbAttr, "float", total);
     }
 
     /** 把某槽的活动 (w, h, base) 表写进 data（缓冲重建路径：新数组首帧整块上传） */
@@ -1144,12 +1164,14 @@ export class NaniteSharedCutResources {
         }
         this.writeLevelTableInto(data, slot);
         const count = hzbLevelCount(slot.width, slot.height) * 3;
-        const backend = (renderer as unknown as {
-            backend?: {
-                get?(attribute: unknown): { buffer?: unknown } | undefined;
-                updateAttribute?(attribute: unknown): void;
-            };
-        }).backend;
+        const backend = (
+            renderer as unknown as {
+                backend?: {
+                    get?(attribute: unknown): { buffer?: unknown } | undefined;
+                    updateAttribute?(attribute: unknown): void;
+                };
+            }
+        ).backend;
         this.hzbAttr.addUpdateRange(slot.offset, count);
         if (backend?.updateAttribute && backend.get?.(this.hzbAttr)?.buffer) {
             // updateAttribute 自己清 ranges、不动 version：不会再触发"绑定刷新时整块重传"
@@ -1225,8 +1247,8 @@ export class NaniteSharedCutResources {
             return true;
         }
         if (!source) {
-            if (this.m_postHzbKey !== 'none') {
-                this.m_postHzbKey = 'none';
+            if (this.m_postHzbKey !== "none") {
+                this.m_postHzbKey = "none";
                 this.rebuildHzbPost(null, 1, 1, null);
             }
             return false;
@@ -1245,7 +1267,7 @@ export class NaniteSharedCutResources {
         // uPostSceneW/H —— FSR 跨 1.0 时场景深度从"有效范围 0（整张按视图外 = 远）"变成"参与合并"
         // 只是这两个 uniform 换值，内核不重编；旧键里有场景深度尺寸，每逢跨界重建一次帧中 HZB。
         const key = `${source.id}:${source.width}x${source.height}:s${
-            scene ? ((scene.texture as { id?: number }).id ?? 't') : 'none'
+            scene ? (scene.texture as { id?: number }).id ?? "t" : "none"
         }`;
         if (key === this.m_postHzbKey) {
             return true;
@@ -1310,7 +1332,7 @@ export class NaniteSharedCutResources {
             floats[l * 3 + 1] = level.h;
             floats[l * 3 + 2] = level.base;
         });
-        this.hzbPost = bufferOf(floats, 'float');
+        this.hzbPost = bufferOf(floats, "float");
         const cell: HzbCell = index => this.hzbPost.element(uint(index));
         this.hzbPostKernels = source
             ? this.buildHzbChain(
@@ -1354,11 +1376,12 @@ export class NaniteSharedCutResources {
             this.fillActive(renderer, g_forgeInPlace.post);
             return;
         }
-        const kernels =
-            this.postInPlace ?
-                (this.m_slots[this.m_activeSlot]?.postKernels ?? [])
-            :   this.hzbPostKernels;
-        for (const kernel of kernels) renderer.compute(kernel);
+        const kernels = this.postInPlace
+            ? this.m_slots[this.m_activeSlot]?.postKernels ?? []
+            : this.hzbPostKernels;
+        if (kernels.length > 0) {
+            renderer.compute(kernels);
+        }
     }
 
     /** 诊断：把激活槽金字塔的**活动**格子区（容量级表之后、活动布局结束之前）整体写成常量 */
@@ -1367,8 +1390,7 @@ export class NaniteSharedCutResources {
         if (!slot) return;
         // 表长 = 容量级数 × 3（缓冲按容量分配）；活动格子从容量表之后开始
         const tableFloats = hzbLevelCount(slot.capWidth, slot.capHeight) * 3;
-        const cells =
-            hzbActiveEnd(hzbLevels(slot.width, slot.height)) - tableFloats;
+        const cells = hzbActiveEnd(hzbLevels(slot.width, slot.height)) - tableFloats;
         if (cells <= 0) return;
         const fill = Fn(() => {
             this.hzAt(uint(tableFloats).add(instanceIndex)).assign(float(value));
@@ -1389,7 +1411,9 @@ export class NaniteSharedCutResources {
         if (!slot) {
             return;
         }
-        for (const kernel of slot.kernels) renderer.compute(kernel);
+        if (slot.kernels.length > 0) {
+            renderer.compute(slot.kernels);
+        }
         if (slot.kernels.length > 0 || !slot.raster || !this.postInPlace) {
             return;
         }
@@ -1443,7 +1467,10 @@ export class NaniteSharedCutResources {
                     // three r187 的 textureLoad 直接吃整数纹素坐标；多重采样深度纹理第 3 参数 = 采样点
                     for (let s = 0; s < samples; s++) {
                         const d = textureLoad(depthTexture, ivec2(int(px), int(py)), s);
-                        farthestSample = max(farthestSample, this.viewDistanceOf(d, uA, uB, uOrtho));
+                        farthestSample = max(
+                            farthestSample,
+                            this.viewDistanceOf(d, uA, uB, uOrtho)
+                        );
                     }
                     far = max(
                         far,
@@ -1484,7 +1511,7 @@ export class NaniteSharedCutResources {
                         .mul(uint(width))
                         .add(min(px, uint(width - 1)));
                     let distance = this.viewDistanceOf(
-                        bitcast(depthWord(index), 'float'),
+                        bitcast(depthWord(index), "float"),
                         uA,
                         uB,
                         uOrtho
@@ -1498,7 +1525,10 @@ export class NaniteSharedCutResources {
                         const inside = px.lessThan(scene.uW).and(py.lessThan(scene.uH));
                         const sceneDepth = textureLoad(
                             scene.texture,
-                            ivec2(int(min(px, sceneW.sub(uint(1)))), int(min(py, sceneH.sub(uint(1))))),
+                            ivec2(
+                                int(min(px, sceneW.sub(uint(1)))),
+                                int(min(py, sceneH.sub(uint(1))))
+                            ),
                             0
                         );
                         distance = select(
@@ -1538,11 +1568,7 @@ export class NaniteSharedCutResources {
             const index = uint(base)
                 .add(min(y, uint(h.sub(int(1)))).mul(uint(w)))
                 .add(min(x, uint(w.sub(int(1)))));
-            return select(
-                x.lessThan(uint(w)).and(y.lessThan(uint(h))),
-                read(index),
-                float(0.0)
-            );
+            return select(x.lessThan(uint(w)).and(y.lessThan(uint(h))), read(index), float(0.0));
         };
     }
 
@@ -1584,15 +1610,26 @@ export class NaniteSharedCutResources {
         const debugStore = this.hzbDebug;
         const body = (): void => {
             // 诊断中心 = 活动第 0 级的中心格（读活动表；容量 = 活动时与旧值相同）
-            const centerX = debug ? int(this.hzAt(uint(0))).div(int(2)).toVar() : null;
-            const centerY = debug ? int(this.hzAt(uint(1))).div(int(2)).toVar() : null;
+            const centerX = debug
+                ? int(this.hzAt(uint(0)))
+                      .div(int(2))
+                      .toVar()
+                : null;
+            const centerY = debug
+                ? int(this.hzAt(uint(1)))
+                      .div(int(2))
+                      .toVar()
+                : null;
             const load = loadBlock();
             const loaded: Node[][] = [];
             for (let cy = 0; cy < side; cy++) {
                 const row: Node[] = [];
                 for (let cx = 0; cx < side; cx++) {
                     row.push(
-                        load(bx.mul(uint(side)).add(uint(cx)), by.mul(uint(side)).add(uint(cy))).toVar()
+                        load(
+                            bx.mul(uint(side)).add(uint(cx)),
+                            by.mul(uint(side)).add(uint(cy))
+                        ).toVar()
                     );
                 }
                 loaded.push(row);
@@ -1636,7 +1673,9 @@ export class NaniteSharedCutResources {
                             const value = levelGrid[gy][gx];
                             const x = originX.add(uint(gx));
                             const y = originY.add(uint(gy));
-                            const index = uint(levelBase).add(y.mul(uint(levelW))).add(x);
+                            const index = uint(levelBase)
+                                .add(y.mul(uint(levelW)))
+                                .add(x);
                             If(x.lessThan(uint(levelW)).and(y.lessThan(uint(levelH))), () => {
                                 cell(index).assign(value);
                                 if (debug && j === 0) {
@@ -1655,10 +1694,7 @@ export class NaniteSharedCutResources {
                                     If(value.lessThan(float(1e6)), () => {
                                         atomicAdd(debugStore.element(uint(2)), uint(1));
                                     });
-                                    atomicMin(
-                                        debugStore.element(uint(3)),
-                                        bitcast(value, "uint")
-                                    );
+                                    atomicMin(debugStore.element(uint(3)), bitcast(value, "uint"));
                                 }
                             });
                         }
@@ -1736,7 +1772,7 @@ interface BoxCullRect {
 }
 
 /** 一维标量存储缓冲；array 直接成为属性的底层数组（零拷贝） */
-function bufferOf(array: Float32Array | Uint32Array, type: 'float' | 'uint'): StorageNode {
+function bufferOf(array: Float32Array | Uint32Array, type: "float" | "uint"): StorageNode {
     const attr = new StorageBufferAttribute(array as unknown as number, 1);
     return storage(attr, type, array.length);
 }
@@ -1812,6 +1848,12 @@ export class GpuCutPipeline {
      */
     readonly visibleClustersAttr: StorageBufferAttribute;
     readonly maxVisibleClusters: number;
+    /**
+     * 内核可见的资产布局（表内字段偏移 + 各容量），全部是 uniform；数值孪生留在原字段给 CPU 用。
+     * 内核里写字面量会让每个资产生成一套独立 WGSL（three 按 WGSL 文本缓存程序）→ 新资产
+     * 首帧 GPU 全量重编译。见 NanitePipelineLayout。
+     */
+    layout!: NanitePipelineRuntimeUniforms;
     /** 模型包围球（资源局部；每个材质段 Mesh 的 geometry 共用） */
     readonly bounds: Sphere;
 
@@ -1849,7 +1891,7 @@ export class GpuCutPipeline {
     private readonly m_modelsData: Float32Array;
     private readonly m_modelsAttr: StorageBufferAttribute;
     private readonly m_models: StorageNode;
-    private readonly m_uInstances = uniform(0, 'uint');
+    private readonly m_uInstances = uniform(0, "uint");
 
     // ---- 候选队列（UE NodeAndClusterCull / PersistentNodeAndClusterCull 的候选驱动模型） ----
     /**
@@ -1866,10 +1908,6 @@ export class GpuCutPipeline {
     private readonly m_nodeArgs: IndirectStorageBufferAttribute[] = [];
     /** 资源的最大 mip 级 + 1：从根下探到叶的层数（多派发几层空派发无成本） */
     private readonly m_maxTraversalLevels: number;
-    private readonly uQueueRead = uniform(0, 'uint');
-    private readonly uQueueWrite = uniform(0, 'uint');
-    private readonly uQueueReadSlot = uniform(0, 'uint');
-    private readonly uQueueWriteSlot = uniform(0, 'uint');
 
     // ---- 只读数据（两个打包缓冲 + 源索引） ----
     /** [lodBounds 4N][sphereBounds 4N][lodError N][groupLodBounds 4G][groupLodError G][edgeLen N] */
@@ -1882,12 +1920,32 @@ export class GpuCutPipeline {
      */
     private readonly m_fLodBounds = 0;
     /**
-     * 每簇自身几何球（UE `FCluster.SphereBounds`，Cluster.cpp:1413 `SphereBounds = FSphere3f(Positions)`）。
-     * UE 的剔除包围体是 `Cluster.BoxBounds`（自身几何盒，NaniteCullingCommon.ush:54-61
-     * `InitNodeCullingBounds` 取 BoxBoundsCenter/Extent）；本仓资产格式没有逐簇盒，用同一簇的自身几何球
-     * 作保守包含体（球隐含盒），层级节点盒同理。LOD 判据仍走 {@link m_fLodBounds}。
+     * 每簇剔除包围盒（UE `Cluster.BoxBoundsCenter / BoxBoundsExtent`，六个 float：中心 xyz + 半长 xyz）。
+     * UE 的 `FCluster::Bound()` 用簇顶点位置长出这个精确盒，剔除只认它（NaniteCullingCommon.ush
+     * `InitNodeCullingBounds`）；容器里的 `clusterSphere` 是 UE 的 Ritter 球（`Sphere.cpp`
+     * `ConstructFromPoints`，拟合判据沿用初始半径，不保证包住顶点），UE 从不拿它剔除。
+     * 容器没有逐簇盒，所以页解码后按同一定义从顶点重建（见 `refreshAvailability` 与
+     * {@link writeClusterCullBox}）；页未就绪的簇填存储球的立方体占位——它们被页可用性门控，
+     * 走不到剔除判定。LOD 判据仍走 {@link m_fLodBounds}。
      */
-    private readonly m_fSphere = 0;
+    private readonly m_fBounds = 0;
+    /**
+     * 每簇的节点剔除盒（UE `HierarchyNodeSlice.BoxBoundsCenter / BoxBoundsExtent` 的保守超集，六个
+     * float）。UE 用生成组各子簇自身盒的并集（`Bounds += Cluster.Bounds`，NaniteEncodePageAssignment.cpp；
+     * `HNode.Bounds = Part.Bounds`，NaniteEncodeHierarchy.cpp），并依赖建树器让簇的几何包住自己的子树。
+     * 本仓取整棵子树的并集（子簇自身盒 ∪ 子簇节点盒）：C++ 工具产出的 DAG 不满足那个嵌套假设，
+     * 只并直接子簇会把下面还有可见后代的子树整棵剪掉。遍历判"是否下探"时只认它——父簇自身
+     * 简化后的几何可能远小于子树，拿它做门会误剪可见子簇。见 {@link NaniteCullBounds}。
+     */
+    private readonly m_fNode = 0;
+    /** 剔除包围盒表的 CPU 镜像（float 缓冲同一块内存，[中心 xyz, 半长 xyz] × 簇） */
+    private readonly m_cullBox: Float32Array;
+    /** 节点剔除盒表的 CPU 镜像（同上） */
+    private readonly m_nodeBox: Float32Array;
+    /** 节点盒已写出的簇（子树里还没有任何已派生部分的节点保持占位） */
+    private readonly m_nodeBoxWritten: Uint8Array;
+    /** 已从顶点重建包围盒的簇（页被淘汰后复位） */
+    private readonly m_boxDerived: Uint8Array;
     private readonly m_fLodError = 0;
     private readonly m_fGroupLodBounds = 0;
     private readonly m_fGroupLodError = 0;
@@ -1961,7 +2019,7 @@ export class GpuCutPipeline {
      */
     readonly postStartsAttr = new StorageBufferAttribute(MAX_CULL_VIEWS * 2, 1, Uint32Array);
     /** 后遍当前处理的视图号（renderer 在钩 v 前设置） */
-    readonly uPostView = uniform(0, 'uint');
+    readonly uPostView = uniform(0, "uint");
     private m_binMetaPost: StorageNode;
     private m_binMetaPostRead: StorageNode;
     private m_binDataPost: StorageNode;
@@ -2011,7 +2069,7 @@ export class GpuCutPipeline {
     /** r.Nanite.MinPixelsPerEdgeHW（可调） */
     private readonly m_uHwPx = uniform(NANITE_MIN_PIXELS_PER_EDGE_HW);
     /** bit m = 材质 m 是 BLEND（UE bTranslucent：半透明只走硬件光栅，NaniteRasterBinning.usf:427-431） */
-    private readonly m_uBlendMask = uniform(0, 'uint');
+    private readonly m_uBlendMask = uniform(0, "uint");
     /** RenderFlags & NANITE_RENDER_FLAG_FORCE_HW_RASTER：SmallEnoughToDraw 里 bUseHWRaster 直接置 true */
     private readonly m_uForceHW = uniform(0);
     private m_forceHardwareRaster = false;
@@ -2051,7 +2109,7 @@ export class GpuCutPipeline {
     static readonly COUNTER_HEAD = 6;
 
     /** 视图指纹（见 updateInstances 缓存注释）：一致时跳过整条割管线 */
-    private m_viewKey = '';
+    private m_viewKey = "";
     /**
      * 最近一次派生可用性缓冲时的 `resource.pageBitmapGeneration`（-1 = 还没派生过）。
      * 相同 = 页集合没变：avail / groupResident / arenaBase 逐位不变，refreshAvailability 直接返回。
@@ -2070,7 +2128,8 @@ export class GpuCutPipeline {
     }
 
     private readonly m_resetKernel: ComputeNode;
-    private m_mainKernel: ComputeNode;
+    /** 节点内核两半区置换：[0] 读半区 0 / 写半区 1，[1] 读半区 1 / 写半区 0（常量参数，可同批派发） */
+    private readonly m_mainKernels: ComputeNode[] = [];
     /**
      * 候选驱动的主遍割集（UE NodeAndClusterCull）：
      * 种子内核（一线程一实例把根节点入队）→ 逐层间接派发的节点内核（一线程一候选节点）。
@@ -2103,6 +2162,8 @@ export class GpuCutPipeline {
     /** 软光栅派发参数（[SW,1,1]）按视图的小内核：每内核只绑 1+M 个缓冲（finalize 拆分，见其注释） */
     private readonly m_swDispatchViewKernels: ComputeNode[] = [];
     private readonly m_swDispatchPostViewKernels: ComputeNode[] = [];
+    /** 后遍按视图拆表：多视图钩只派发本视图的 [SW,1,1] 参数内核 */
+    private readonly m_swDispatchPostViewKernelsByView: ComputeNode[][] = [];
     private readonly m_binCountPostKernel: ComputeNode;
     private readonly m_reservePostKernel: ComputeNode;
     private m_finalizePostKernel: ComputeNode;
@@ -2113,6 +2174,43 @@ export class GpuCutPipeline {
     /** UE RasterGroupReserve；UE RasterGroupFinalize（每个光栅组一个内核：该组的派发缓冲是独立缓冲，下标须在构建期固定） */
     private readonly m_reserveKernel: ComputeNode;
     private m_finalizeKernel: ComputeNode;
+
+    /**
+     * All compute kernels owned by this pipeline, including the shared HZB
+     * kernels. Deduplicated because the active HZB slot may share arrays.
+     */
+    get computeNodes(): ComputeNode[] {
+        const nodes: Array<ComputeNode | undefined> = [
+            this.m_resetKernel,
+            ...this.m_mainKernels,
+            this.m_seedKernel,
+            this.m_queueClearKernel,
+            ...this.m_queueArgsKernels,
+            this.m_postKernel,
+            ...this.m_shared.hzbKernels,
+            this.m_safeArgsKernel,
+            this.m_captureMainCountsKernel,
+            this.m_resetPostAllocatorKernel,
+            this.m_safeArgsPostKernel,
+            ...this.m_swDispatchViewKernels,
+            ...this.m_swDispatchPostViewKernels,
+            this.m_binCountPostKernel,
+            this.m_reservePostKernel,
+            this.m_finalizePostKernel,
+            this.m_binScatterPostKernel,
+            this.m_binCountKernel,
+            this.m_binScatterKernel,
+            this.m_reserveKernel,
+            this.m_finalizeKernel
+        ];
+        const out: ComputeNode[] = [];
+        for (const node of nodes) {
+            if (node != null && !out.includes(node)) {
+                out.push(node);
+            }
+        }
+        return out;
+    }
 
     /** prepareInstances 成功帧的实例数（dispatchMain 按此精确派发） */
     private m_activeInstanceCount = 0;
@@ -2158,31 +2256,42 @@ export class GpuCutPipeline {
             this.m_maxTraversalLevels = maxMipLevel + 1;
         }
 
-    // ---- uint 打包缓冲 ----
-    this.m_uConsumer = n;
-    this.m_uRunOffset = 2 * n;
-    this.m_uRunCount = 3 * n;
-    this.m_uRuns = 4 * n;
-    this.m_uPageOf = 4 * n + data.runs.length;
-    this.m_uGroupMaxPage = this.m_uPageOf + n;
-        // 层级遍历（UE HierarchyTraversal）：组的子簇表 + 根簇表
-        this.m_uGroupChildOff = this.m_uGroupMaxPage + groups;
-        this.m_uGroupChildren = this.m_uGroupChildOff + groups + 1;
+        // ---- uint 打包缓冲 ----
+        // 表内字段偏移随资产（簇数 / 组数 / run 数）变化：CPU 按布局填表，内核经 layout 的
+        // uniform 读同一组数——写进着色器的字面量会让每个资产生成一套独立 WGSL
+        // （见 NanitePipelineLayout）
         let childTotal = 0;
         for (let g = 0; g < groups; g++) childTotal += resource.groupChildren(g).length;
         this.m_rootCount = resource.rootClusters.length;
-        this.m_uRoots = this.m_uGroupChildren + childTotal;
-        this.m_uSrcIndexOff = this.m_uRoots + this.m_rootCount;
+        const tables = computeNanitePipelineTableLayout({
+            clusterCount: n,
+            groupCount: groups,
+            runCount: data.runs.length,
+            groupChildTotal: childTotal,
+            rootCount: this.m_rootCount,
+            srcIndexCount: data.srcIndex.length
+        });
+        this.m_uConsumer = tables.uConsumer;
+        this.m_uRunOffset = tables.uRunOffset;
+        this.m_uRunCount = tables.uRunCount;
+        this.m_uRuns = tables.uRuns;
+        this.m_uPageOf = tables.uPageOf;
+        this.m_uGroupMaxPage = tables.uGroupMaxPage;
+        // 层级遍历（UE HierarchyTraversal）：组的子簇表 + 根簇表
+        this.m_uGroupChildOff = tables.uGroupChildOff;
+        this.m_uGroupChildren = tables.uGroupChildren;
+        this.m_uRoots = tables.uRoots;
+        this.m_uSrcIndexOff = tables.uSrcIndexOff;
         // 每簇可用位（1=页已加载）+ 每组已加载簇计数：流式闸门逐页化。
         // 由 pageBitmap 派生（见 refreshAvailability，按 pageBitmapGeneration 门控），淘汰清位即生效。
-        this.m_uAvail = this.m_uSrcIndexOff + data.srcIndex.length;
-        this.m_uGroupResident = this.m_uAvail + n;
-        this.m_uGroupSpan = this.m_uGroupResident + groups;
-        this.m_uArenaBase = this.m_uGroupSpan + groups;
-        this.m_uTriStart = this.m_uArenaBase + n;
-        this.m_uTriCount = this.m_uTriStart + n;
-        this.m_uNumVerts = this.m_uTriCount + n;
-        const uints = new Uint32Array(this.m_uNumVerts + n);
+        this.m_uAvail = tables.uAvail;
+        this.m_uGroupResident = tables.uGroupResident;
+        this.m_uGroupSpan = tables.uGroupSpan;
+        this.m_uArenaBase = tables.uArenaBase;
+        this.m_uTriStart = tables.uTriStart;
+        this.m_uTriCount = tables.uTriCount;
+        this.m_uNumVerts = tables.uNumVerts;
+        const uints = new Uint32Array(tables.uintCount);
         for (let c = 0; c < n; c++) {
             const gen = resource.clusterGeneratingGroup(c);
             const consumer = resource.clusterConsumerGroup(c);
@@ -2222,26 +2331,36 @@ export class GpuCutPipeline {
         }
         uints.set(data.srcIndex, this.m_uSrcIndexOff);
         this.m_uintsAttr = new StorageBufferAttribute(uints as unknown as number, 1);
-        this.m_uints = storage(this.m_uintsAttr, 'uint', uints.length).toReadOnly();
+        this.m_uints = storage(this.m_uintsAttr, "uint", uints.length).toReadOnly();
 
         // ---- float 打包缓冲 ----
-        this.m_fSphere = 4 * n;
-        this.m_fLodError = 8 * n;
-        this.m_fGroupLodBounds = 9 * n;
-        this.m_fGroupLodError = 9 * n + 4 * groups;
-        this.m_fEdgeLen = 9 * n + 5 * groups;
-        const floats = new Float32Array(10 * n + 5 * groups);
+        this.m_fBounds = tables.fBounds;
+        this.m_fNode = tables.fNode;
+        this.m_fLodError = tables.fLodError;
+        this.m_fGroupLodBounds = tables.fGroupLodBounds;
+        this.m_fGroupLodError = tables.fGroupLodError;
+        this.m_fEdgeLen = tables.fEdgeLen;
+        const floats = new Float32Array(tables.floatCount);
         for (let c = 0; c < n; c++) {
             const b = resource.clusterLodBounds(c);
             floats[c * 4] = b[0];
             floats[c * 4 + 1] = b[1];
             floats[c * 4 + 2] = b[2];
             floats[c * 4 + 3] = b[3];
+            // 剔除盒占位 = 容器存储球的立方体；页就绪的簇在首次 refreshAvailability 时换成顶点精确盒
             const s = resource.clusterSphere(c);
-            floats[this.m_fSphere + c * 4] = s[0];
-            floats[this.m_fSphere + c * 4 + 1] = s[1];
-            floats[this.m_fSphere + c * 4 + 2] = s[2];
-            floats[this.m_fSphere + c * 4 + 3] = s[3];
+            const box = this.m_fBounds + c * CULL_BOX_FLOATS;
+            floats[box] = s[0];
+            floats[box + 1] = s[1];
+            floats[box + 2] = s[2];
+            floats[box + 3] = s[3];
+            floats[box + 4] = s[3];
+            floats[box + 5] = s[3];
+            // 节点盒占位同理：子页全部就绪前走不到节点级判定
+            floats.set(
+                floats.subarray(box, box + CULL_BOX_FLOATS),
+                this.m_fNode + c * CULL_BOX_FLOATS
+            );
             floats[this.m_fLodError + c] = resource.clusterLodError(c);
             // 叶簇的 EdgeLength 带负号标记（ClusterDAG.cpp:169-205），UE SmallEnoughToDraw 取 abs
             floats[this.m_fEdgeLen + c] = Math.abs(resource.clusterEdgeLength(c));
@@ -2254,7 +2373,11 @@ export class GpuCutPipeline {
             floats[this.m_fGroupLodBounds + g * 4 + 3] = b[3];
             floats[this.m_fGroupLodError + g] = resource.groupLodError(g);
         }
-        this.m_floats = bufferOf(floats, 'float').toReadOnly();
+        this.m_floats = bufferOf(floats, "float").toReadOnly();
+        this.m_cullBox = floats.subarray(this.m_fBounds, this.m_fBounds + n * CULL_BOX_FLOATS);
+        this.m_nodeBox = floats.subarray(this.m_fNode, this.m_fNode + n * CULL_BOX_FLOATS);
+        this.m_nodeBoxWritten = new Uint8Array(n);
+        this.m_boxDerived = new Uint8Array(n);
 
         // ---- 可写缓冲（按行分段：行 = (实例 × 视图)，instance-major，一个 compute 处理所有行）----
         this.maxInstances = maxInst;
@@ -2265,11 +2388,11 @@ export class GpuCutPipeline {
         const counterCapacity =
             GpuCutPipeline.COUNTER_HEAD + data.materialCount + this.m_counterStride * rows;
         this.m_counterAttr = new StorageBufferAttribute(counterCapacity, 1, Uint32Array);
-        this.m_counter = storage(this.m_counterAttr, 'uint', counterCapacity).toAtomic();
+        this.m_counter = storage(this.m_counterAttr, "uint", counterCapacity).toAtomic();
         const maskCapacity = n * rows;
         this.m_maskAttr = new StorageBufferAttribute(maskCapacity, 1, Uint32Array);
         // atomic：层1种子并行遍历里多个线程会争同一共享簇，visited 去重用 atomicMax 返回旧值语义
-        this.m_mask = storage(this.m_maskAttr, 'uint', maskCapacity).toAtomic();
+        this.m_mask = storage(this.m_maskAttr, "uint", maskCapacity).toAtomic();
         // 可见簇记录缓冲（UE OutVisibleClustersSWHW）：容量 = 行上限 × 簇数（UE 是跨视图全局池
         // + 全局上限；本仓按行预留，容量语义等价——每 (行, 簇) 至多发射一次）
         this.maxVisibleClusters = rows * n;
@@ -2280,22 +2403,42 @@ export class GpuCutPipeline {
         );
         this.m_visible = storage(
             this.visibleClustersAttr,
-            'uint',
+            "uint",
             this.maxVisibleClusters * VISIBLE_CLUSTER_DWORDS
         );
         this.m_visibleRead = storage(
             this.visibleClustersAttr,
-            'uint',
+            "uint",
             this.maxVisibleClusters * VISIBLE_CLUSTER_DWORDS
         ).toReadOnly();
-        this.occludedCandidatesAttr = new StorageBufferAttribute(this.maxVisibleClusters, 1, Uint32Array);
-        this.m_occluded = storage(this.occludedCandidatesAttr, 'uint', this.maxVisibleClusters).toAtomic();
-        this.m_occludedRead = storage(this.occludedCandidatesAttr, 'uint', this.maxVisibleClusters).toReadOnly();
+        this.occludedCandidatesAttr = new StorageBufferAttribute(
+            this.maxVisibleClusters,
+            1,
+            Uint32Array
+        );
+        this.m_occluded = storage(
+            this.occludedCandidatesAttr,
+            "uint",
+            this.maxVisibleClusters
+        ).toAtomic();
+        this.m_occludedRead = storage(
+            this.occludedCandidatesAttr,
+            "uint",
+            this.maxVisibleClusters
+        ).toReadOnly();
         // ---- 候选队列（UE NodeAndClusterCull）：双半区 (实例, 簇) 队列 + 层计数 + 逐层间接参数 ----
         this.m_queueEntries = rows * n;
         this.m_countsBase = this.m_queueEntries * 4;
-        this.m_candidateAttr = new StorageBufferAttribute(this.m_queueEntries * 4 + 4, 1, Uint32Array);
-        this.m_candidates = storage(this.m_candidateAttr, 'uint', this.m_queueEntries * 4 + 4).toAtomic();
+        this.m_candidateAttr = new StorageBufferAttribute(
+            this.m_queueEntries * 4 + 4,
+            1,
+            Uint32Array
+        );
+        this.m_candidates = storage(
+            this.m_candidateAttr,
+            "uint",
+            this.m_queueEntries * 4 + 4
+        ).toAtomic();
         for (let i = 0; i < 2; i++) {
             this.m_nodeArgs.push(new IndirectStorageBufferAttribute(3, 1, Uint32Array));
         }
@@ -2305,25 +2448,53 @@ export class GpuCutPipeline {
         const binGroups = data.materialCount * this.viewCount;
         this.binGroupCount = binGroups;
         this.binMetaAttr = new StorageBufferAttribute(binGroups * BIN_META_STRIDE, 1, Uint32Array);
-        this.m_binMeta = storage(this.binMetaAttr, 'uint', binGroups * BIN_META_STRIDE).toAtomic();
-        this.m_binMetaRead = storage(this.binMetaAttr, 'uint', binGroups * BIN_META_STRIDE).toReadOnly();
+        this.m_binMeta = storage(this.binMetaAttr, "uint", binGroups * BIN_META_STRIDE).toAtomic();
+        this.m_binMetaRead = storage(
+            this.binMetaAttr,
+            "uint",
+            binGroups * BIN_META_STRIDE
+        ).toReadOnly();
         // 分箱条目（UE RasterBinData）：容量 = UE MaxClusterIndirections = 实例上限 × 全部 run 数
         this.maxClusterIndirections = maxInst * (data.runs.length / 3) * this.viewCount;
-        this.binDataAttr = new StorageBufferAttribute(this.maxClusterIndirections * BIN_DATA_STRIDE, 1, Uint32Array);
-        this.m_binData = storage(this.binDataAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE);
-        this.m_binDataRead = storage(this.binDataAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE).toReadOnly();
+        this.binDataAttr = new StorageBufferAttribute(
+            this.maxClusterIndirections * BIN_DATA_STRIDE,
+            1,
+            Uint32Array
+        );
+        this.m_binData = storage(
+            this.binDataAttr,
+            "uint",
+            this.maxClusterIndirections * BIN_DATA_STRIDE
+        );
+        this.m_binDataRead = storage(
+            this.binDataAttr,
+            "uint",
+            this.maxClusterIndirections * BIN_DATA_STRIDE
+        ).toReadOnly();
         // 各组参数（UE RasterGroupArgsSWHW，8 u32/组）
-        this.m_rasterArgsAttr = new StorageBufferAttribute(binGroups * RASTERIZER_ARG_COUNT, 1, Uint32Array);
-        this.m_rasterArgs = storage(this.m_rasterArgsAttr, 'uint', binGroups * RASTERIZER_ARG_COUNT).toAtomic();
+        this.m_rasterArgsAttr = new StorageBufferAttribute(
+            binGroups * RASTERIZER_ARG_COUNT,
+            1,
+            Uint32Array
+        );
+        this.m_rasterArgs = storage(
+            this.m_rasterArgsAttr,
+            "uint",
+            binGroups * RASTERIZER_ARG_COUNT
+        ).toAtomic();
         // 每组一条软件光栅间接派发参数（three 的 compute 间接派发偏移固定为 0，只能一组一个缓冲）
         for (let g = 0; g < binGroups; g++) {
             const attr = new IndirectStorageBufferAttribute(3, 1, Uint32Array);
             this.swDispatchAttrs.push(attr);
-            this.m_swDispatch.push(storage(attr, 'uint', 3));
+            this.m_swDispatch.push(storage(attr, "uint", 3));
         }
         // 硬件绘制参数（drawIndirect）：每组 [vertexCount=384, instanceCount=HWCount, 0, 0, 0, 0, 0, 0]
-        this.hwDrawArgsAttr = new IndirectStorageBufferAttribute(binGroups * RASTERIZER_ARG_COUNT, 1, Uint32Array);
-        this.m_hwDrawArgs = storage(this.hwDrawArgsAttr, 'uint', binGroups * RASTERIZER_ARG_COUNT);
+        this.hwDrawArgsAttr = new IndirectStorageBufferAttribute(
+            binGroups * RASTERIZER_ARG_COUNT,
+            1,
+            Uint32Array
+        );
+        this.m_hwDrawArgs = storage(this.hwDrawArgsAttr, "uint", binGroups * RASTERIZER_ARG_COUNT);
         this.m_targetsMain = {
             binMeta: this.m_binMeta,
             binData: this.m_binData,
@@ -2334,25 +2505,69 @@ export class GpuCutPipeline {
             rangeAllocatorSlot: COUNTER_RANGE_ALLOCATOR
         };
         // ---- 后遍分箱目标（UE PostPassBinning）：与主遍同布局的第二套缓冲 ----
-        this.binMetaPostAttr = new StorageBufferAttribute(binGroups * BIN_META_STRIDE, 1, Uint32Array);
-        this.m_binMetaPost = storage(this.binMetaPostAttr, 'uint', binGroups * BIN_META_STRIDE).toAtomic();
-        this.m_binMetaPostRead = storage(this.binMetaPostAttr, 'uint', binGroups * BIN_META_STRIDE).toReadOnly();
-        this.binDataPostAttr = new StorageBufferAttribute(this.maxClusterIndirections * BIN_DATA_STRIDE, 1, Uint32Array);
-        this.m_binDataPost = storage(this.binDataPostAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE);
-        this.m_binDataPostRead = storage(this.binDataPostAttr, 'uint', this.maxClusterIndirections * BIN_DATA_STRIDE).toReadOnly();
-        this.rasterArgsPostAttr = new StorageBufferAttribute(binGroups * RASTERIZER_ARG_COUNT, 1, Uint32Array);
-        this.m_rasterArgsPost = storage(this.rasterArgsPostAttr, 'uint', binGroups * RASTERIZER_ARG_COUNT).toAtomic();
+        this.binMetaPostAttr = new StorageBufferAttribute(
+            binGroups * BIN_META_STRIDE,
+            1,
+            Uint32Array
+        );
+        this.m_binMetaPost = storage(
+            this.binMetaPostAttr,
+            "uint",
+            binGroups * BIN_META_STRIDE
+        ).toAtomic();
+        this.m_binMetaPostRead = storage(
+            this.binMetaPostAttr,
+            "uint",
+            binGroups * BIN_META_STRIDE
+        ).toReadOnly();
+        this.binDataPostAttr = new StorageBufferAttribute(
+            this.maxClusterIndirections * BIN_DATA_STRIDE,
+            1,
+            Uint32Array
+        );
+        this.m_binDataPost = storage(
+            this.binDataPostAttr,
+            "uint",
+            this.maxClusterIndirections * BIN_DATA_STRIDE
+        );
+        this.m_binDataPostRead = storage(
+            this.binDataPostAttr,
+            "uint",
+            this.maxClusterIndirections * BIN_DATA_STRIDE
+        ).toReadOnly();
+        this.rasterArgsPostAttr = new StorageBufferAttribute(
+            binGroups * RASTERIZER_ARG_COUNT,
+            1,
+            Uint32Array
+        );
+        this.m_rasterArgsPost = storage(
+            this.rasterArgsPostAttr,
+            "uint",
+            binGroups * RASTERIZER_ARG_COUNT
+        ).toAtomic();
         for (let g = 0; g < binGroups; g++) {
             const attr = new IndirectStorageBufferAttribute(3, 1, Uint32Array);
             this.swDispatchPostAttrs.push(attr);
-            this.m_swDispatchPost.push(storage(attr, 'uint', 3));
+            this.m_swDispatchPost.push(storage(attr, "uint", 3));
         }
-        this.hwDrawArgsPostAttr = new IndirectStorageBufferAttribute(binGroups * RASTERIZER_ARG_COUNT, 1, Uint32Array);
-        this.m_hwDrawArgsPost = storage(this.hwDrawArgsPostAttr, 'uint', binGroups * RASTERIZER_ARG_COUNT);
-        this.m_mainCounts = storage(this.mainCountsAttr, 'uint', 2);
-        this.m_mainCountsRead = storage(this.mainCountsAttr, 'uint', 2).toReadOnly();
-        this.m_postStarts = storage(this.postStartsAttr, 'uint', MAX_CULL_VIEWS * 2).toAtomic();
-        this.m_postStartsRead = storage(this.postStartsAttr, 'uint', MAX_CULL_VIEWS * 2).toReadOnly();
+        this.hwDrawArgsPostAttr = new IndirectStorageBufferAttribute(
+            binGroups * RASTERIZER_ARG_COUNT,
+            1,
+            Uint32Array
+        );
+        this.m_hwDrawArgsPost = storage(
+            this.hwDrawArgsPostAttr,
+            "uint",
+            binGroups * RASTERIZER_ARG_COUNT
+        );
+        this.m_mainCounts = storage(this.mainCountsAttr, "uint", 2);
+        this.m_mainCountsRead = storage(this.mainCountsAttr, "uint", 2).toReadOnly();
+        this.m_postStarts = storage(this.postStartsAttr, "uint", MAX_CULL_VIEWS * 2).toAtomic();
+        this.m_postStartsRead = storage(
+            this.postStartsAttr,
+            "uint",
+            MAX_CULL_VIEWS * 2
+        ).toReadOnly();
         this.m_targetsPost = {
             binMeta: this.m_binMetaPost,
             binData: this.m_binDataPost,
@@ -2365,21 +2580,24 @@ export class GpuCutPipeline {
 
         // 实例表：每行 k/target/loadedPages/maxScale/minScale/model/uvp/wpo/prevUvp/viewId，kernel 按行读取
         this.m_instanceData = new Float32Array(INSTANCE_STRIDE * maxInst * this.viewCount);
-        this.m_instanceTableAttr = new StorageBufferAttribute(this.m_instanceData as unknown as number, 1);
+        this.m_instanceTableAttr = new StorageBufferAttribute(
+            this.m_instanceData as unknown as number,
+            1
+        );
         this.m_instanceTable = storage(
             this.m_instanceTableAttr,
-            'float',
+            "float",
             INSTANCE_STRIDE * maxInst * this.viewCount
         );
         // views 表（GetNaniteView）：每视图剔除参数；主视图恒 1 行（所有行 VIEWID=0），
         // 阴影多视图合批时 prepareViews 按视图填多行
         this.m_viewsData = new Float32Array(VIEW_STRIDE * MAX_CULL_VIEWS);
         this.m_viewsAttr = new StorageBufferAttribute(this.m_viewsData as unknown as number, 1);
-        this.m_views = storage(this.m_viewsAttr, 'float', VIEW_STRIDE * MAX_CULL_VIEWS);
+        this.m_views = storage(this.m_viewsAttr, "float", VIEW_STRIDE * MAX_CULL_VIEWS);
         // 每行世界矩阵：软光栅在 compute 里把簇顶点变换到 RTE 世界（记录 InstanceId = 行号）
         this.m_modelsData = new Float32Array(16 * maxInst * this.viewCount);
         this.m_modelsAttr = new StorageBufferAttribute(this.m_modelsData as unknown as number, 1);
-        this.m_models = storage(this.m_modelsAttr, 'float', 16 * maxInst * this.viewCount);
+        this.m_models = storage(this.m_modelsAttr, "float", 16 * maxInst * this.viewCount);
 
         const min = resource.meta.boundsMin;
         const max = resource.meta.boundsMax;
@@ -2390,6 +2608,14 @@ export class GpuCutPipeline {
         );
         this.bounds = new Sphere(center, center.distanceTo(new Vector3(max[0], max[1], max[2])));
 
+        // 内核可见的资产布局（uniform）：必须先于任何内核构建——内核构建时捕获这些节点
+        this.layout = createNanitePipelineRuntimeUniforms(tables, {
+            clusterCount: n,
+            maxVisibleClusters: this.maxVisibleClusters,
+            queueEntries: this.m_queueEntries,
+            countsBase: this.m_countsBase,
+            maxClusterIndirections: this.maxClusterIndirections
+        });
         this.m_resetKernel = this.buildResetKernel();
         this.m_safeArgsKernel = this.buildSafeArgsKernel();
         this.m_binCountKernel = this.buildBinBuildKernel("count", this.m_targetsMain, null);
@@ -2406,27 +2632,55 @@ export class GpuCutPipeline {
                       start: () =>
                           this.m_postStartsRead
                               .element(this.uPostView.mul(uint(2)))
-                              .add(this.m_postStartsRead.element(this.uPostView.mul(uint(2)).add(uint(1)))),
+                              .add(
+                                  this.m_postStartsRead.element(
+                                      this.uPostView.mul(uint(2)).add(uint(1))
+                                  )
+                              ),
                       baseSW: () => this.m_postStartsRead.element(this.uPostView.mul(uint(2))),
-                      baseHW: () => this.m_postStartsRead.element(this.uPostView.mul(uint(2)).add(uint(1)))
+                      baseHW: () =>
+                          this.m_postStartsRead.element(this.uPostView.mul(uint(2)).add(uint(1)))
                   }
                 : {
                       start: () =>
-                          this.m_mainCountsRead.element(uint(0)).add(this.m_mainCountsRead.element(uint(1))),
+                          this.m_mainCountsRead
+                              .element(uint(0))
+                              .add(this.m_mainCountsRead.element(uint(1))),
                       baseSW: () => this.m_mainCountsRead.element(uint(0)),
                       baseHW: () => this.m_mainCountsRead.element(uint(1))
                   };
         this.m_captureMainCountsKernel = this.buildCaptureMainCountsKernel();
         this.m_resetPostAllocatorKernel = this.buildResetPostAllocatorKernel();
         this.m_safeArgsPostKernel = this.buildSafeArgsPostKernel();
-        this.m_binCountPostKernel = this.buildBinBuildKernel("count", this.m_targetsPost, postOffsets);
+        this.m_binCountPostKernel = this.buildBinBuildKernel(
+            "count",
+            this.m_targetsPost,
+            postOffsets
+        );
         this.m_reservePostKernel = this.buildReserveKernel(this.m_targetsPost);
         this.m_finalizePostKernel = this.buildFinalizeKernel(this.m_targetsPost);
-        this.m_binScatterPostKernel = this.buildBinBuildKernel("scatter", this.m_targetsPost, postOffsets);
+        this.m_binScatterPostKernel = this.buildBinBuildKernel(
+            "scatter",
+            this.m_targetsPost,
+            postOffsets
+        );
         // 软光栅派发参数按视图拆内核（finalize 只写元数据/硬件参数；见 buildSwDispatchViewKernel）
         for (let v = 0; v < this.viewCount; v++) {
-            this.m_swDispatchViewKernels.push(this.buildSwDispatchViewKernel(v, this.m_targetsMain));
-            this.m_swDispatchPostViewKernels.push(this.buildSwDispatchViewKernel(v, this.m_targetsPost));
+            const postKernelsForView: ComputeNode[] = [];
+            for (const chunk of swDispatchChunks(this.m_materialCount)) {
+                this.m_swDispatchViewKernels.push(
+                    this.buildSwDispatchViewKernel(v, this.m_targetsMain, chunk.start, chunk.count)
+                );
+                const postKernel = this.buildSwDispatchViewKernel(
+                    v,
+                    this.m_targetsPost,
+                    chunk.start,
+                    chunk.count
+                );
+                this.m_swDispatchPostViewKernels.push(postKernel);
+                postKernelsForView.push(postKernel);
+            }
+            this.m_swDispatchPostViewKernelsByView.push(postKernelsForView);
         }
         // main 内核绑定【共享】HZB 缓冲，而 HZB 的尺寸随深度纹理而定：深度来源
         // 就绪/变化时共享资源重建缓冲，此处注册重建回调重绑（NaniteSharedCutResources）
@@ -2463,7 +2717,9 @@ export class GpuCutPipeline {
         }
         // 材质的 alphaMode 可能在首帧前被宿主改写（测试台架），每次 setParams 重新取
         let blendMask = 0;
-        const materials = this.m_resource.meta.materials as Array<{ alphaMode?: string } | undefined> | undefined;
+        const materials = this.m_resource.meta.materials as
+            | Array<{ alphaMode?: string } | undefined>
+            | undefined;
         for (let m = 0; m < 32 && m < (materials?.length ?? 0); m++) {
             if (materials?.[m]?.alphaMode === "BLEND") blendMask |= 1 << m;
         }
@@ -2510,11 +2766,13 @@ export class GpuCutPipeline {
     declareBuffers(renderer: ComputeRenderer): void {
         if (this.m_buffersDeclared) return;
         this.m_buffersDeclared = true;
-        const backend = (renderer as unknown as {
-            backend?: {
-                createIndirectStorageAttribute?: (attr: BufferAttribute) => void;
-            };
-        }).backend;
+        const backend = (
+            renderer as unknown as {
+                backend?: {
+                    createIndirectStorageAttribute?: (attr: BufferAttribute) => void;
+                };
+            }
+        ).backend;
         const declare = backend?.createIndirectStorageAttribute?.bind(backend);
         if (!declare) return;
         declare(this.classifyArgsAttr);
@@ -2525,7 +2783,6 @@ export class GpuCutPipeline {
         for (const attr of this.swDispatchPostAttrs) declare(attr);
         for (const attr of this.m_nodeArgs) declare(attr);
     }
-
 
     /** 实例表读取：instBase 为该实例在表中的首下标节点，offset 为字段偏移（float 下标） */
     private instField(instBase: Node, offset: number): Node {
@@ -2553,9 +2810,7 @@ export class GpuCutPipeline {
      * CPU 转写见 NaniteCullingRules.getProjectedEdgeScaleMin（单测逐值锁定）。
      */
     private projectedEdgeScaleMin(centerLocal: Node, radiusLocal: Node, instBase: Node): Node {
-        const center = this.modelFromInstance(instBase)
-            .mul(vec4(centerLocal, 1.0))
-            .xyz.toVar();
+        const center = this.modelFromInstance(instBase).mul(vec4(centerLocal, 1.0)).xyz.toVar();
         const radius = radiusLocal.mul(this.instField(instBase, INSTANCE_MAXSCALE)).toVar();
         // 本行视图的近裁剪距离与视前方向（views 表；多视图合批时逐行不同）
         const vid = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
@@ -2571,32 +2826,18 @@ export class GpuCutPipeline {
         const distToTSq = distToClusterSq.sub(radius.mul(radius)).toVar();
         const distToT = sqrt(max(distToTSq, 0.0)).toVar();
         const scaleToUnit = float(1.0).div(distToClusterSq).toVar();
-        const by = radius.mul(x)
-            .add(distToT.mul(z))
-            .mul(scaleToUnit)
-            .toVar();
-        const ty = radius
-            .mul(x)
-            .negate()
-            .add(distToT.mul(z))
-            .mul(scaleToUnit)
-            .toVar();
+        const by = radius.mul(x).add(distToT.mul(z)).mul(scaleToUnit).toVar();
+        const ty = radius.mul(x).negate().add(distToT.mul(z)).mul(scaleToUnit).toVar();
         const h = near.sub(z).toVar();
         const sinH = sqrt(radius.mul(radius).sub(h.mul(h))).toVar();
-        If(
-            distToTSq.lessThan(0.0).or(by.mul(distToT).lessThan(near)),
-            () => {
-                const bx = max(x.sub(sinH), 0.0);
-                by.assign(near.mul(float(1.0).div(sqrt(bx.mul(bx).add(near.mul(near))))));
-            }
-        );
-        If(
-            distToTSq.lessThan(0.0).or(ty.mul(distToT).lessThan(near)),
-            () => {
-                const tx = x.add(sinH);
-                ty.assign(near.mul(float(1.0).div(sqrt(tx.mul(tx).add(near.mul(near))))));
-            }
-        );
+        If(distToTSq.lessThan(0.0).or(by.mul(distToT).lessThan(near)), () => {
+            const bx = max(x.sub(sinH), 0.0);
+            by.assign(near.mul(float(1.0).div(sqrt(bx.mul(bx).add(near.mul(near))))));
+        });
+        If(distToTSq.lessThan(0.0).or(ty.mul(distToT).lessThan(near)), () => {
+            const tx = x.add(sinH);
+            ty.assign(near.mul(float(1.0).div(sqrt(tx.mul(tx).add(near.mul(near))))));
+        });
         const minZ = max(z.sub(radius), near).toVar();
         const perspective = select(z.add(radius).greaterThan(near), minZ.mul(ty), 0.0);
         // 正交（NaniteView.ViewToClip[3][3] >= 1）：float2(1, 1)
@@ -2646,10 +2887,7 @@ export class GpuCutPipeline {
         const dz = r2.mul(e2.z).toVar();
         const lo = vec4(center.sub(extent), 1.0);
         // PC000 = mul(mul(float4(Center - Extent, 1), LocalToWorld), WorldToClip) = col0·x + col1·y + col2·z + col3
-        const pc000 = r3.add(r0.mul(lo.x))
-            .add(r1.mul(lo.y))
-            .add(r2.mul(lo.z))
-            .toVar();
+        const pc000 = r3.add(r0.mul(lo.x)).add(r1.mul(lo.y)).add(r2.mul(lo.z)).toVar();
         const pc100 = pc000.add(dz).toVar();
         const pc001 = pc000.add(dx).toVar();
         const pc101 = pc100.add(dx).toVar();
@@ -2668,9 +2906,7 @@ export class GpuCutPipeline {
         const evalPoint = (pc: Node): void => {
             minW.assign(min(minW, pc.w));
             maxW.assign(max(maxW, pc.w));
-            planesMin.assign(
-                min(planesMin, vec4(pc.xy, pc.xy.negate()).sub(pc.w))
-            );
+            planesMin.assign(min(planesMin, vec4(pc.xy, pc.xy.negate()).sub(pc.w)));
             const ps = pc.xy.div(pc.w);
             rectMinXY.assign(min(rectMinXY, ps));
             rectMaxXY.assign(max(rectMaxXY, ps));
@@ -2747,11 +2983,14 @@ export class GpuCutPipeline {
         const r2 = uvpRows[2];
         const r3 = uvpRows[3];
         // uvpRows[k] = three 的第 k 列 = UE 的 mul(LocalToWorld[k], WorldToClip)
-        const centerClip = r3.add(r0.mul(center.x))
+        const centerClip = r3
+            .add(r0.mul(center.x))
             .add(r1.mul(center.y))
             .add(r2.mul(center.z))
             .toVar();
-        const clipDelta = r0.xyz.mul(extent.x).abs()
+        const clipDelta = r0.xyz
+            .mul(extent.x)
+            .abs()
             .add(r1.xyz.mul(extent.y).abs())
             .add(r2.xyz.mul(extent.z).abs())
             .toVar();
@@ -2807,9 +3046,17 @@ export class GpuCutPipeline {
         const uResident = this.m_uGroupResident;
         uints.fill(0, uAvail, uAvail + n);
         uints.fill(0, uResident, uResident + groups);
+        // 剔除盒：页刚就绪的簇从解码顶点重建 UE FCluster::Bound 的精确盒（与可用位同一时刻刷新，
+        // 割内核永远只看到已就绪簇的顶点盒）
+        let boxesChanged = false;
         for (let c = 0; c < n; c++) {
             const page = uints[uPageOf + c];
             if ((bitmap[page >>> 5] & (1 << (page & 31))) === 0) {
+                if (this.m_boxDerived[c] !== 0) {
+                    // 页被淘汰：持有它的节点的子树盒随之失效
+                    this.m_boxDerived[c] = 0;
+                    boxesChanged = true;
+                }
                 continue;
             }
             uints[uAvail + c] = 1;
@@ -2817,13 +3064,80 @@ export class GpuCutPipeline {
             if (consumer !== NONE) {
                 uints[uResident + consumer] += 1;
             }
-            uints[this.m_uArenaBase + c] = this.m_resource.clusterArenaBase(c);
+            const arenaBase = this.m_resource.clusterArenaBase(c);
+            uints[this.m_uArenaBase + c] = arenaBase;
+            if (this.m_boxDerived[c] === 0) {
+                const vertexCount = this.m_resource.clusterRange(c)[1];
+                if (
+                    writeClusterCullBox(
+                        this.m_resource.positions(),
+                        arenaBase,
+                        vertexCount,
+                        this.m_cullBox,
+                        c * CULL_BOX_FLOATS
+                    )
+                ) {
+                    this.m_boxDerived[c] = 1;
+                    boxesChanged = true;
+                }
+            }
         }
         this.uploadUintsRanges(renderer, [
             [uAvail, n],
             [uResident, groups],
             [this.m_uArenaBase, n]
         ]);
+        if (boxesChanged) {
+            // 节点盒 = 子树的并集：子簇的盒变了（或被淘汰复位），整张节点表随之重算、一起上传
+            this.rebuildNodeBoxes();
+            this.uploadRanges(renderer, this.m_floats.value, [
+                [this.m_fBounds, n * CULL_BOX_FLOATS],
+                [this.m_fNode, n * CULL_BOX_FLOATS]
+            ]);
+        }
+    }
+
+    /**
+     * 自底向上重算全部节点盒：每个节点 = 直接子簇的自身盒 ∪ 各子簇的节点盒（整棵子树的并集）。
+     * 页未就绪的部分跳过——它不会被画，页到了会重建。子树里没有任何已派生部分的节点保持占位，
+     * 而这种节点的直接子页必未全就绪，遍历把它当叶簇发射，走不到节点级判定。
+     */
+    private rebuildNodeBoxes(): void {
+        const resource = this.m_resource;
+        const seen = new Uint8Array(this.m_clusterCount);
+        this.m_nodeBoxWritten.fill(0);
+        // 子簇先于父簇：先下探再写本节点
+        const visit = (cluster: number): void => {
+            if (seen[cluster] !== 0) {
+                return;
+            }
+            seen[cluster] = 1;
+            const group = resource.clusterGeneratingGroup(cluster);
+            if (group < 0) {
+                return;
+            }
+            const children = resource.groupChildren(group);
+            for (let i = 0; i < children.length; i++) {
+                visit(children[i] as number);
+            }
+            const offset = cluster * CULL_BOX_FLOATS;
+            if (
+                writeNodeCullBox(
+                    this.m_cullBox,
+                    this.m_nodeBox,
+                    children,
+                    this.m_boxDerived,
+                    this.m_nodeBoxWritten,
+                    this.m_nodeBox,
+                    offset
+                )
+            ) {
+                this.m_nodeBoxWritten[cluster] = 1;
+            }
+        };
+        for (const root of resource.rootClusters) {
+            visit(root);
+        }
     }
 
     /**
@@ -2841,23 +3155,25 @@ export class GpuCutPipeline {
         renderer: ComputeRenderer,
         ranges: ReadonlyArray<readonly [number, number]>
     ): void {
+        this.uploadRanges(renderer, this.m_uintsAttr, ranges);
+    }
+
+    /** 同一上传规则，作用在任意 storage 属性上（uints 可用性表 / floats 剔除盒表）。 */
+    private uploadRanges(
+        renderer: ComputeRenderer,
+        attribute: StorageBufferAttribute,
+        ranges: ReadonlyArray<readonly [number, number]>
+    ): void {
         for (const [start, count] of ranges) {
             if (count > 0) {
-                this.m_uintsAttr.addUpdateRange(start, count);
+                attribute.addUpdateRange(start, count);
             }
         }
-        const backend = (
-            renderer as unknown as {
-                backend?: {
-                    get?(attribute: unknown): { buffer?: unknown } | undefined;
-                    updateAttribute?(attribute: unknown): void;
-                };
-            }
-        ).backend;
-        if (backend?.updateAttribute && backend?.get?.(this.m_uintsAttr)?.buffer) {
-            backend.updateAttribute(this.m_uintsAttr);
+        const backend = (renderer as ComputeRenderer & { backend?: RangeUploadBackend }).backend;
+        if (backend?.updateAttribute && backend.get?.(attribute)?.buffer) {
+            backend.updateAttribute(attribute);
         } else {
-            this.m_uintsAttr.needsUpdate = true;
+            attribute.needsUpdate = true;
         }
     }
 
@@ -2871,13 +3187,14 @@ export class GpuCutPipeline {
      *     包围盒用上一帧的 PrevLocalToTranslatedWorld × PrevTranslatedWorldToClip 投影（bSkipPrevCullFrustum = true），
      *     上一帧可见且不碰近平面时 bWasOccluded = !IsVisibleHZB(PrevRect, true)
      *   后遍 CULLING_PASS_OCCLUSION_POST（:645-659）：当前帧矩形对帧中 HZB，不碰近平面时 bWasOccluded = !IsVisibleHZB(Rect, true)
-     * 包围盒 = 剔除包围体的盒（UE = Cluster.BoxBounds 自身几何盒；本仓资产格式没有逐簇盒，调用方传
-     * 同一簇的 SphereBounds 自身几何球，取外接立方体保守包含之——**不得传 LODBounds**，父簇的组球可覆盖
-     * 整棵树），WPO 启用时 BoxExtent += LocalWPOExtent（NaniteClusterCulling.usf:168-169、:459-465）。
+     * 包围盒 = 剔除包围体（UE `Cluster.BoxBoundsCenter / BoxBoundsExtent`，NaniteCullingCommon.ush:54-61
+     * `InitNodeCullingBounds`；本仓 = {@link m_fBounds} 表里由簇顶点重建的精确盒，见 {@link boxAt}——
+     * **不得用 LODBounds**，父簇的组球可覆盖整棵树），WPO 启用时 BoxExtent += LocalWPOExtent
+     * （NaniteClusterCulling.usf:168-169、:459-465）。
      */
     private cullBounds(
         center: Node,
-        radius: Node,
+        extent: Node,
         uvpRows: Node[],
         prevUvpRows: Node[] | null,
         hz: HzbReader,
@@ -2885,8 +3202,8 @@ export class GpuCutPipeline {
         viewId: Node | null = null
     ): { visible: Node; crossesNear: Node; crossesFar: Node; occluded: Node } {
         // UE Bounds.BoxExtent += LocalWPOExtent，只在 WPO 启用时（NaniteClusterCulling.usf:459-465）：
-        // 本仓的剔除包围体是自身几何球的外接立方体，各轴加同一个最大分量（保守包含逐轴外扩的盒）
-        const half = (expand ? vec3(radius).add(expand) : vec3(radius)).toVar();
+        // 各轴加同一个最大分量（保守包含逐轴外扩的盒）
+        const half: Node = (expand ? extent.add(expand) : extent).toVar();
         const flag = (b: Node): Node => select(b, uint(1), uint(0));
         // 本行视图的剔除参数（views 表，GetNaniteView）：多视图合批时同一次派发里逐行视图不同
         const vid = (viewId ?? uint(0)).toVar();
@@ -2916,14 +3233,7 @@ export class GpuCutPipeline {
             crossesNear.assign(flag(cull.crossesNear));
             crossesFar.assign(flag(cull.crossesFar));
         }).Else(() => {
-            const cull = this.boxCullFrustum(
-                center,
-                half,
-                uvpRows,
-                vClipA,
-                vClipB,
-                false
-            );
+            const cull = this.boxCullFrustum(center, half, uvpRows, vClipA, vClipB, false);
             nearDistance.assign(cull.minW);
             rectMin.assign(cull.rectMin);
             rectMax.assign(cull.rectMax);
@@ -3070,38 +3380,42 @@ export class GpuCutPipeline {
         wpo: { on: Node; extent: Node } | null;
     }): (c: Node) => void {
         // Bounds.BoxExtent += LocalWPOExtent，只在 bEnableWPO 时（NaniteClusterCulling.usf:459-469）
-        const wpoExpand =
-            v.wpo ?
-                select(
-                    v.wpo.on.greaterThan(uint(0)),
-                    max(max(v.wpo.extent.x, v.wpo.extent.y), v.wpo.extent.z),
-                    float(0)
-                ).toVar()
-            :   null;
+        const wpoExpand = v.wpo
+            ? select(
+                  v.wpo.on.greaterThan(uint(0)),
+                  max(max(v.wpo.extent.x, v.wpo.extent.y), v.wpo.extent.z),
+                  float(0)
+              ).toVar()
+            : null;
         // 根候选节点带 ENABLE_WPO 时子簇继承（NaniteInstanceCulling.usf:429-432、NaniteClusterCulling.usf:612/:627）
-        const wpoFlag =
-            v.wpo ?
-                select(v.wpo.on.greaterThan(uint(0)), uint(NANITE_CULLING_FLAG.ENABLE_WPO), uint(0)).toVar()
-            :   uint(0);
+        const wpoFlag = v.wpo
+            ? select(
+                  v.wpo.on.greaterThan(uint(0)),
+                  uint(NANITE_CULLING_FLAG.ENABLE_WPO),
+                  uint(0)
+              ).toVar()
+            : uint(0);
         const counter = this.m_counter;
         const mask = this.m_mask;
         const visible = this.m_visible;
         const u = this.m_uints;
         const f = this.m_floats;
         const M = this.m_materialCount;
-        const n = this.m_clusterCount;
-        const maxVisibleClusters = this.maxVisibleClusters;
-        const uConsumer = this.m_uConsumer;
-        const uAvail = this.m_uAvail;
-        const uGroupResident = this.m_uGroupResident;
-        const uGroupSpan = this.m_uGroupSpan;
-        const uGroupChildOff = this.m_uGroupChildOff;
-        const uGroupChildren = this.m_uGroupChildren;
-        const fLodError = this.m_fLodError;
-        const fSphere = this.m_fSphere;
-        const fGroupLodBounds = this.m_fGroupLodBounds;
-        const fGroupLodError = this.m_fGroupLodError;
-        const fEdgeLen = this.m_fEdgeLen;
+        const layout = this.layout;
+        const n = layout.clusterCount;
+        const maxVisibleClusters = layout.maxVisibleClusters;
+        const uConsumer = layout.uConsumer;
+        const uAvail = layout.uAvail;
+        const uGroupResident = layout.uGroupResident;
+        const uGroupSpan = layout.uGroupSpan;
+        const uGroupChildOff = layout.uGroupChildOff;
+        const uGroupChildren = layout.uGroupChildren;
+        const fLodError = layout.fLodError;
+        const fBounds = layout.fBounds;
+        const fNode = layout.fNode;
+        const fGroupLodBounds = layout.fGroupLodBounds;
+        const fGroupLodError = layout.fGroupLodError;
+        const fEdgeLen = layout.fEdgeLen;
         const instBase = v.instBase;
         const k = v.k;
         const target = v.target;
@@ -3113,219 +3427,230 @@ export class GpuCutPipeline {
         const inst = instBase.div(uint(INSTANCE_STRIDE));
         // 本行所属视图（GetNaniteView）：views 表行号，cullBounds / 发射记录共用
         const viewId = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
-                    /**
-                     * 发射一个割叶簇 —— UE ProcessCluster（NaniteClusterCulling.usf:722-965）：
-                     *   Frustum + HZB（cullBounds；bNeedsClipping = 碰近/远平面）
-                     *   → 主遍被遮挡：记入被遮挡候选，本遍不发射（两遍遮挡）
-                     *   → 硬件路由 bUseHWRaster（SmallEnoughToDraw :308；LOD 判定本身已由遍历按同一
-                     *     判式完成——走到这里的簇 = bSmallEnoughToDraw 或流式叶簇）
-                     *   → bUseHWRaster |= bNeedsClipping（:860）→ EmitVisibleCluster。
-                     * 仅属主线程会走到（visited 抢占保证），状态写入无竞争。
-                     */
-                    const emit = (c: Node) => {
-                        // ClusterBounds = InitNodeCullingBounds(InstanceData, Cluster)：UE 取
-                        // Cluster.BoxBounds（自身几何盒）。本仓格式没有逐簇盒，用同一簇的
-                        // SphereBounds（自身几何球，保守包含盒）——**不能用 LODBounds**：父簇的
-                        // LODBounds 是生成组的组球（可覆盖整棵树），会让局部遮挡剔除恒不生效。
-                        const own = this.sphereAt(c.mul(uint(4)).add(uint(fSphere)));
-                        const cull = this.cullBounds(
-                            own.center,
-                            own.radius,
-                            uvpRows,
-                            v.prevUvpRows,
-                            v.hz,
-                            wpoExpand,
-                            viewId
+        /**
+         * 发射一个割叶簇 —— UE ProcessCluster（NaniteClusterCulling.usf:722-965）：
+         *   Frustum + HZB（cullBounds；bNeedsClipping = 碰近/远平面）
+         *   → 主遍被遮挡：记入被遮挡候选，本遍不发射（两遍遮挡）
+         *   → 硬件路由 bUseHWRaster（SmallEnoughToDraw :308；LOD 判定本身已由遍历按同一
+         *     判式完成——走到这里的簇 = bSmallEnoughToDraw 或流式叶簇）
+         *   → bUseHWRaster |= bNeedsClipping（:860）→ EmitVisibleCluster。
+         * 仅属主线程会走到（visited 抢占保证），状态写入无竞争。
+         */
+        const emit = (c: Node) => {
+            // ClusterBounds = InitNodeCullingBounds(InstanceData, Cluster)：UE 取
+            // Cluster.BoxBoundsCenter/Extent（自身几何盒）。本仓 = 顶点重建的同一精确盒
+            // （{@link boxAt}）——**不能用 LODBounds**：父簇的 LODBounds 是生成组的组球
+            // （可覆盖整棵树），会让局部遮挡剔除恒不生效。
+            const boxIndex: Node = c.mul(uint(CULL_BOX_FLOATS)).add(uint(fBounds));
+            const own = this.boxAt(boxIndex);
+            const cull = this.cullBounds(
+                own.center,
+                own.extent,
+                uvpRows,
+                v.prevUvpRows,
+                v.hz,
+                wpoExpand,
+                viewId
+            );
+            atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.inCut));
+            If(cull.visible, () => {
+                atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.frustumVisible));
+                // 主遍（CULLING_PASS_OCCLUSION_MAIN）：被遮挡的簇记入被遮挡候选（后遍重测），本遍不发射；
+                // 后遍（OCCLUSION_POST）被遮挡 = 直接丢弃
+                If(cull.occluded, () => {
+                    if (v.onOccluded) v.onOccluded(c);
+                }).Else(() => {
+                    atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.drawn));
+                    atomicAdd(counter.element(uint(M)), uint(1));
+                    // bUseHWRaster：SmallEnoughToDraw（NaniteClusterCulling.usf:297-308）
+                    //   HWEdgeScale = NonUniformScale.w · NodeMaxDeformScale(=1)
+                    //   bUseHWRaster |= ProjectedEdgeScale < HWEdgeScale · |EdgeLength| · LODScaleHW
+                    //   （UE 传入的是 Bounds.Sphere = Cluster.LODBounds，不是剔除盒）
+                    const lod = this.sphereAt(c.mul(uint(4)));
+                    const useHW = this.projectedEdgeScaleMin(
+                        lod.center,
+                        lod.radius,
+                        instBase
+                    ).lessThan(
+                        this.instField(instBase, INSTANCE_MAXSCALE)
+                            .mul(f.element(c.add(uint(fEdgeLen))))
+                            .mul(k.div(this.m_uHwPx))
+                    );
+                    // bUseHWRaster |= Cull.bNeedsClipping；bNeedsClipping = bCrossesNearPlane || bCrossesFarPlane；
+                    // FORCE_HW_RASTER 时 bUseHWRaster 恒 true
+                    const useHWRaster = this.m_uForceHW
+                        .greaterThan(0.5)
+                        .or(useHW)
+                        .or(cull.crossesNear)
+                        .or(cull.crossesFar);
+                    // EmitVisibleCluster（NaniteClusterCulling.usf:688-720）：软件簇自底向上
+                    // （VisibleClustersArgsSWHW[0] 计数），硬件簇自顶向下（[HWClusterCounterIndex] 计数），
+                    // 同一缓冲；越界检查后 StoreVisibleCluster。
+                    const isHardware = useHWRaster.toVar();
+                    const visibleOffset = atomicAdd(
+                        counter.element(
+                            uint(M).add(
+                                select(
+                                    isHardware,
+                                    uint(COUNTER_VISIBLE_HW),
+                                    uint(COUNTER_VISIBLE_SW)
+                                )
+                            )
+                        ),
+                        uint(1)
+                    );
+                    If(visibleOffset.lessThan(uint(maxVisibleClusters)), () => {
+                        // HW clusters written from the top
+                        const slot = select(
+                            isHardware,
+                            maxVisibleClusters.sub(uint(1)).sub(visibleOffset),
+                            visibleOffset
                         );
-                        atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.inCut));
-                        If(cull.visible, () => {
-                            atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.frustumVisible));
-                            // 主遍（CULLING_PASS_OCCLUSION_MAIN）：被遮挡的簇记入被遮挡候选（后遍重测），本遍不发射；
-                            // 后遍（OCCLUSION_POST）被遮挡 = 直接丢弃
-                            If(cull.occluded, () => {
-                                if (v.onOccluded) v.onOccluded(c);
-                            }).Else(() => {
-                                atomicStore(mask.element(maskBase.add(c)), uint(CLUSTER_STATE.drawn));
-                                atomicAdd(counter.element(uint(M)), uint(1));
-                                // bUseHWRaster：SmallEnoughToDraw（NaniteClusterCulling.usf:297-308）
-                                //   HWEdgeScale = NonUniformScale.w · NodeMaxDeformScale(=1)
-                                //   bUseHWRaster |= ProjectedEdgeScale < HWEdgeScale · |EdgeLength| · LODScaleHW
-                                //   （UE 传入的是 Bounds.Sphere = Cluster.LODBounds，不是剔除盒）
-                                const lod = this.sphereAt(c.mul(uint(4)));
-                                const useHW = this.projectedEdgeScaleMin(lod.center, lod.radius, instBase).lessThan(
-                                    this.instField(instBase, INSTANCE_MAXSCALE)
-                                        .mul(f.element(c.add(uint(fEdgeLen))))
-                                        .mul(k.div(this.m_uHwPx))
-                                );
-                                // bUseHWRaster |= Cull.bNeedsClipping；bNeedsClipping = bCrossesNearPlane || bCrossesFarPlane；
-                                // FORCE_HW_RASTER 时 bUseHWRaster 恒 true
-                                const useHWRaster = this.m_uForceHW
-                                    .greaterThan(0.5)
-                                    .or(useHW)
-                                    .or(cull.crossesNear)
-                                    .or(cull.crossesFar);
-                                // EmitVisibleCluster（NaniteClusterCulling.usf:688-720）：软件簇自底向上
-                                // （VisibleClustersArgsSWHW[0] 计数），硬件簇自顶向下（[HWClusterCounterIndex] 计数），
-                                // 同一缓冲；越界检查后 StoreVisibleCluster。
-                                const isHardware = useHWRaster.toVar();
-                                const visibleOffset = atomicAdd(
-                                    counter.element(
-                                        uint(M).add(
-                                            select(isHardware, uint(COUNTER_VISIBLE_HW), uint(COUNTER_VISIBLE_SW))
-                                        )
-                                    ),
-                                    uint(1)
-                                );
-                                If(visibleOffset.lessThan(uint(maxVisibleClusters)), () => {
-                                    // HW clusters written from the top
-                                    const slot = select(
-                                        isHardware,
-                                        uint(maxVisibleClusters - 1).sub(visibleOffset),
-                                        visibleOffset
-                                    );
-                                    const vb = slot.mul(uint(VISIBLE_CLUSTER_DWORDS));
-                                    // PackVisibleCluster（NaniteDataDecode.ush:369-382；非扩展 2 dword，
-                                    // 位序 Flags(5) / ViewId(12) / InstanceId(24) / ClusterRef(23)，
-                                    // 展开 = NaniteVisibleCluster.ts packVisibleClusterWords）。候选簇恒带
-                                    // TEST_LOD（StoreCluster，NaniteClusterCulling.usf:627）；单视图 ViewId = 0。
-                                    // TSL 的 or/and 是逻辑运算符，位或必须是 bitOr
-                                    const flags = uint(NANITE_CULLING_FLAG.TEST_LOD)
-                                        .bitOr(select(isHardware, uint(NANITE_CULLING_FLAG.USE_HW), uint(0)))
-                                        .bitOr(wpoFlag);
-                                    visible
-                                        .element(vb)
-                                        .assign(
-                                            flags
-                                                // ViewId(12 位)：记录自带视图（UE FVisibleCluster.ViewId；
-                                                // 多视图合批的分箱/光栅按它取各自视图）
-                                                .bitOr(viewId.bitAnd(uint(0xfff)).shiftLeft(uint(5)))
-                                                .bitOr(inst.bitAnd(uint(0x7fff)).shiftLeft(uint(17)))
-                                        );
-                                    visible
-                                        .element(vb.add(uint(1)))
-                                        .assign(inst.shiftRight(uint(15)).bitOr(c.shiftLeft(uint(9))));
-                                });
-                            });
-                        });
-                    };
+                        const vb = slot.mul(uint(VISIBLE_CLUSTER_DWORDS));
+                        // PackVisibleCluster（NaniteDataDecode.ush:369-382；非扩展 2 dword，
+                        // 位序 Flags(5) / ViewId(12) / InstanceId(24) / ClusterRef(23)，
+                        // 展开 = NaniteVisibleCluster.ts packVisibleClusterWords）。候选簇恒带
+                        // TEST_LOD（StoreCluster，NaniteClusterCulling.usf:627）；单视图 ViewId = 0。
+                        // TSL 的 or/and 是逻辑运算符，位或必须是 bitOr
+                        const flags = uint(NANITE_CULLING_FLAG.TEST_LOD)
+                            .bitOr(select(isHardware, uint(NANITE_CULLING_FLAG.USE_HW), uint(0)))
+                            .bitOr(wpoFlag);
+                        visible.element(vb).assign(
+                            flags
+                                // ViewId(12 位)：记录自带视图（UE FVisibleCluster.ViewId；
+                                // 多视图合批的分箱/光栅按它取各自视图）
+                                .bitOr(viewId.bitAnd(uint(0xfff)).shiftLeft(uint(5)))
+                                .bitOr(inst.bitAnd(uint(0x7fff)).shiftLeft(uint(17)))
+                        );
+                        visible
+                            .element(vb.add(uint(1)))
+                            .assign(inst.shiftRight(uint(15)).bitOr(c.shiftLeft(uint(9))));
+                    });
+                });
+            });
+        };
 
-                    // ---- 从给定簇深度优先下探到割叶（UE ShouldVisitChildInternal）----
-                    /**
-                     * 一个节点的访问门（UE ShouldVisitChild → ProcessCluster 的分派）：页可用性 → 组级/簇级
-                     * LOD 门（ShouldVisitChildInternal）→ 叶簇走 emit（ProcessCluster：Frustum + HZB + 发射）；
-                     * 内部节点先过节点级 Frustum + HZB 再下推生成组的全部子簇。主遍与后遍（两遍遮挡）共用，
-                     * 差异只在 emit / 节点级剔除所用的是哪座 HZB 金字塔与被遮挡时的处置（ctx）。
-                     */
-                    const visitNode = (c: Node) => {
-                        // 页可用位门控
-                        If(u.element(c.add(uint(uAvail))).equal(uint(1)), () => {
-                            If(true, () => {
-                                const gen = u.element(c);
-                                const noGen = gen.equal(uint(NONE));
-                                const genIdx = select(noGen, uint(0), gen);
-                                const unresolved = noGen
-                                    .not()
-                                    .and(
-                                        u.element(genIdx.add(uint(uGroupResident))).lessThan(
-                                            u.element(genIdx.add(uint(uGroupSpan)))
-                                        )
+        // ---- 从给定簇深度优先下探到割叶（UE ShouldVisitChildInternal）----
+        /**
+         * 一个节点的访问门（UE ShouldVisitChild → ProcessCluster 的分派）：页可用性 → 组级/簇级
+         * LOD 门（ShouldVisitChildInternal）→ 叶簇走 emit（ProcessCluster：Frustum + HZB + 发射）；
+         * 内部节点先过节点级 Frustum + HZB 再下推生成组的全部子簇。主遍与后遍（两遍遮挡）共用，
+         * 差异只在 emit / 节点级剔除所用的是哪座 HZB 金字塔与被遮挡时的处置（ctx）。
+         */
+        const visitNode = (c: Node) => {
+            // 页可用位门控
+            If(u.element(c.add(uint(uAvail))).equal(uint(1)), () => {
+                If(true, () => {
+                    const gen = u.element(c);
+                    const noGen = gen.equal(uint(NONE));
+                    const genIdx = select(noGen, uint(0), gen);
+                    const unresolved = noGen
+                        .not()
+                        .and(
+                            u
+                                .element(genIdx.add(uint(uGroupResident)))
+                                .lessThan(u.element(genIdx.add(uint(uGroupSpan))))
+                        );
+                    // 消费者组够细时父簇在割里：整棵子树剪枝
+                    const noGroup = u.element(c.add(uint(uConsumer))).equal(uint(NONE));
+                    const g = select(noGroup, uint(0), u.element(c.add(uint(uConsumer))));
+                    const group = this.sphereAt(g.mul(uint(4)).add(uint(fGroupLodBounds)));
+                    // 阈值 = LODScale · UniformScale · MaxParentLODError（ShouldVisitChildInternal :269）：
+                    // ProjectedEdgeScales.x <= 阈值 ⟺ 下探
+                    const coarse = noGroup.or(
+                        this.screenError(
+                            f.element(g.add(uint(fGroupLodError))),
+                            group.center,
+                            group.radius,
+                            instBase,
+                            k
+                        ).greaterThan(target)
+                    );
+                    If(coarse, () => {
+                        const { center, radius } = this.sphereAt(c.mul(uint(4)));
+                        const fine = this.screenError(
+                            f.element(c.add(uint(fLodError))),
+                            center,
+                            radius,
+                            instBase,
+                            k
+                        )
+                            .lessThanEqual(target)
+                            .or(noGen)
+                            .or(unresolved);
+                        If(fine, () => {
+                            emit(c);
+                        }).Else(() => {
+                            // 太粗：内部节点。UE ShouldVisitChild 的节点级 Frustum + HZB
+                            // （NaniteClusterCulling.usf:478-517）：可见才下探；主遍被遮挡
+                            // （bWasOccluded && bLoaded，:501-505）→ 主遍记入被遮挡候选、本遍不下推
+                            // （子页未全加载时 fine 已兜底为叶簇，走到这里 noGen / unresolved 均为假）。
+                            // 节点的剔除盒同样在 WPO 启用时外扩（:459-465 bExpandWPOBounds）。
+                            // 剔除体取节点盒 = 该簇生成组全部子簇盒的并集（UE：
+                            // HierarchyNodeSlice.BoxBoundsCenter/Extent，InitNodeCullingBounds），
+                            // 上面 fine 的 LOD 判据仍用 LODBounds。
+                            const nodeBoxIndex: Node = c
+                                .mul(uint(CULL_BOX_FLOATS))
+                                .add(uint(fNode));
+                            const ownNode = this.boxAt(nodeBoxIndex);
+                            const node = this.cullBounds(
+                                ownNode.center,
+                                ownNode.extent,
+                                uvpRows,
+                                v.prevUvpRows,
+                                v.hz,
+                                wpoExpand,
+                                viewId
+                            );
+                            If(node.visible, () => {
+                                If(node.occluded, () => {
+                                    if (v.onOccluded) v.onOccluded(c);
+                                }).Else(() => {
+                                    const off = u.element(genIdx.add(uint(uGroupChildOff)));
+                                    const end = u.element(
+                                        genIdx.add(uint(uGroupChildOff)).add(uint(1))
                                     );
-                                // 消费者组够细时父簇在割里：整棵子树剪枝
-                                const noGroup = u.element(c.add(uint(uConsumer))).equal(uint(NONE));
-                                const g = select(noGroup, uint(0), u.element(c.add(uint(uConsumer))));
-                                const group = this.sphereAt(g.mul(uint(4)).add(uint(fGroupLodBounds)));
-                                // 阈值 = LODScale · UniformScale · MaxParentLODError（ShouldVisitChildInternal :269）：
-                                // ProjectedEdgeScales.x <= 阈值 ⟺ 下探
-                                const coarse = noGroup.or(
-                                    this.screenError(
-                                        f.element(g.add(uint(fGroupLodError))),
-                                        group.center,
-                                        group.radius,
-                                        instBase,
-                                        k
-                                    ).greaterThan(target)
-                                );
-                                If(coarse, () => {
-                                    const { center, radius } = this.sphereAt(c.mul(uint(4)));
-                                    const fine = this.screenError(
-                                        f.element(c.add(uint(fLodError))),
-                                        center,
-                                        radius,
-                                        instBase,
-                                        k
-                                    )
-                                        .lessThanEqual(target)
-                                        .or(noGen)
-                                        .or(unresolved);
-                                    If(fine, () => {
-                                        emit(c);
-                                    }).Else(() => {
-                                        // 太粗：内部节点。UE ShouldVisitChild 的节点级 Frustum + HZB
-                                        // （NaniteClusterCulling.usf:478-517）：可见才下探；主遍被遮挡
-                                        // （bWasOccluded && bLoaded，:501-505）→ 主遍记入被遮挡候选、本遍不下推
-                                        // （子页未全加载时 fine 已兜底为叶簇，走到这里 noGen / unresolved 均为假）。
-                                        // 节点的剔除盒同样在 WPO 启用时外扩（:459-465 bExpandWPOBounds）。
-                                        // 剔除体取节点自身几何球（UE 用 HierarchyNodeSlice.BoxBoundsCenter/Extent），
-                                        // 上面 fine 的 LOD 判据仍用 LODBounds。
-                                        const ownNode = this.sphereAt(c.mul(uint(4)).add(uint(fSphere)));
-                                        const node = this.cullBounds(
-                                            ownNode.center,
-                                            ownNode.radius,
-                                            uvpRows,
-                                            v.prevUvpRows,
-                                            v.hz,
-                                            wpoExpand,
-                                            viewId
+                                    Loop({ name: "push", end: end.sub(off) }, ({ push }) => {
+                                        const child = u.element(
+                                            uint(uGroupChildren).add(off).add(push)
                                         );
-                                        If(node.visible, () => {
-                                        If(node.occluded, () => {
-                                            if (v.onOccluded) v.onOccluded(c);
-                                        }).Else(() => {
-                                            const off = u.element(genIdx.add(uint(uGroupChildOff)));
-                                            const end = u.element(
-                                                genIdx.add(uint(uGroupChildOff)).add(uint(1))
+                                        // 入栈/入队即认领：atomicMax 返回旧值，恰一线程拿到 0，
+                                        // 重复入栈从源头消失。队列模式无栈深上限，直接认领后入队
+                                        // （容量 = 行数 × 簇数，每个 (实例, 簇) 至多一次，不会溢出）；
+                                        // 深度优先模式栈满先检查、不认领（宁可少画一层不写穿邻段）。
+                                        if (v.pushChild) {
+                                            const prevC = atomicMax(
+                                                mask.element(maskBase.add(child)),
+                                                uint(CLUSTER_STATE.visited)
                                             );
-                                            Loop({ name: 'push', end: end.sub(off) }, ({ push }) => {
-                                                const child = u.element(
-                                                    uint(uGroupChildren).add(off).add(push)
-                                                );
-                                                // 入栈/入队即认领：atomicMax 返回旧值，恰一线程拿到 0，
-                                                // 重复入栈从源头消失。队列模式无栈深上限，直接认领后入队
-                                                // （容量 = 行数 × 簇数，每个 (实例, 簇) 至多一次，不会溢出）；
-                                                // 深度优先模式栈满先检查、不认领（宁可少画一层不写穿邻段）。
-                                                if (v.pushChild) {
-                                                    const prevC = atomicMax(
-                                                        mask.element(maskBase.add(child)),
-                                                        uint(CLUSTER_STATE.visited)
-                                                    );
-                                                    If(prevC.equal(uint(0)), () => {
-                                                        v.pushChild!(child);
-                                                    });
-                                                } else {
-                                                    const sp = v.sp!;
-                                                    const stackBase = v.stackBase!;
-                                                    If(sp.lessThan(uint(SUBSTACK)), () => {
-                                                        const prevC = atomicMax(
-                                                            mask.element(maskBase.add(child)),
-                                                            uint(CLUSTER_STATE.visited)
-                                                        );
-                                                        If(prevC.equal(uint(0)), () => {
-                                                            atomicStore(
-                                                                counter.element(stackBase.add(sp)),
-                                                                child
-                                                            );
-                                                            sp.addAssign(uint(1));
-                                                        });
-                                                    });
-                                                }
+                                            If(prevC.equal(uint(0)), () => {
+                                                v.pushChild!(child);
                                             });
-                                        });
-                                        });
+                                        } else {
+                                            const sp = v.sp!;
+                                            const stackBase = v.stackBase!;
+                                            If(sp.lessThan(uint(SUBSTACK)), () => {
+                                                const prevC = atomicMax(
+                                                    mask.element(maskBase.add(child)),
+                                                    uint(CLUSTER_STATE.visited)
+                                                );
+                                                If(prevC.equal(uint(0)), () => {
+                                                    atomicStore(
+                                                        counter.element(stackBase.add(sp)),
+                                                        child
+                                                    );
+                                                    sp.addAssign(uint(1));
+                                                });
+                                            });
+                                        }
                                     });
                                 });
                             });
                         });
-                    };
+                    });
+                });
+            });
+        };
         return visitNode;
     }
 
@@ -3365,10 +3690,7 @@ export class GpuCutPipeline {
         const y0 = max(pixels.y, int(0)).toVar();
         const x1 = min(pixels.z, int(size.x).sub(int(1))).toVar();
         const y1 = min(pixels.w, int(size.y).sub(int(1))).toVar();
-        const overlapsPixelCenter = x1
-            .greaterThanEqual(x0)
-            .and(y1.greaterThanEqual(y0))
-            .toVar();
+        const overlapsPixelCenter = x1.greaterThanEqual(x0).and(y1.greaterThanEqual(y0)).toVar();
         const shift = Math.round(Math.log2(HZB_BASE_TILE));
         const texels = ivec4(
             x0.shiftRight(uint(shift)),
@@ -3437,24 +3759,73 @@ export class GpuCutPipeline {
         const x1 = min(rect.texels.z, x0.add(int(HZB_FOOTPRINT - 1))).toVar();
         const y1 = min(rect.texels.w, y0.add(int(HZB_FOOTPRINT - 1))).toVar();
         const farthest = float(0.0).toVar();
-        Loop({ name: 'y', start: int(0), end: y1.sub(y0).add(int(1)), type: 'int' }, ({ y }) => {
-            Loop({ name: 'x', start: int(0), end: x1.sub(x0).add(int(1)), type: 'int' }, ({ x }) => {
-                farthest.assign(
-                    max(
-                        farthest,
-                        hz(base.add(y0.add(y).mul(gridW)).add(x0.add(x)))
-                    )
-                );
-            });
+        Loop({ name: "y", start: int(0), end: y1.sub(y0).add(int(1)), type: "int" }, ({ y }) => {
+            Loop(
+                { name: "x", start: int(0), end: x1.sub(x0).add(int(1)), type: "int" },
+                ({ x }) => {
+                    farthest.assign(
+                        max(farthest, hz(base.add(y0.add(y).mul(gridW)).add(x0.add(x))))
+                    );
+                }
+            );
         });
         return nearDistance.lessThanEqual(farthest);
+    }
+
+    /** 打包 float 缓冲里 index 起连续 6 个 float = 剔除盒中心 xyz + 半长 xyz（UE BoxBoundsCenter / BoxBoundsExtent） */
+    private boxAt(index: Node): { center: Node; extent: Node } {
+        const f = this.m_floats;
+        const component = (k: number): Node => {
+            const offset: Node = index.add(uint(k));
+            return f.element(offset);
+        };
+        return {
+            center: vec3(component(0), component(1), component(2)),
+            extent: vec3(component(3), component(4), component(5))
+        };
+    }
+
+    /**
+     * 割内核实际使用的簇剔除盒（单元测试 / CPU 复算的输入）：`[中心 xyz, 半长 xyz]`。
+     * 页已就绪的簇 = 顶点重建的精确盒；其余 = 容器存储球的立方体占位（不会被判定）。
+     */
+    cullBoxFor(cluster: number): ArrayLike<number> {
+        return this.m_cullBox.subarray(
+            cluster * CULL_BOX_FLOATS,
+            cluster * CULL_BOX_FLOATS + CULL_BOX_FLOATS
+        );
+    }
+
+    /**
+     * 割内核在"是否下探"时使用的节点盒（`[中心 xyz, 半长 xyz]`）：该簇整棵子树里已派生部分的
+     * 并集；子树里还没有已派生部分时仍是占位。
+     */
+    nodeCullBoxFor(cluster: number): ArrayLike<number> {
+        return this.m_nodeBox.subarray(
+            cluster * CULL_BOX_FLOATS,
+            cluster * CULL_BOX_FLOATS + CULL_BOX_FLOATS
+        );
+    }
+
+    /** 该簇的节点盒是否已写出（子树里有已派生部分即真） */
+    nodeCullBoxWrittenFor(cluster: number): boolean {
+        return this.m_nodeBoxWritten[cluster] === 1;
+    }
+
+    /** 该簇的剔除盒是否已从解码顶点重建（页就绪即真；页被淘汰后复位） */
+    cullBoxDerivedFor(cluster: number): boolean {
+        return this.m_boxDerived[cluster] === 1;
     }
 
     /** 打包 float 缓冲里 index 起连续 4 个 float = 球心 xyz + 半径 */
     private sphereAt(index: Node): { center: Node; radius: Node } {
         const f = this.m_floats;
         return {
-            center: vec3(f.element(index), f.element(index.add(uint(1))), f.element(index.add(uint(2)))),
+            center: vec3(
+                f.element(index),
+                f.element(index.add(uint(1))),
+                f.element(index.add(uint(2)))
+            ),
             radius: f.element(index.add(uint(3)))
         };
     }
@@ -3466,10 +3837,13 @@ export class GpuCutPipeline {
     private buildResetKernel(): ComputeNode {
         const M = this.m_materialCount;
         const head = M + GpuCutPipeline.COUNTER_HEAD;
-        const per = Math.max(
-            this.m_clusterCount,
-            Math.max(head, this.binGroupCount * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT))
+        // 每实例清零槽数 = max(簇数, 与资产无关的下限)；簇数随资产，内核从 uniform 读（perNode）
+        const perFloor = Math.max(
+            head,
+            this.binGroupCount * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT)
         );
+        const layout = this.layout;
+        const perNode = max(layout.clusterCount, uint(perFloor));
         const counter = this.m_counter;
         const mask = this.m_mask;
         const binMeta = this.m_binMeta;
@@ -3477,12 +3851,12 @@ export class GpuCutPipeline {
         const binMetaPost = this.m_binMetaPost;
         const rasterArgsPost = this.m_rasterArgsPost;
         const instances = this.m_uInstances;
-        const n = this.m_clusterCount;
+        const n = layout.clusterCount;
         const sharedDebug = this.m_shared.hzbDebug;
         return Fn(() => {
             const idx = instanceIndex;
-            const inst = idx.div(uint(per));
-            const j = idx.mod(uint(per));
+            const inst = idx.div(perNode);
+            const j = idx.mod(perNode);
             If(inst.lessThan(instances), () => {
                 // 发射簇数 / 软件硬件可见簇计数 / 分箱区间分配器全部清零
                 If(j.lessThan(uint(head)), () => {
@@ -3520,11 +3894,11 @@ export class GpuCutPipeline {
     private buildSafeArgsKernel(): ComputeNode {
         const counter = this.m_counter;
         const M = this.m_materialCount;
-        const classify = storage(this.classifyArgsAttr, 'uint', 3);
+        const classify = storage(this.classifyArgsAttr, "uint", 3);
         return Fn(() => {
             const sw = atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW)));
             const hw = atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW)));
-            const total = min(sw.add(hw), uint(this.maxVisibleClusters));
+            const total = min(sw.add(hw), uint(this.layout.maxVisibleClusters));
             classify.element(uint(0)).assign(total.add(uint(63)).div(uint(64)));
             classify.element(uint(1)).assign(uint(1));
             classify.element(uint(2)).assign(uint(1));
@@ -3546,7 +3920,10 @@ export class GpuCutPipeline {
         if (this.viewCount > 1) {
             return Fn(() => {
                 const base = uPostView.mul(uint(2));
-                atomicStore(postStarts.element(base), atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW))));
+                atomicStore(
+                    postStarts.element(base),
+                    atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW)))
+                );
                 atomicStore(
                     postStarts.element(base.add(uint(1))),
                     atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW)))
@@ -3554,8 +3931,12 @@ export class GpuCutPipeline {
             })().compute(1);
         }
         return Fn(() => {
-            mainCounts.element(uint(0)).assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW))));
-            mainCounts.element(uint(1)).assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW))));
+            mainCounts
+                .element(uint(0))
+                .assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_SW))));
+            mainCounts
+                .element(uint(1))
+                .assign(atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW))));
         })().compute(1);
     }
 
@@ -3572,7 +3953,7 @@ export class GpuCutPipeline {
     private buildSafeArgsPostKernel(): ComputeNode {
         const counter = this.m_counter;
         const M = this.m_materialCount;
-        const classify = storage(this.classifyPostArgsAttr, 'uint', 3);
+        const classify = storage(this.classifyPostArgsAttr, "uint", 3);
         const mainCounts = this.m_mainCountsRead;
         const postStarts = this.m_postStartsRead;
         const uPostView = this.uPostView;
@@ -3582,8 +3963,16 @@ export class GpuCutPipeline {
             const hw = atomicLoad(counter.element(uint(M + COUNTER_VISIBLE_HW)));
             const base = uPostView.mul(uint(2));
             const postRecords = multi
-                ? sw.add(hw).sub(postStarts.element(base)).sub(postStarts.element(base.add(uint(1)))).max(uint(0))
-                : sw.add(hw).sub(mainCounts.element(uint(0))).sub(mainCounts.element(uint(1))).max(uint(0));
+                ? sw
+                      .add(hw)
+                      .sub(postStarts.element(base))
+                      .sub(postStarts.element(base.add(uint(1))))
+                      .max(uint(0))
+                : sw
+                      .add(hw)
+                      .sub(mainCounts.element(uint(0)))
+                      .sub(mainCounts.element(uint(1)))
+                      .max(uint(0));
             classify.element(uint(0)).assign(postRecords.add(uint(63)).div(uint(64)));
             classify.element(uint(1)).assign(uint(1));
             classify.element(uint(2)).assign(uint(1));
@@ -3603,7 +3992,7 @@ export class GpuCutPipeline {
      * UE 用 wave 标量化把原子操作合成每 wave 一次；这里是逐线程 atomicAdd，分配结果等价。
      */
     private buildBinBuildKernel(
-        mode: 'count' | 'scatter',
+        mode: "count" | "scatter",
         t: BinningTargets,
         offsets: RecordOffsets | null
     ): ComputeNode {
@@ -3614,13 +4003,13 @@ export class GpuCutPipeline {
         const binMeta = t.binMeta;
         const rasterArgs = t.rasterArgs;
         const binData = t.binData;
-        const uRunOffset = this.m_uRunOffset;
-        const uRunCount = this.m_uRunCount;
-        const uRuns = this.m_uRuns;
-        const uTriStart = this.m_uTriStart;
+        const uRunOffset = this.layout.uRunOffset;
+        const uRunCount = this.layout.uRunCount;
+        const uRuns = this.layout.uRuns;
+        const uTriStart = this.layout.uTriStart;
         const blendMask = this.m_uBlendMask;
-        const maxVisible = this.maxVisibleClusters;
-        const isCount = mode === 'count';
+        const maxVisible = this.layout.maxVisibleClusters;
+        const isCount = mode === "count";
 
         return Fn(() => {
             // 记录下标：主遍 = 线程号；后遍 = 起始偏移 + 线程号（按后遍记录数间接派发）
@@ -3639,7 +4028,7 @@ export class GpuCutPipeline {
             const visibleIndex = select(
                 bSoftware,
                 baseSW.add(relative),
-                uint(maxVisible - 1).sub(baseHW).sub(relative)
+                maxVisible.sub(uint(1)).sub(baseHW).sub(relative)
             ).toVar();
             // 记录范围：主遍 = 全部可见簇；后遍 = 主遍计数之后追加的记录（UE ADD_CLUSTER_OFFSET，
             // InClusterOffsetSWHW = MainRasterizeArgsSWHW）。映射公式用【总】计数（swCount / hwCount 是后遍
@@ -3655,64 +4044,74 @@ export class GpuCutPipeline {
                 const recView = d0.shiftRight(uint(5)).bitAnd(uint(0xfff)).toVar();
                 const runOffset = u.element(c.add(uint(uRunOffset))).toVar();
                 const runCount = u.element(c.add(uint(uRunCount))).toVar();
-                Loop({ name: 'range', start: uint(0), end: runCount, type: 'uint' }, ({ range }) => {
-                    const at = runOffset.add(range).mul(uint(3)).add(uint(uRuns));
-                    // 组键 = 视图 × 材质（UE 组键按视图重映射，GetRemappedRasterBinFromIndex(NaniteView, …)）；
-                    // 单视图 recView = 0 → 组号 = 材质号，与旧布局一致
-                    const rasterBin = recView.mul(uint(M)).add(u.element(at)).toVar();
-                    // TriRange（相对簇起点的三角形号）：run 的 srcStart / 3 − 簇区间起点
-                    const rangeStart = u
-                        .element(at.add(uint(1)))
-                        .div(uint(3))
-                        .sub(u.element(c.add(uint(uTriStart))))
-                        .toVar();
-                    const rangeNum = u.element(at.add(uint(2))).div(uint(3)).toVar();
-                    // bTranslucent → bSoftware = false（该区间进所在组的硬件段）
-                    const sw = bSoftware
-                        .and(blendMask.shiftRight(rasterBin).bitAnd(uint(1)).equal(uint(0)))
-                        .toVar();
-                    if (isCount) {
-                        // IncrementRasterGroupCount：组的 SWCount / HWCount += BatchCount(1)
-                        atomicAdd(
-                            binMeta.element(rasterBin.mul(uint(BIN_META_STRIDE)).add(select(sw, uint(1), uint(2)))),
-                            uint(1)
-                        );
-                    } else {
-                        // AllocateRasterGroupCluster
-                        const groupBase = rasterBin.mul(uint(BIN_META_STRIDE));
-                        // GetRasterGroupCount（NaniteRasterBinning.usf:72-75）读的是 atomic 计数
-                        const groupCount = atomicLoad(binMeta.element(groupBase.add(uint(1)))).toVar(); // GroupCount.x = SWCount
-                        const alloc = atomicAdd(
-                            rasterArgs.element(
-                                rasterBin
-                                    .mul(uint(RASTERIZER_ARG_COUNT))
-                                    .add(select(sw, uint(0), uint(ARGS_HW_COUNTER)))
-                            ),
-                            uint(1)
-                        ).toVar();
-                        // 软件段逆序写（"better z-test rejection for voxels and masked materials"），
-                        // 硬件段接在软件段之后
-                        const clusterOffset = select(
-                            sw,
-                            groupCount.sub(alloc).sub(uint(1)),
-                            groupCount.add(alloc)
-                        ).toVar();
-                        // GetRasterGroupOffset（:83-91）
-                        const dst = atomicLoad(binMeta.element(groupBase))
-                            .add(clusterOffset)
-                            .mul(uint(BIN_DATA_STRIDE))
+                Loop(
+                    { name: "range", start: uint(0), end: runCount, type: "uint" },
+                    ({ range }) => {
+                        const at = runOffset.add(range).mul(uint(3)).add(uint(uRuns));
+                        // 组键 = 视图 × 材质（UE 组键按视图重映射，GetRemappedRasterBinFromIndex(NaniteView, …)）；
+                        // 单视图 recView = 0 → 组号 = 材质号，与旧布局一致
+                        const rasterBin = recView.mul(uint(M)).add(u.element(at)).toVar();
+                        // TriRange（相对簇起点的三角形号）：run 的 srcStart / 3 − 簇区间起点
+                        const rangeStart = u
+                            .element(at.add(uint(1)))
+                            .div(uint(3))
+                            .sub(u.element(c.add(uint(uTriStart))))
                             .toVar();
-                        binData.element(dst).assign(visibleIndex);
-                        binData
-                            .element(dst.add(uint(1)))
-                            .assign(
+                        const rangeNum = u
+                            .element(at.add(uint(2)))
+                            .div(uint(3))
+                            .toVar();
+                        // bTranslucent → bSoftware = false（该区间进所在组的硬件段）
+                        const sw = bSoftware
+                            .and(blendMask.shiftRight(rasterBin).bitAnd(uint(1)).equal(uint(0)))
+                            .toVar();
+                        if (isCount) {
+                            // IncrementRasterGroupCount：组的 SWCount / HWCount += BatchCount(1)
+                            atomicAdd(
+                                binMeta.element(
+                                    rasterBin
+                                        .mul(uint(BIN_META_STRIDE))
+                                        .add(select(sw, uint(1), uint(2)))
+                                ),
+                                uint(1)
+                            );
+                        } else {
+                            // AllocateRasterGroupCluster
+                            const groupBase = rasterBin.mul(uint(BIN_META_STRIDE));
+                            // GetRasterGroupCount（NaniteRasterBinning.usf:72-75）读的是 atomic 计数
+                            const groupCount = atomicLoad(
+                                binMeta.element(groupBase.add(uint(1)))
+                            ).toVar(); // GroupCount.x = SWCount
+                            const alloc = atomicAdd(
+                                rasterArgs.element(
+                                    rasterBin
+                                        .mul(uint(RASTERIZER_ARG_COUNT))
+                                        .add(select(sw, uint(0), uint(ARGS_HW_COUNTER)))
+                                ),
+                                uint(1)
+                            ).toVar();
+                            // 软件段逆序写（"better z-test rejection for voxels and masked materials"），
+                            // 硬件段接在软件段之后
+                            const clusterOffset = select(
+                                sw,
+                                groupCount.sub(alloc).sub(uint(1)),
+                                groupCount.add(alloc)
+                            ).toVar();
+                            // GetRasterGroupOffset（:83-91）
+                            const dst = atomicLoad(binMeta.element(groupBase))
+                                .add(clusterOffset)
+                                .mul(uint(BIN_DATA_STRIDE))
+                                .toVar();
+                            binData.element(dst).assign(visibleIndex);
+                            binData.element(dst.add(uint(1))).assign(
                                 rasterBin
                                     .shiftLeft(uint(16))
                                     .bitOr(rangeStart.shiftLeft(uint(8)))
                                     .bitOr(rangeNum)
                             );
+                        }
                     }
-                });
+                );
             });
         })().computeKernel([64, 1, 1]);
     }
@@ -3735,15 +4134,15 @@ export class GpuCutPipeline {
                 const capacity = atomicLoad(binMeta.element(base.add(uint(1))))
                     .add(atomicLoad(binMeta.element(base.add(uint(2)))))
                     .toVar();
-                const offset = atomicAdd(
-                    counter.element(uint(M + t.rangeAllocatorSlot)),
-                    capacity
-                );
+                const offset = atomicAdd(counter.element(uint(M + t.rangeAllocatorSlot)), capacity);
                 atomicStore(binMeta.element(base), offset);
                 Loop(
-                    { name: 'arg', start: uint(0), end: uint(RASTERIZER_ARG_COUNT), type: 'uint' },
+                    { name: "arg", start: uint(0), end: uint(RASTERIZER_ARG_COUNT), type: "uint" },
                     ({ arg }) => {
-                        atomicStore(rasterArgs.element(g.mul(uint(RASTERIZER_ARG_COUNT)).add(arg)), uint(0));
+                        atomicStore(
+                            rasterArgs.element(g.mul(uint(RASTERIZER_ARG_COUNT)).add(arg)),
+                            uint(0)
+                        );
                     }
                 );
             });
@@ -3767,7 +4166,7 @@ export class GpuCutPipeline {
     private buildFinalizeKernel(t: BinningTargets): ComputeNode {
         const binMeta = t.binMeta;
         const hwDrawArgs = t.hwDrawArgs;
-        const maxIndirections = this.maxClusterIndirections;
+        const maxIndirections = this.layout.maxClusterIndirections;
         const binGroups = this.binGroupCount;
         return Fn(() => {
             const g = instanceIndex.toVar();
@@ -3798,22 +4197,31 @@ export class GpuCutPipeline {
     /**
      * 软件光栅派发参数（[ClampedSW, 1, 1]）按视图拆内核：finalize 原来把全部组的 swDispatch
      * 间接缓冲逐一绑定（组 = 视图 × 材质，4 视图 × 3 材质 + 2 = 14 个 storage binding），
-     * 超 WebGPU 每阶段 10 个的上限（实机 CreateBindGroupLayout 失败）。每个视图一个小内核，
-     * 只绑 1（binMeta）+ M（本视图的派发缓冲）；clampedSW 读 finalize 写回的 binMeta。
+     * 超 WebGPU 每阶段 10 个的上限（实机 CreateBindGroupLayout 失败）。现在按视图再按
+     * 8 组一块拆内核，只绑 1（binMeta）+ 本块派发缓冲；clampedSW 读 finalize 写回的 binMeta。
      */
-    private buildSwDispatchViewKernel(view: number, t: BinningTargets): ComputeNode {
+    private buildSwDispatchViewKernel(
+        view: number,
+        t: BinningTargets,
+        groupStart: number,
+        groupCount: number
+    ): ComputeNode {
         const binMeta = t.binMeta;
         const M = this.m_materialCount;
         const vBase = view * M;
-        const dispatchNodes = t.swDispatch.slice(vBase, vBase + M);
+        const dispatchNodes = t.swDispatch.slice(
+            vBase + groupStart,
+            vBase + groupStart + groupCount
+        );
         return Fn(() => {
             const g = instanceIndex.toVar();
-            If(g.lessThan(uint(M)), () => {
+            If(g.lessThan(uint(groupCount)), () => {
+                const group = uint(groupStart).add(g);
                 const clamped = atomicLoad(
-                    binMeta.element(uint(vBase).add(g).mul(uint(BIN_META_STRIDE)).add(uint(1)))
+                    binMeta.element(uint(vBase).add(group).mul(uint(BIN_META_STRIDE)).add(uint(1)))
                 );
-                // 本视图的 M 个派发缓冲逐一绑定（M+1 个 storage binding，M ≤ 8 时安全）
-                for (let k = 0; k < M; k++) {
+                // 只绑定本块的派发缓冲：binMeta + 块 ≤ 9 个 storage binding
+                for (let k = 0; k < groupCount; k++) {
                     If(g.equal(uint(k)), () => {
                         const dispatch = dispatchNodes[k];
                         dispatch.element(uint(0)).assign(clamped);
@@ -3822,7 +4230,7 @@ export class GpuCutPipeline {
                     });
                 }
             });
-        })().compute(M);
+        })().compute(groupCount);
     }
 
     /**
@@ -3836,19 +4244,30 @@ export class GpuCutPipeline {
      *     下探 ⟺ ProjectedEdgeScales.x <= LODScale · UniformScale · MaxParentLODError
      *   叶簇发射 = SmallEnoughToDraw 的 bVisible（:299）或流式叶簇（无生成组 / 子页未全加载）。
      */
-    private buildQueueNodeKernel(): ComputeNode {
+    private buildQueueNodeKernel(half: number): ComputeNode {
         const counter = this.m_counter;
         const occluded = this.m_occluded;
-        const maxVisibleClusters = this.maxVisibleClusters;
-        const n = this.m_clusterCount;
+        const layout = this.layout;
+        const maxVisibleClusters = layout.maxVisibleClusters;
+        const n = layout.clusterCount;
         const M = this.m_materialCount;
+        // 半区选择常量（层 L 读半区 L&1、写半区 (L+1)&1）：不依赖逐层改 uniform，
+        // 所以两半区各编一个内核置换、全部层合进同一次 compute 提交
+        const readSlot = uint(half);
+        const writeSlot = uint(1 - half);
+        const readBase = layout.queueEntries.mul(uint(half * 2));
+        const writeBase = layout.queueEntries.mul(uint((1 - half) * 2));
         return Fn(() => {
             const idx = instanceIndex;
-            const readCount = atomicLoad(this.m_candidates.element(uint(this.m_countsBase).add(this.uQueueReadSlot)));
+            const readCount = atomicLoad(
+                this.m_candidates.element(uint(this.layout.countsBase).add(readSlot))
+            );
             If(idx.lessThan(readCount), () => {
-                const pairBase = this.uQueueRead.add(idx.mul(uint(2))).toVar();
+                const pairBase = readBase.add(idx.mul(uint(2))).toVar();
                 const inst = atomicLoad(this.m_candidates.element(pairBase)).toVar();
-                const cluster = atomicLoad(this.m_candidates.element(pairBase.add(uint(1)))).toVar();
+                const cluster = atomicLoad(
+                    this.m_candidates.element(pairBase.add(uint(1)))
+                ).toVar();
                 const instBase = inst.mul(uint(INSTANCE_STRIDE));
                 const k = this.instField(instBase, INSTANCE_K);
                 const target = this.instField(instBase, INSTANCE_TARGET);
@@ -3894,9 +4313,12 @@ export class GpuCutPipeline {
                     prevUvpRows,
                     maskBase,
                     pushChild: (child: Node) => {
-                        const off = atomicAdd(this.m_candidates.element(uint(this.m_countsBase).add(this.uQueueWriteSlot)), uint(1)).toVar();
-                        If(off.lessThan(uint(this.m_queueEntries)), () => {
-                            const base = this.uQueueWrite.add(off.mul(uint(2))).toVar();
+                        const off = atomicAdd(
+                            this.m_candidates.element(uint(this.layout.countsBase).add(writeSlot)),
+                            uint(1)
+                        ).toVar();
+                        If(off.lessThan(uint(this.layout.queueEntries)), () => {
+                            const base = writeBase.add(off.mul(uint(2))).toVar();
                             atomicStore(this.m_candidates.element(base), inst);
                             atomicStore(this.m_candidates.element(base.add(uint(1))), child);
                         });
@@ -3913,8 +4335,11 @@ export class GpuCutPipeline {
     /** 1 线程：清候选队列两侧计数（每帧割集开头） */
     private buildQueueClearKernel(): ComputeNode {
         return Fn(() => {
-            atomicStore(this.m_candidates.element(uint(this.m_countsBase)), uint(0));
-            atomicStore(this.m_candidates.element(uint(this.m_countsBase).add(uint(1))), uint(0));
+            atomicStore(this.m_candidates.element(uint(this.layout.countsBase)), uint(0));
+            atomicStore(
+                this.m_candidates.element(uint(this.layout.countsBase).add(uint(1))),
+                uint(0)
+            );
         })().compute(1);
     }
 
@@ -3925,18 +4350,22 @@ export class GpuCutPipeline {
     private buildQueueSeedKernel(): ComputeNode {
         const u = this.m_uints;
         const uInstances = this.m_uInstances;
-        const uRoots = this.m_uRoots;
+        const uRoots = this.layout.uRoots;
         const rootCount = this.m_rootCount;
         const mask = this.m_mask;
-        const n = this.m_clusterCount;
-        const entries = this.m_queueEntries;
+        const layout = this.layout;
+        const n = layout.clusterCount;
+        const entries = layout.queueEntries;
         const push = (inst: Node, c: Node): void => {
             const prev = atomicMax(
                 mask.element(inst.mul(uint(n)).add(c)),
                 uint(CLUSTER_STATE.visited)
             );
             If(prev.equal(uint(0)), () => {
-                const off = atomicAdd(this.m_candidates.element(uint(this.m_countsBase)), uint(1)).toVar();
+                const off = atomicAdd(
+                    this.m_candidates.element(uint(this.layout.countsBase)),
+                    uint(1)
+                ).toVar();
                 If(off.lessThan(uint(entries)), () => {
                     const base = off.mul(uint(2)).toVar();
                     atomicStore(this.m_candidates.element(base), inst);
@@ -3968,8 +4397,8 @@ export class GpuCutPipeline {
         args: IndirectStorageBufferAttribute
     ): ComputeNode {
         const counts = this.m_candidates;
-        const base = this.m_countsBase;
-        const a = storage(args, 'uint', 3);
+        const base = this.layout.countsBase;
+        const a = storage(args, "uint", 3);
         return Fn(() => {
             const c = atomicLoad(counts.element(uint(base).add(uint(readSlot))));
             a.element(uint(0)).assign(c.add(uint(63)).div(uint(64)));
@@ -3981,7 +4410,9 @@ export class GpuCutPipeline {
 
     /** 重建候选驱动割集的全部内核（HZB 共享缓冲重建时也要重绑） */
     private buildQueueKernels(): void {
-        this.m_mainKernel = this.buildQueueNodeKernel();
+        this.m_mainKernels.length = 0;
+        this.m_mainKernels.push(this.buildQueueNodeKernel(0));
+        this.m_mainKernels.push(this.buildQueueNodeKernel(1));
         this.m_seedKernel = this.buildQueueSeedKernel();
         this.m_queueClearKernel = this.buildQueueClearKernel();
         this.m_queueArgsKernels.length = 0;
@@ -4026,8 +4457,8 @@ export class GpuCutPipeline {
                     fingerprintTag: hostSlot
                         ? this.m_shared.activeSlot
                         : occlusion
-                          ? (occlusion.depthTexture as { id?: number }).id ?? -1
-                          : -1,
+                        ? (occlusion.depthTexture as { id?: number }).id ?? -1
+                        : -1,
                     hzbOffset: this.m_shared.uHzbOffset.value,
                     hzbDepthA: this.m_shared.uDepthA.value,
                     hzbDepthB: this.m_shared.uDepthB.value,
@@ -4061,10 +4492,9 @@ export class GpuCutPipeline {
         // 这里只记录本帧的值——容量是在 setSlotSource / setRasterSource 登记深度来源时按那次
         // 传入的上下文分配的（容量只增不减）。本字段供诊断 / 单元测试断言"活动视图落在容量内"，
         // 生产路径没有消费方。
-        this.m_lastRasterContext =
-            rasterContext ?
-                { width: wholeExtent(rasterContext.width), height: wholeExtent(rasterContext.height) }
-            :   null;
+        this.m_lastRasterContext = rasterContext
+            ? { width: wholeExtent(rasterContext.width), height: wholeExtent(rasterContext.height) }
+            : null;
         // 页可用性派生必须在视图指纹早退之前：页加载只改 pageBitmap、不改视图指纹，
         // 缓存命中跳过时若不同步派生，avail/arenaBase 冻结在旧页快照 → 新页簇被割集
         // 全关（实机：7/7 页后 drawn=0）。派生本身按 pageBitmapGeneration 门控（P2），
@@ -4156,7 +4586,9 @@ export class GpuCutPipeline {
             const fwdY = -cw[9];
             const fwdZ = -cw[10];
             const near = camera.near > 0 ? camera.near : 1;
-            const ortho = (camera as { isOrthographicCamera?: boolean }).isOrthographicCamera ? 1 : 0;
+            const ortho = (camera as { isOrthographicCamera?: boolean }).isOrthographicCamera
+                ? 1
+                : 0;
             // 本仓裁剪空间深度约定 clip.z = A·w + B（透视投影 w = 视轴距离，z_view = −w）：
             // A = −e[10]，B = e[14]，e = 剔除相机投影矩阵
             const clipA = -camera.projectionMatrix.elements[10];
@@ -4278,20 +4710,28 @@ export class GpuCutPipeline {
         //   ③ 参数内核：本层计数 → 间接派发参数（并清另一侧）；
         //   ④ 节点内核：一线程一候选节点，子簇认领后入队下一层。
         // 层数 = 资源最大 mip 级 + 1（多余层是 0 派发，成本约一次空派发）。
-        renderer.compute(this.m_queueClearKernel);
-        renderer.compute(this.m_seedKernel, [Math.max(1, Math.ceil(count / 64)), 1, 1]);
-        renderer.compute(this.m_queueArgsKernels[0]);
-        for (let level = 0; level < this.m_maxTraversalLevels; level++) {
-            const half = level & 1;
-            this.uQueueRead.value = half * this.m_queueEntries * 2;
-            this.uQueueWrite.value = (1 - half) * this.m_queueEntries * 2;
-            this.uQueueReadSlot.value = half;
-            this.uQueueWriteSlot.value = 1 - half;
-            renderer.compute(this.m_mainKernel, this.m_nodeArgs[half]);
-            if (level + 1 < this.m_maxTraversalLevels) {
-                renderer.compute(this.m_queueArgsKernels[half === 0 ? 1 : 0]);
+        // 全部层一次性提交（同一次 renderer.compute 数组调用）：内核之间只有 storage 依赖，
+        // uniform 不再逐层改写（两半区置换各自带常量），避免每层一个独立命令缓冲。
+        const seedArgs = [Math.max(1, Math.ceil(count / 64)), 1, 1];
+        const dispatches: NaniteComputeDispatch[] = buildQueueCullSteps(
+            this.m_maxTraversalLevels
+        ).map(step => {
+            switch (step) {
+                case "clear":
+                    return { node: this.m_queueClearKernel };
+                case "seed":
+                    return { node: this.m_seedKernel, dispatchSize: seedArgs };
+                case "args0":
+                    return { node: this.m_queueArgsKernels[0] };
+                case "args1":
+                    return { node: this.m_queueArgsKernels[1] };
+                case "main0":
+                    return { node: this.m_mainKernels[0], dispatchSize: this.m_nodeArgs[0] };
+                case "main1":
+                    return { node: this.m_mainKernels[1], dispatchSize: this.m_nodeArgs[1] };
             }
-        }
+        });
+        runNaniteComputeBatch(renderer, dispatches);
     }
 
     /**
@@ -4300,8 +4740,10 @@ export class GpuCutPipeline {
      */
     dispatchPost(renderer: ComputeRenderer): void {
         // 先快照主遍计数（后遍分箱的起始偏移），再跑后遍剔除
-        renderer.compute(this.m_captureMainCountsKernel);
-        renderer.compute(this.m_postKernel, [Math.ceil(this.m_postWave / 64), 1, 1]);
+        runNaniteComputeBatch(renderer, [
+            { node: this.m_captureMainCountsKernel },
+            { node: this.m_postKernel, dispatchSize: [Math.ceil(this.m_postWave / 64), 1, 1] }
+        ]);
         this.hasPostCut = true;
     }
 
@@ -4310,16 +4752,21 @@ export class GpuCutPipeline {
      * 的光栅派发参数）。后遍剔除之后调用。只给后遍新发射的记录分箱，写进第二套分箱缓冲。
      */
     dispatchPostBinning(renderer: ComputeRenderer): void {
-        // 多视图：钩 v 的 reserve 从 0 重新分配（各视图的组区间独立；单视图幂等）
-        renderer.compute(this.m_resetPostAllocatorKernel);
-        renderer.compute(this.m_safeArgsPostKernel);
-        renderer.compute(this.m_binCountPostKernel, this.classifyPostArgsAttr);
-        renderer.compute(this.m_reservePostKernel);
-        renderer.compute(this.m_finalizePostKernel);
-        for (const kernel of this.m_swDispatchPostViewKernels) {
-            renderer.compute(kernel);
-        }
-        renderer.compute(this.m_binScatterPostKernel, this.classifyPostArgsAttr);
+        // 多视图：钩 v 的 reserve 从 0 重新分配（各视图的组区间独立；单视图幂等）。
+        // 软光栅派发参数只写本视图（uPostView 选定）：此前后遍分箱把全部视图的内核各跑一遍，
+        // 4 级联时每次钩多提交 3 个无用 kernel（且用别的视图还没 finalize 的旧 binMeta）。
+        const view = resolvePostBinningView(this.viewCount, this.uPostView.value);
+        const swDispatchKernels = this.m_swDispatchPostViewKernelsByView[view] ?? [];
+        const dispatches: NaniteComputeDispatch[] = [
+            { node: this.m_resetPostAllocatorKernel },
+            { node: this.m_safeArgsPostKernel },
+            { node: this.m_binCountPostKernel, dispatchSize: this.classifyPostArgsAttr },
+            { node: this.m_reservePostKernel },
+            { node: this.m_finalizePostKernel },
+            ...swDispatchKernels.map(node => ({ node })),
+            { node: this.m_binScatterPostKernel, dispatchSize: this.classifyPostArgsAttr }
+        ];
+        runNaniteComputeBatch(renderer, dispatches);
     }
 
     /**
@@ -4338,7 +4785,7 @@ export class GpuCutPipeline {
         const occluded = this.m_occludedRead;
         const table = this.m_instanceTable;
         const M = this.m_materialCount;
-        const n = this.m_clusterCount;
+        const n = this.layout.clusterCount;
         const head = M + GpuCutPipeline.COUNTER_HEAD;
         const wave = this.m_postWave;
 
@@ -4352,62 +4799,67 @@ export class GpuCutPipeline {
             // 线程私有栈：主遍的栈区在后遍时已闲置，按线程号重新划分（主遍种子线程总数 × SUBSTACK 槽）
             const stackBase = uint(head).add(t.mul(uint(SUBSTACK)));
             const sp = uint(0).toVar();
-            Loop({ name: 'cand', start: t, end: count, type: 'uint', update: `+= ${wave}` }, ({ cand }) => {
-                sp.assign(uint(0));
-                // 候选表只读视图（非原子）：后遍只读不写
-                const packed = occluded.element(cand).toVar();
-                const inst = packed.shiftRight(uint(24)).toVar();
-                const c0 = packed.bitAnd(uint(0xffffff)).toVar();
-                const instBase = inst.mul(uint(INSTANCE_STRIDE));
-                // 多视图：候选按行的视图过滤——每钩只重测本视图（uPostView）的候选，其余候选等
-                // 自己的钩子（各槽的帧中金字塔在该钩才伪造/重建；不过滤会重复发射同一候选并读到
-                // 别的级联的旧金字塔）
-                If(uint(instField(instBase, INSTANCE_VIEWID)).equal(this.uPostView), () => {
-                const k = instField(instBase, INSTANCE_K);
-                const target = instField(instBase, INSTANCE_TARGET);
-                const uvpRows: Node[] = [];
-                for (let r = 0; r < 4; r++) {
-                    const o = INSTANCE_UVP + r * 4;
-                    uvpRows.push(
-                        vec4(
-                            instField(instBase, o),
-                            instField(instBase, o + 1),
-                            instField(instBase, o + 2),
-                            instField(instBase, o + 3)
-                        )
-                    );
-                }
-                const maskBase = inst.mul(uint(n));
-                // 帧中金字塔：阴影视图（postInPlace）与主遍同址——按行取各自级联槽；主视图是独立
-                // 缓冲（hzPostAccessor，深度约定为共享 uniform——主视图单视图）
-                const postRowViewId = uint(this.instField(instBase, INSTANCE_VIEWID)).toVar();
-                const postHzBase = this.viewField(postRowViewId, VIEW_HZB_OFFSET).toVar();
-                const postHz: HzbReader = this.m_shared.postInPlace
-                    ? index => this.m_shared.hzb.element(postHzBase.add(uint(index)))
-                    : this.m_shared.hzPostAccessor();
-                const visitNode = this.buildVisitor({
-                    instBase,
-                    k,
-                    target,
-                    uvpRows,
-                    prevUvpRows: null,
-                    maskBase,
-                    stackBase,
-                    sp,
-                    hz: postHz,
-                    onOccluded: null,
-                    wpo: this.wpoSwitch(instBase)
-                });
-                visitNode(c0);
-                Loop({ name: 'visit', end: uint(n) }, () => {
-                    If(sp.greaterThan(uint(0)), () => {
-                        sp.subAssign(uint(1));
-                        const c = atomicLoad(counter.element(stackBase.add(sp))).toVar();
-                        visitNode(c);
+            Loop(
+                { name: "cand", start: t, end: count, type: "uint", update: `+= ${wave}` },
+                ({ cand }) => {
+                    sp.assign(uint(0));
+                    // 候选表只读视图（非原子）：后遍只读不写
+                    const packed = occluded.element(cand).toVar();
+                    const inst = packed.shiftRight(uint(24)).toVar();
+                    const c0 = packed.bitAnd(uint(0xffffff)).toVar();
+                    const instBase = inst.mul(uint(INSTANCE_STRIDE));
+                    // 多视图：候选按行的视图过滤——每钩只重测本视图（uPostView）的候选，其余候选等
+                    // 自己的钩子（各槽的帧中金字塔在该钩才伪造/重建；不过滤会重复发射同一候选并读到
+                    // 别的级联的旧金字塔）
+                    If(uint(instField(instBase, INSTANCE_VIEWID)).equal(this.uPostView), () => {
+                        const k = instField(instBase, INSTANCE_K);
+                        const target = instField(instBase, INSTANCE_TARGET);
+                        const uvpRows: Node[] = [];
+                        for (let r = 0; r < 4; r++) {
+                            const o = INSTANCE_UVP + r * 4;
+                            uvpRows.push(
+                                vec4(
+                                    instField(instBase, o),
+                                    instField(instBase, o + 1),
+                                    instField(instBase, o + 2),
+                                    instField(instBase, o + 3)
+                                )
+                            );
+                        }
+                        const maskBase = inst.mul(uint(n));
+                        // 帧中金字塔：阴影视图（postInPlace）与主遍同址——按行取各自级联槽；主视图是独立
+                        // 缓冲（hzPostAccessor，深度约定为共享 uniform——主视图单视图）
+                        const postRowViewId = uint(
+                            this.instField(instBase, INSTANCE_VIEWID)
+                        ).toVar();
+                        const postHzBase = this.viewField(postRowViewId, VIEW_HZB_OFFSET).toVar();
+                        const postHz: HzbReader = this.m_shared.postInPlace
+                            ? index => this.m_shared.hzb.element(postHzBase.add(uint(index)))
+                            : this.m_shared.hzPostAccessor();
+                        const visitNode = this.buildVisitor({
+                            instBase,
+                            k,
+                            target,
+                            uvpRows,
+                            prevUvpRows: null,
+                            maskBase,
+                            stackBase,
+                            sp,
+                            hz: postHz,
+                            onOccluded: null,
+                            wpo: this.wpoSwitch(instBase)
+                        });
+                        visitNode(c0);
+                        Loop({ name: "visit", end: uint(n) }, () => {
+                            If(sp.greaterThan(uint(0)), () => {
+                                sp.subAssign(uint(1));
+                                const c = atomicLoad(counter.element(stackBase.add(sp))).toVar();
+                                visitNode(c);
+                            });
+                        });
                     });
-                });
-                });
-            });
+                }
+            );
         })().computeKernel([64, 1, 1]);
     }
 
@@ -4416,14 +4868,15 @@ export class GpuCutPipeline {
      * → RasterGroupFinalize → RasterBinBuild SCATTER）。prepare=true 且 dispatchMain 之后调用。
      */
     dispatchBinning(renderer: ComputeRenderer): void {
-        renderer.compute(this.m_safeArgsKernel);
-        renderer.compute(this.m_binCountKernel, this.classifyArgsAttr);
-        renderer.compute(this.m_reserveKernel);
-        renderer.compute(this.m_finalizeKernel);
-        for (const kernel of this.m_swDispatchViewKernels) {
-            renderer.compute(kernel);
-        }
-        renderer.compute(this.m_binScatterKernel, this.classifyArgsAttr);
+        const dispatches: NaniteComputeDispatch[] = [
+            { node: this.m_safeArgsKernel },
+            { node: this.m_binCountKernel, dispatchSize: this.classifyArgsAttr },
+            { node: this.m_reserveKernel },
+            { node: this.m_finalizeKernel },
+            ...this.m_swDispatchViewKernels.map(node => ({ node })),
+            { node: this.m_binScatterKernel, dispatchSize: this.classifyArgsAttr }
+        ];
+        runNaniteComputeBatch(renderer, dispatches);
     }
 
     /**
@@ -4470,7 +4923,6 @@ export class GpuCutPipeline {
     get occlusionActive(): boolean {
         return this.m_shared.occlusionActive;
     }
-
 
     /** 最近一次回读的状态（可能滞后若干帧） */
     get stats(): Readonly<GpuCutStats> {
@@ -4538,12 +4990,20 @@ export class GpuCutPipeline {
                         ? read(this.visibleClustersAttr, null, 0, sw * dwords * 4)
                         : Promise.resolve(new ArrayBuffer(0)),
                     hw > 0
-                        ? read(this.visibleClustersAttr, null, (capacity - hw) * dwords * 4, hw * dwords * 4)
+                        ? read(
+                              this.visibleClustersAttr,
+                              null,
+                              (capacity - hw) * dwords * 4,
+                              hw * dwords * 4
+                          )
                         : Promise.resolve(new ArrayBuffer(0))
                 ]);
-                this.m_lastVisible = { software: new Uint32Array(swBuf), hardware: new Uint32Array(hwBuf) };
+                this.m_lastVisible = {
+                    software: new Uint32Array(swBuf),
+                    hardware: new Uint32Array(hwBuf)
+                };
             } catch (err) {
-                console.error('Nanite GPU 割状态回读失败', err);
+                console.error("Nanite GPU 割状态回读失败", err);
             } finally {
                 this.m_readbackPending = false;
             }
@@ -4566,7 +5026,7 @@ export class GpuCutPipeline {
      * 单元测试在改动 HZB 内容后也用它强制主遍重测。
      */
     invalidateCut(): void {
-        this.m_viewKey = '';
+        this.m_viewKey = "";
     }
 
     /** 被遮挡候选数与候选表（单元测试回读用；帧末状态 = 最近一次割之后） */
@@ -4599,8 +5059,10 @@ export class GpuCutPipeline {
             kOverTarget: (instance: number): number =>
                 data[instance * INSTANCE_STRIDE + INSTANCE_K] /
                 data[instance * INSTANCE_STRIDE + INSTANCE_TARGET],
-            minScale: (instance: number): number => data[instance * INSTANCE_STRIDE + INSTANCE_MINSCALE],
-            maxScale: (instance: number): number => data[instance * INSTANCE_STRIDE + INSTANCE_MAXSCALE],
+            minScale: (instance: number): number =>
+                data[instance * INSTANCE_STRIDE + INSTANCE_MINSCALE],
+            maxScale: (instance: number): number =>
+                data[instance * INSTANCE_STRIDE + INSTANCE_MAXSCALE],
             model: (instance: number): ArrayLike<number> =>
                 data.subarray(
                     instance * INSTANCE_STRIDE + INSTANCE_MODEL,
@@ -4673,13 +5135,10 @@ export class GpuCutPipeline {
      * 单元测试用：回读分箱结果——每组 [ClusterOffset, SWCount, HWCount] 与各组区间内的全部条目。
      * 相机静止、分箱完成后调用。
      */
-    async readbackBinsForTest(
-        renderer: ComputeRenderer,
-        post = false
-    ): Promise<GpuBinReadback> {
+    async readbackBinsForTest(renderer: ComputeRenderer, post = false): Promise<GpuBinReadback> {
         const read = renderer.getArrayBufferAsync?.bind(renderer);
         if (!read) {
-            throw new Error('渲染器不支持 getArrayBufferAsync，无法回读');
+            throw new Error("渲染器不支持 getArrayBufferAsync，无法回读");
         }
         // post = 后遍分箱（UE PostPassBinning）
         const metaBuf = await read(post ? this.binMetaPostAttr : this.binMetaAttr);
@@ -4778,7 +5237,7 @@ export class GpuCutPipeline {
     async readbackForTest(renderer: ComputeRenderer): Promise<GpuCutReadback> {
         const read = renderer.getArrayBufferAsync?.bind(renderer);
         if (!read) {
-            throw new Error('渲染器不支持 getArrayBufferAsync，无法回读');
+            throw new Error("渲染器不支持 getArrayBufferAsync，无法回读");
         }
         const n = this.m_clusterCount;
         const head = this.m_materialCount;

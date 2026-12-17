@@ -12,6 +12,7 @@
 
 import {
     type Camera,
+    type ComputeNode,
     type Frustum,
     type Object3D,
     type WebGPURenderer,
@@ -80,6 +81,8 @@ export interface NaniteVelocityProvider {
 /** Rasterization backend (hardware or software) driven by the system. */
 export interface NaniteRenderBackend {
     update(instances: NaniteMesh[], frame: NaniteFrameState): void;
+    /** Compute kernels owned by the active Nanite content (pipeline prewarm). */
+    collectComputeNodes?(): ComputeNode[];
     /**
      * Called once when the last instance leaves the scene: hide every
      * Nanite-owned object and drop the per-frame instance state. Later empty
@@ -128,6 +131,13 @@ export interface NaniteRenderBackend {
     /** 给资产挂 / 摘 WPO 材质图（UE 材质的 World Position Offset）；实例级开关在 NaniteMesh 上 */
     setWorldPositionOffset?(asset: NaniteAsset, definition: NaniteWpoDefinition | null): void;
     /**
+     * First-use construction ahead of the asset's first visible frame (UE
+     * registers render state at mesh creation, not at first draw): cut
+     * pipeline, vertex GPU buffers, segment meshes, software raster. Optional;
+     * backends without it simply build lazily on first draw.
+     */
+    prewarm?(asset: NaniteAsset, renderer: WebGPURenderer): void;
+    /**
      * 资产级不透明度覆盖（HLOD 跨淡）；1 = 原始，0..1 淡出。阴影 / 深度 pass 不参与。
      * `invertDither` 标记跨淡的细层一侧：screen-door 图案取粗层的补集。
      */
@@ -169,6 +179,14 @@ export class NaniteSystem {
     private readonly m_scratchSize = new Vector2();
     /** 预算超限告警的边沿标记：越界时告警一次，回到界内复位（不逐帧刷屏） */
     private m_budgetBreached = false;
+    /**
+     * Demand-driven page loads in flight (see {@link NaniteSystem.isStreaming}). A load counts
+     * from the `loadNextPage()` call until its promise settles, so a failure never keeps the
+     * loop alive (the next frame that renders for another reason retries, as before).
+     */
+    private m_streamLoads = 0;
+    /** A wanted page was decoded since the last {@link NaniteSystem.update} consumed it. */
+    private m_pagesArrived = false;
 
     /** 流式/淘汰的累计观测（HUD / 长时行为观察用；数值在 evictIfNeeded 内结账） */
     readonly stats = {
@@ -208,12 +226,95 @@ export class NaniteSystem {
         this.m_pageBudgetPerFrame = Math.max(0, Math.floor(budget));
     }
 
+    /**
+     * Per-frame cap on COMPRESSED page bytes scheduled for decode (0 =
+     * unbounded). Decoded vertex data expands several-fold (u16-quantized
+     * positions/normals/uv → f32 arena writes → GPU partial uploads), so a
+     * page-count budget alone still bursts tens of MB of uploads into one
+     * frame when large pages stream in (measured 166 MB in a single frame on
+     * the 92-tree forest at a level switch). The cap spreads that traffic.
+     */
+    get pageBytesBudgetPerFrame(): number {
+        return this.m_pageBytesBudgetPerFrame;
+    }
+    set pageBytesBudgetPerFrame(budget: number) {
+        this.m_pageBytesBudgetPerFrame = Math.max(0, Math.floor(budget));
+    }
+
+    private m_pageBytesBudgetPerFrame = 4 << 20;
+
+    /**
+     * Queues an asset for first-use construction (UE registers render state at
+     * mesh creation, not at first draw). HLOD proxy factories call this when a
+     * proxy finishes loading; the queue drains one asset per rendered frame in
+     * {@link update}, moving cut-pipeline construction, vertex GPU buffers and
+     * segment/raster materials off the level-switch frame.
+     */
+    prewarm(mesh: NaniteMesh): void {
+        const asset = mesh.asset;
+        if (!this.m_prewarmQueued.has(asset) && !this.m_prewarmDone.has(asset)) {
+            this.m_prewarmQueued.add(asset);
+            this.m_prewarmQueue.push(asset);
+        }
+    }
+
+    /** One queued asset per frame; idempotent and failure-tolerant. */
+    private drainPrewarm(frame: NaniteFrameState): void {
+        const asset = this.m_prewarmQueue.shift();
+        if (asset === undefined) {
+            return;
+        }
+        this.m_prewarmQueued.delete(asset);
+        this.m_prewarmDone.add(asset);
+        this.m_prewarmGeneration++;
+        try {
+            this.m_backend?.prewarm?.(asset, frame.renderer);
+        } catch (error) {
+            // Prewarm is an optimization: any failure must not break the
+            // lazy first-draw path, which builds the same objects on demand.
+            console.warn(`Nanite prewarm failed for ${asset.manifestUrl}:`, error);
+        }
+    }
+
+    private readonly m_prewarmQueue: NaniteAsset[] = [];
+    private readonly m_prewarmQueued = new Set<NaniteAsset>();
+    private readonly m_prewarmDone = new Set<NaniteAsset>();
+    /** Bumped after each drain; lets the host re-arm its incremental compile. */
+    private m_prewarmGeneration = 0;
+
+    /** Assets still waiting for their first-use prewarm drain (host hook-up). */
+    get pendingPrewarmCount(): number {
+        return this.m_prewarmQueue.length;
+    }
+
+    /** Monotonic count of completed prewarm drains (host compares to re-arm). */
+    get prewarmGeneration(): number {
+        return this.m_prewarmGeneration;
+    }
+
     /** Live-vertex memory budget in bytes (0 = unbounded; no eviction). */
     get pageByteBudget(): number {
         return this.m_pageByteBudget;
     }
     set pageByteBudget(budget: number) {
         this.m_pageByteBudget = Math.max(0, Math.floor(budget));
+    }
+
+    /**
+     * True while a vertex page the view needs is still on its way to the screen: a page load is
+     * in flight, or a page was decoded since the last `update()` (its clusters enter the cut
+     * only in the next frame). MapView keeps its on-demand render loop alive on this signal.
+     *
+     * Pages are scheduled inside `update()`, i.e. only while frames are rendered. Without this
+     * signal the loop stopped as soon as the camera was still and the fades had settled, with
+     * every asset frozen at its streaming frontier: the DAG groups whose child pages had not
+     * arrived are drawn as their coarse parent clusters, so a tile of trees showed bare trunks
+     * until the camera moved. Tiles have the same contract through
+     * `VisibleTileSet.allVisibleTilesLoaded`; UE needs no equivalent because it renders every
+     * frame and `FNaniteStreamingManager` advances with it.
+     */
+    get isStreaming(): boolean {
+        return this.m_pagesArrived || this.m_streamLoads > 0;
     }
 
     /**
@@ -348,9 +449,11 @@ export class NaniteSystem {
         if (this.m_disposed) {
             return;
         }
-        const updateStartedAt =
-            typeof performance !== "undefined" ? performance.now() : 0;
+        const updateStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
         this.m_frameIndex++;
+        // Prewarm drain first: it must run even on empty-instance frames
+        // (preloaded coarse-level assets have no instances yet), one per frame.
+        this.drainPrewarm(frame);
         // 镜像割必须先于淘汰：位姿变化时淘汰若用 stale 的 selected 集，会把
         // 新位姿需要的页先杀掉（加载/淘汰抖动 → drawn 崩零，实机抓过）。
         if (instances.length > 0 && this.m_pageByteBudget > 0) {
@@ -372,6 +475,9 @@ export class NaniteSystem {
             this.m_backendActive = false;
             this.m_backend?.deactivate?.();
         }
+        // Everything decoded before this point has been consumed by this frame's cut and
+        // uploads; a page decoding later sets the flag again and asks for one more frame.
+        this.m_pagesArrived = false;
         this.stats.decodeMs = nanitePerf.decodeMs;
         this.stats.decodePages = nanitePerf.decodePages;
         this.stats.structureMs = nanitePerf.structureMs;
@@ -380,6 +486,11 @@ export class NaniteSystem {
             this.stats.lastUpdateMs = elapsed;
             this.stats.maxUpdateMs = Math.max(this.stats.maxUpdateMs, elapsed);
         }
+    }
+
+    /** Compute kernels owned by the active Nanite backend (engine pipeline prewarm). */
+    collectComputeNodes(): ComputeNode[] {
+        return this.m_backend?.collectComputeNodes?.() ?? [];
     }
 
     /**
@@ -544,6 +655,7 @@ export class NaniteSystem {
         if (budget <= 0) {
             return;
         }
+        let bytes = 0;
 
         // Best importance per asset (instances of one asset share it).
         const wanted = new Map<NaniteAsset, number>();
@@ -563,13 +675,67 @@ export class NaniteSystem {
             if (budget <= 0) {
                 break;
             }
+            // Compressed-byte cap: one page of a large container can expand to
+            // tens of MB of f32 arena writes and GPU partial uploads; decode
+            // at most ~pageBytesBudgetPerFrame (compressed) per frame.
+            const page = asset.peekNextPage();
+            const size = page >= 0 ? (asset.meta.pages[page]?.bytes ?? 0) : 0;
+            if (bytes > 0 && bytes + size > this.m_pageBytesBudgetPerFrame) {
+                break;
+            }
+            bytes += size;
             budget--;
-            asset.loadNextPage().catch(error => {
-                // Decode failures only stall that asset's fine pages; the root
-                // page keeps it renderable.
-                console.warn(`Nanite page streaming failed for ${asset.manifestUrl}:`, error);
-            });
+            this.loadNextPageTracked(asset);
         }
+    }
+
+    /**
+     * Starts one page of `asset` and, when the page is one the view asks for, reports the load
+     * through {@link NaniteSystem.isStreaming} until the decoded page has been drawn.
+     */
+    private loadNextPageTracked(asset: NaniteAsset): void {
+        const wanted = this.pageLoadIsWanted(asset);
+        if (wanted) {
+            this.m_streamLoads++;
+        }
+        asset
+            .loadNextPage()
+            .then(
+                () => {
+                    // Only a wanted page changes the cut; an unwanted one would ask for a frame
+                    // that schedules the next unwanted load, and the chain would never idle.
+                    if (wanted) {
+                        this.m_pagesArrived = true;
+                    }
+                },
+                error => {
+                    // Decode failures only stall that asset's fine pages; the root
+                    // page keeps it renderable.
+                    console.warn(`Nanite page streaming failed for ${asset.manifestUrl}:`, error);
+                }
+            )
+            .finally(() => {
+                if (wanted) {
+                    this.m_streamLoads--;
+                }
+            });
+    }
+
+    /**
+     * Whether the next page of `asset` is on the path to what the view draws. Without a byte
+     * budget every load is: pages arrive coarse to fine and nothing is evicted. With a budget
+     * the CPU mirror cut names the wanted pages (`streamingOrder`); once those are loaded the
+     * remaining loads only refill pages the page LRU freed as unused, and keeping frames alive
+     * for them would loop (each arrival asks for a frame that starts the next load).
+     */
+    private pageLoadIsWanted(asset: NaniteAsset): boolean {
+        if (this.m_pageByteBudget <= 0 || asset.streamingOrder === null) {
+            return true;
+        }
+        const totalPages = asset.resource.totalPages;
+        return asset.streamingOrder.some(
+            page => page >= 0 && page < totalPages && !asset.resource.isPageLoaded(page)
+        );
     }
 
     /**
@@ -861,6 +1027,8 @@ export class NaniteSystem {
         this.m_backend?.dispose();
         this.m_backend = null;
         this.m_backendActive = false;
+        this.m_streamLoads = 0;
+        this.m_pagesArrived = false;
     }
 }
 

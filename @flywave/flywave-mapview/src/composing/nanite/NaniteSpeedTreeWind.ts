@@ -6,7 +6,7 @@
  * 的调度）。全局风层在 NaniteWorldPositionOffset.ts（compileWindSway）；本文件补齐：
  *
  *   UnpackNormalFromFloat（:126-134）—— 打包方向值来自烘焙风通道（GLB TEXCOORD_2.y/6.y/7.x，
- *     flywave-nanite-tools glb.ts 提取），f32 原值存储零量化。
+ *     外部 C++ 构建工具 glb_reader.cpp 提取；原 TS 编排实现已归档），f32 原值存储零量化。
  *   TriangleWave/CubicSmooth/TrigApproximate（:140-165）—— vec4。
  *   Oscillate（:272-325）—— 复杂振荡（BRANCH_OSC_COMPLEX，BEST 档 true）；返回值带
  *     vOscillations.w（DirectionalBranchWindFrondStyle 的 whip 项要用，:530）。
@@ -109,16 +109,10 @@ const triangleWave4 = (v: Node): Node => abs(fract(v.add(0.5)).mul(2.0).sub(1.0)
 const cubicSmooth4 = (v: Node): Node => v.mul(v).mul(v.mul(2.0).negate().add(3.0));
 
 /** UE TrigApproximate（:161-164），vec4 */
-export const trigApproximate4 = (v: Node): Node =>
-    cubicSmooth4(triangleWave4(v)).sub(0.5).mul(2.0);
+export const trigApproximate4 = (v: Node): Node => cubicSmooth4(triangleWave4(v)).sub(0.5).mul(2.0);
 
 /** UE Twitch（:243-254）：fAmount · saturate(trig + 1)/2)^sharpness */
-export const twitch = (
-    vPos: Node,
-    fAmount: Node,
-    fSharpness: Node,
-    fTime: Node
-): Node => {
+export const twitch = (vPos: Node, fAmount: Node, fSharpness: Node, fTime: Node): Node => {
     // c_fTwitchFudge = 0.87（:245）
     const oscillations = trigApproximate4(
         vec4(fTime.add(vPos.x).add(vPos.z), fTime.mul(0.87).add(vPos.y), 0.0, 0.0)
@@ -136,7 +130,12 @@ export const turbulence = (
 ): Node => {
     // c_fTurbulenceFactor = 0.1（:334）
     const oscillations = trigApproximate4(
-        vec4(fTime.mul(0.1).add(fOffset), fGlobalTime.mul(fTurbulence).mul(0.1).add(fOffset), 0.0, 0.0)
+        vec4(
+            fTime.mul(0.1).add(fOffset),
+            fGlobalTime.mul(fTurbulence).mul(0.1).add(fOffset),
+            0.0,
+            0.0
+        )
     );
     const prod = oscillations.x.mul(oscillations.y).mul(oscillations.x).mul(oscillations.y);
     return float(1.0).sub(prod.mul(fTurbulence));
@@ -227,15 +226,26 @@ export const rotationMatrix = (vAxis: Node, fAngle: Node): IRotationRows => {
     const y = vAxis.y;
     const z = vAxis.z;
     return {
-        r0: vec3(t.mul(x).mul(x).add(c), t.mul(x).mul(y).sub(s.mul(z)), t.mul(x).mul(z).add(s.mul(y))),
-        r1: vec3(t.mul(x).mul(y).add(s.mul(z)), t.mul(y).mul(y).add(c), t.mul(y).mul(z).sub(s.mul(x))),
-        r2: vec3(t.mul(x).mul(z).sub(s.mul(y)), t.mul(y).mul(z).add(s.mul(x)), t.mul(z).mul(z).add(c))
+        r0: vec3(
+            t.mul(x).mul(x).add(c),
+            t.mul(x).mul(y).sub(s.mul(z)),
+            t.mul(x).mul(z).add(s.mul(y))
+        ),
+        r1: vec3(
+            t.mul(x).mul(y).add(s.mul(z)),
+            t.mul(y).mul(y).add(c),
+            t.mul(y).mul(z).sub(s.mul(x))
+        ),
+        r2: vec3(
+            t.mul(x).mul(z).sub(s.mul(y)),
+            t.mul(y).mul(z).add(s.mul(x)),
+            t.mul(z).mul(z).add(c)
+        )
     };
 };
 
 /** 行向量旋转作用 vec3 */
-const rotVec = (m: IRotationRows, v: Node): Node =>
-    vec3(dot(m.r0, v), dot(m.r1, v), dot(m.r2, v));
+const rotVec = (m: IRotationRows, v: Node): Node => vec3(dot(m.r0, v), dot(m.r1, v), dot(m.r2, v));
 
 /** 旋转复合（行主序 a·b） */
 const rotMul = (a: IRotationRows, b: IRotationRows): IRotationRows => {
@@ -266,9 +276,7 @@ export const simpleBranchWind = (
     const vWindVector = unpackNormalFromFloat(fOffset).mul(fWeight);
     // fTime += vInstancePos.x + vInstancePos.y（:426 实例去同步）
     const time = fTime.add(vInstancePos.x).add(vInstancePos.y);
-    const fOsc = oscillate(
-        st, time, fOffset, fWeight, fWhip, false, true, fTwitch, fTwitchScale
-    );
+    const fOsc = oscillate(st, time, fOffset, fWeight, fWhip, false, true, fTwitch, fTwitchScale);
     return vPos.add(vWindVector.mul(fOsc.value).mul(fDistance));
 };
 
@@ -289,9 +297,7 @@ export const directionalBranchWindFrondStyle = (
 ): Node => {
     const vWindVector = unpackNormalFromFloat(fOffset).mul(fWeight);
     const time = fTime.add(vInstancePos.x).add(vInstancePos.y);
-    const fOsc = oscillate(
-        st, time, fOffset, fWeight, fWhip, true, false, fTwitch, fTwitchScale
-    );
+    const fOsc = oscillate(st, time, fOffset, fWeight, fWhip, true, false, fTwitch, fTwitchScale);
     const out = vPos.add(vWindVector.mul(fOsc.value).mul(fDistance));
     // fAdherenceScale = Turbulence(...) + whip 项（:522-530）
     const adherenceScale = turbulence(time, fOffset, st.windAnimation.x, fTurbulence).add(

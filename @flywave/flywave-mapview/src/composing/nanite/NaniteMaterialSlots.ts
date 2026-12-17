@@ -61,11 +61,7 @@ export function wireStandardTextureSlots(
 
 /** three NormalMapNode 的 RG 打包判定（MaterialNode.NORMAL 分支逐字同款） */
 function isNormalRGPacking(format: number): boolean {
-    return (
-        format === RGFormat ||
-        format === RED_GREEN_RGTC2_Format ||
-        format === RG11_EAC_Format
-    );
+    return format === RGFormat || format === RED_GREEN_RGTC2_Format || format === RG11_EAC_Format;
 }
 
 /**

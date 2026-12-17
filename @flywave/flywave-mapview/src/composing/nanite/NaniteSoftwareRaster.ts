@@ -124,12 +124,10 @@ import type { NaniteVelocityProvider } from "./NaniteSystem";
 import { resolvePlaneNdcZ } from "./NaniteVelocityMath";
 import { NANITE_CULLING_FLAG, VISIBLE_CLUSTER_DWORDS } from "./NaniteVisibleCluster";
 import type { NaniteWpoBinding } from "./NaniteWorldPositionOffset";
-import {
-    tangentSpaceNormalMap,
-    wireStandardTextureSlots
-} from "./NaniteMaterialSlots";
+import { tangentSpaceNormalMap, wireStandardTextureSlots } from "./NaniteMaterialSlots";
 import { createScreenDoorFade, type ScreenDoorFade } from "../../hlod/screenDoorFade";
 import { atomicStoreMaxVec2u } from "./NaniteAtomicVec2";
+import { runNaniteComputeBatch, type NaniteComputeDispatch } from "./NaniteComputeBatch";
 import {
     SubgroupUniformityDiagnostic,
     VERTEX_CACHE_SIZE,
@@ -226,17 +224,8 @@ function shiftedBarycentricWeights(
 }
 
 /** 透视校正属性插值：Σ w_i·a_i / Σ w_i */
-function perspSample(
-    w: readonly [Node, Node, Node],
-    a0: Node,
-    a1: Node,
-    a2: Node
-): Node {
-    return w[0]
-        .mul(a0)
-        .add(w[1].mul(a1))
-        .add(w[2].mul(a2))
-        .div(w[0].add(w[1]).add(w[2]).max(1e-6));
+function perspSample(w: readonly [Node, Node, Node], a0: Node, a1: Node, a2: Node): Node {
+    return w[0].mul(a0).add(w[1].mul(a1)).add(w[2].mul(a2)).div(w[0].add(w[1]).add(w[2]).max(1e-6));
 }
 
 /**
@@ -246,28 +235,6 @@ function perspSample(
  */
 function isotropicMipLevel(ddx: Node, ddy: Node): Node {
     return log2(max(dot(ddx, ddx), dot(ddy, ddy)).max(1.0)).mul(0.5);
-}
-
-/**
- * FlywaveStandardMaterial 的 mip-fade 阈值输入：fwidth(uv).length()·texSize，
- * WGSL fwidth(e) = |dpdx(e)| + |dpdy(e)|。
- */
-function texelsPerPixel(ddx: Node, ddy: Node): Node {
-    return ddx.abs().add(ddy.abs()).length();
-}
-
-/**
- * MASK 材质的 alpha 阈值（与 FlywaveStandardMaterial.createMipFadeAlphaTestNode
- * 同式，硬件批处理材质逐字同款）：mip 0/1 保持 glTF cutoff，mip 5 起衰减到
- * 0.1×——GPU 生成的 mip 链把逐纹素 alpha 平均成覆盖率，不衰减则远景整片叶卡
- * 被剪空。此处对任意尺寸三角形生效，与硬件一致；此前只对最长屏幕边 <2px 的
- * 小三角衰减，森林远景（叶宽 2–6px、mip 5–6.6）软件阈值 0.333 对硬件 0.033，
- * 软件边缘像素混入更多背景 → 整片偏暗、覆盖偏少。
- */
-function mipFadeAlphaTest(cutoff: Node, ddx: Node, ddy: Node): Node {
-    const mipLevel = log2(max(texelsPerPixel(ddx, ddy), float(1.0)));
-    const fade = smoothstep(float(1.0), float(5.0), mipLevel);
-    return cutoff.mul(max(float(1.0).sub(fade), float(0.1)));
 }
 
 /** 裁剪坐标 → 屏幕像素（WebGPU NDC y 向上、帧缓冲原点左上） */
@@ -330,10 +297,7 @@ function vertexWind(wind: StorageNode | null, index: Node): { a: Node; b: Node }
 
 function vertexUv(uvs: StorageNode | null, index: Node): Node {
     if (!uvs) return vec2(0.0);
-    return vec2(
-        uvs.element(index.mul(uint(2))),
-        uvs.element(index.mul(uint(2)).add(uint(1)))
-    );
+    return vec2(uvs.element(index.mul(uint(2))), uvs.element(index.mul(uint(2)).add(uint(1))));
 }
 
 /** 诊断计数器句柄（buildRasterKernel 按是否记账构造） */
@@ -394,24 +358,25 @@ function buildRasterClearKernel(
         const pixelPos = globalId.xy.toVar();
         if (!tiled) {
             // if (any(PixelPos.xy >= ClearRect.zw)) return;
-            If(
-                pixelPos.x
-                    .lessThan(clearMaxX)
-                    .and(pixelPos.y.lessThan(clearMaxY)),
-                () => {
-                    clearPixelPos(pixelPos);
-                }
-            );
+            If(pixelPos.x.lessThan(clearMaxX).and(pixelPos.y.lessThan(clearMaxY)), () => {
+                clearPixelPos(pixelPos);
+            });
         } else {
             const start = pixelPos.mul(uint(4)).toVar();
             const end = min(start.add(uvec2(uint(4))), uvec2(clearMaxX, clearMaxY)).toVar();
             // for (uint PixelX = TilePixelStart.x; PixelX < TilePixelEnd.x; ++PixelX)
-            Loop({ name: "px", start: start.x, end: end.x, type: "uint", condition: "<" }, ({ px }) => {
-                // for (uint PixelY = TilePixelStart.y; PixelY < TilePixelEnd.y; ++PixelY)
-                Loop({ name: "py", start: start.y, end: end.y, type: "uint", condition: "<" }, ({ py }) => {
-                    clearPixelPos(uvec2(px, py));
-                });
-            });
+            Loop(
+                { name: "px", start: start.x, end: end.x, type: "uint", condition: "<" },
+                ({ px }) => {
+                    // for (uint PixelY = TilePixelStart.y; PixelY < TilePixelEnd.y; ++PixelY)
+                    Loop(
+                        { name: "py", start: start.y, end: end.y, type: "uint", condition: "<" },
+                        ({ py }) => {
+                            clearPixelPos(uvec2(px, py));
+                        }
+                    );
+                }
+            );
         }
     })().computeKernel([8, 8, 1]);
 }
@@ -507,7 +472,11 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
             // 支持 atomic-vec2u-min-max 的浏览器上首帧即触发。
             this.packedAttribute = new StorageBufferAttribute(this.pixelCount * 4, 1, Uint32Array);
             // array<atomic<vec2u>>：x = payload（低 32 位），y = depthBits（高 32 位）
-            this.packedAtomic = storage(this.packedAttribute, "uvec2", this.pixelCount * 2).toAtomic();
+            this.packedAtomic = storage(
+                this.packedAttribute,
+                "uvec2",
+                this.pixelCount * 2
+            ).toAtomic();
             this.packedPlain = storage(this.packedAttribute, "uint", this.pixelCount * 4);
             this.m_clearVec = storage(this.packedAttribute, "uvec2", this.pixelCount * 2);
         } else {
@@ -555,7 +524,15 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
     /** 清【当前】半区（不翻转 parity）：单元测试用 */
     clearCurrent(renderer: WebGPURenderer): void {
         const tiled = this.fastVisBufferClear === 2;
-        renderer.compute(tiled ? this.m_clearTiledKernel : this.m_clearKernel, rasterClearDispatch(this.width, this.height, tiled));
+        renderer.compute(
+            tiled ? this.m_clearTiledKernel : this.m_clearKernel,
+            rasterClearDispatch(this.width, this.height, tiled)
+        );
+    }
+
+    /** Compute kernels owned by this buffer (pipeline prewarm). */
+    get computeNodes(): ComputeNode[] {
+        return [this.m_clearKernel, this.m_clearTiledKernel];
     }
 
     /** 写入前清屏 = 翻转配对 + 清新半区（见 flipAndClear） */
@@ -681,8 +658,18 @@ export class NaniteDepthBuffer implements NaniteRasterTarget {
             const index = pixelPos.y.mul(uint(width)).add(pixelPos.x);
             this.m_clearDepth.element(index).assign(uint(0));
         };
-        this.m_clearKernel = buildRasterClearKernel(this.m_uClearMaxX, this.m_uClearMaxY, false, clearDepth);
-        this.m_clearTiledKernel = buildRasterClearKernel(this.m_uClearMaxX, this.m_uClearMaxY, true, clearDepth);
+        this.m_clearKernel = buildRasterClearKernel(
+            this.m_uClearMaxX,
+            this.m_uClearMaxY,
+            false,
+            clearDepth
+        );
+        this.m_clearTiledKernel = buildRasterClearKernel(
+            this.m_uClearMaxX,
+            this.m_uClearMaxY,
+            true,
+            clearDepth
+        );
     }
 
     /** 单缓冲，无半区：基址恒 0 */
@@ -692,6 +679,11 @@ export class NaniteDepthBuffer implements NaniteRasterTarget {
 
     depthWordAt(pixel: Node): Node {
         return this.depthRead.element(pixel);
+    }
+
+    /** Compute kernels owned by this buffer (pipeline prewarm). */
+    get computeNodes(): ComputeNode[] {
+        return [this.m_clearKernel, this.m_clearTiledKernel];
     }
 
     /** 写入前清屏（UE AddClearVisBufferPass 的 bClearTarget 分支，每次阴影视图渲染前） */
@@ -731,7 +723,7 @@ export interface NaniteVertexStorage {
 /**
  * resolve 材质描述（UE NaniteShadeCommon 的属性解码输入）：与硬件材质同源
  * （NaniteMaterialFactory 的 meta.materials），包含 baseColor/normal/MR 贴图、
- * PBR 因子、alpha 模式（MASK → alphaCoverage mip fade）。
+ * PBR 因子、alpha 模式（MASK → 贴图侧 alpha coverage mip 链 + 固定 cutoff）。
  */
 export interface NaniteResolveMaterial {
     map: Texture | null;
@@ -740,7 +732,7 @@ export interface NaniteResolveMaterial {
     color: Vector4;
     metalness: number;
     roughness: number;
-    /** glTF alphaMode；MASK 走 alphaCoverage（远处 mip 不消失） */
+    /** glTF alphaMode；MASK 的覆盖率由贴图侧 mip 链保持（AlphaCutoutTexture） */
     alphaMode: "OPAQUE" | "MASK" | "BLEND";
     alphaCutoff: number;
     doubleSided: boolean;
@@ -781,6 +773,8 @@ export class NaniteSoftwareRaster {
     static readonly DEFAULT_HW_EDGE_PX = 32;
 
     readonly pipelineId: number;
+    /** pipelineId 的 uniform 孪生：内核 / resolve 读它而不是字面量（字面量随资产变 → WGSL 文本不同 → 重编译）。 */
+    private readonly m_uPipelineId = uniform(0, "uint");
 
     private readonly m_pipeline: GpuCutPipeline;
     /** 光栅写入目标：可见性缓冲（主 pass）/ 深度专用缓冲（阴影 pass，UE DepthOnly） */
@@ -934,8 +928,13 @@ export class NaniteSoftwareRaster {
         this.m_factoryMaterials = factoryMaterials;
         this.m_uTexelSize = materials.map(() => uniform(1024, "float"));
         this.pipelineId = pipelineId;
+        this.m_uPipelineId.value = pipelineId;
         this.m_groupCount = Math.max(materials.length, pipeline.materialCountValue);
-        this.scratchAttr = new StorageBufferAttribute(NaniteSoftwareRaster.SCRATCH_DEBUG_SLOTS, 1, Uint32Array);
+        this.scratchAttr = new StorageBufferAttribute(
+            NaniteSoftwareRaster.SCRATCH_DEBUG_SLOTS,
+            1,
+            Uint32Array
+        );
         this.m_debug = storage(this.scratchAttr, "uint", this.scratchAttr.array.length).toAtomic();
         this.m_mvp = storage(
             this.m_mvpAttr,
@@ -947,8 +946,8 @@ export class NaniteSoftwareRaster {
         this.m_passes = this.m_vis.depthOnly
             ? ["depth"]
             : this.m_vis.fused
-              ? ["fused"]
-              : ["depth", "payload"];
+            ? ["fused"]
+            : ["depth", "payload"];
         // 每个光栅组（材质）一套内核：组号在构建期固定（UE 每个 raster bin 一个置换）
         for (let g = 0; g < this.m_groupCount; g++) {
             this.m_groupIndex = g;
@@ -1045,9 +1044,10 @@ export class NaniteSoftwareRaster {
         // （"exclude scale from view matrix to be glTF conform"），相机带缩放时
         // 两者不等——实测 scale=(0.9855, 0.9933, 0.9916) 的相机让软件图比硬件图
         // 围绕画面中心放大 0.5%~1.4%（同一顶点投影差 3px）。
-        const vp = this.m_viewProjection
-            .multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse)
-            .elements;
+        const vp = this.m_viewProjection.multiplyMatrices(
+            camera.projectionMatrix,
+            camera.matrixWorldInverse
+        ).elements;
         // 逐实例矩阵块 [MVP 16 | 模型 16]。MVP = viewProj × RTE 模型矩阵，在 CPU
         // （JS f64）里完成乘法——与内核原式等价，但 ECEF/RTE 混乘的抵消在 f64 里
         // 消化。两个输入必须同坐标系（重基视图 × RTE 模型），混乘 ECEF matrixWorld
@@ -1060,14 +1060,29 @@ export class NaniteSoftwareRaster {
         const n = Math.min(frame.instanceCount, cap);
         for (let i = 0; i < n; i++) {
             const ob = i * 16;
-            const m0 = models[ob], m1 = models[ob + 1], m2 = models[ob + 2], m3 = models[ob + 3];
-            const m4 = models[ob + 4], m5 = models[ob + 5], m6 = models[ob + 6], m7 = models[ob + 7];
-            const m8 = models[ob + 8], m9 = models[ob + 9], m10 = models[ob + 10], m11 = models[ob + 11];
-            const m12 = models[ob + 12], m13 = models[ob + 13], m14 = models[ob + 14], m15 = models[ob + 15];
+            const m0 = models[ob],
+                m1 = models[ob + 1],
+                m2 = models[ob + 2],
+                m3 = models[ob + 3];
+            const m4 = models[ob + 4],
+                m5 = models[ob + 5],
+                m6 = models[ob + 6],
+                m7 = models[ob + 7];
+            const m8 = models[ob + 8],
+                m9 = models[ob + 9],
+                m10 = models[ob + 10],
+                m11 = models[ob + 11];
+            const m12 = models[ob + 12],
+                m13 = models[ob + 13],
+                m14 = models[ob + 14],
+                m15 = models[ob + 15];
             const dst = (rowBase + i) * stride;
             // 列主序 × 列主序（MVP = VP × M）
             for (let col = 0; col < 4; col++) {
-                const a0 = vp[col], a1 = vp[col + 4], a2 = vp[col + 8], a3 = vp[col + 12];
+                const a0 = vp[col],
+                    a1 = vp[col + 4],
+                    a2 = vp[col + 8],
+                    a3 = vp[col + 12];
                 blocks[dst + col] = a0 * m0 + a1 * m1 + a2 * m2 + a3 * m3;
                 blocks[dst + col + 4] = a0 * m4 + a1 * m5 + a2 * m6 + a3 * m7;
                 blocks[dst + col + 8] = a0 * m8 + a1 * m9 + a2 * m10 + a3 * m11;
@@ -1084,7 +1099,9 @@ export class NaniteSoftwareRaster {
         let depthCount = 0;
         for (let i = 0; i < n; i++) {
             const ob = i * 16;
-            const ox = models[ob + 12], oy = models[ob + 13], oz = models[ob + 14];
+            const ox = models[ob + 12],
+                oy = models[ob + 13],
+                oz = models[ob + 14];
             const cw = vp[3] * ox + vp[7] * oy + vp[11] * oz + vp[15];
             const cz = vp[2] * ox + vp[6] * oy + vp[10] * oz + vp[14];
             if (cw > 1e-6 && Number.isFinite(cz)) {
@@ -1092,35 +1109,30 @@ export class NaniteSoftwareRaster {
                 depthCount++;
             }
         }
-        this.m_uResolveDepth.value =
-            depthCount > 0 ? resolvePlaneNdcZ(depthSum / depthCount) : 0.5;
+        this.m_uResolveDepth.value = depthCount > 0 ? resolvePlaneNdcZ(depthSum / depthCount) : 0.5;
         const host = this.m_resolveMeshes[0];
         if (host) {
             this.m_uInvModel.value.copy(host.matrixWorld).invert();
         }
-        const r = renderer as unknown as {
-            compute(
-                node: ComputeNode,
-                dispatchSize?:
-                    | number
-                    | number[]
-                    | IndirectStorageBufferAttribute
-            ): void;
-        };
-        // 诊断计数清零（先于一切光栅内核）
-        r.compute(this.m_debugKernel);
         // UE DispatchRasterBins（NaniteCullRaster.cpp：逐 raster group 间接派发）：一个 workgroup
         // 处理一个分箱条目（一簇的一个材质区间），派发数 = 该组软件段条目数（分箱 finalize 写进
         // swDispatchAttrs[组]）。组基址 = 视图切片（多视图合批；单视图 = 0）。
         // 硬件段的簇由硬件绘制路径消费，不进软件光栅。
+        // 诊断计数清零（先于一切光栅内核）与全部组内核合成一次提交：一次 compute 调用在
+        // three r187 里就是一次独立命令缓冲 submit，逐内核提交在本机是 30-60µs 级固定开销。
+        const dispatches: NaniteComputeDispatch[] = [{ node: this.m_debugKernel }];
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
                 const kernel = this.m_clusterKernel[g]?.[pass];
                 if (kernel) {
-                    r.compute(kernel, this.m_pipeline.swDispatchAttrs[vBase + g]);
+                    dispatches.push({
+                        node: kernel,
+                        dispatchSize: this.m_pipeline.swDispatchAttrs[vBase + g]
+                    });
                 }
             }
         }
+        runNaniteComputeBatch(renderer, dispatches);
         // 主遍光栅全部派发完毕：通知宿主（两遍遮挡的后遍阶段从这里起步）
         this.onMainDispatched?.(renderer, camera);
     }
@@ -1131,18 +1143,10 @@ export class NaniteSoftwareRaster {
      * （可见性缓冲的深度裁决把两轮合并）。深度专用缓冲（阴影视图）同理。
      */
     dispatchPost(renderer: WebGPURenderer): void {
-        const r = renderer as unknown as {
-            compute(
-                node: ComputeNode,
-                dispatchSize?:
-                    | number
-                    | number[]
-                    | IndirectStorageBufferAttribute
-            ): void;
-        };
         // 与主遍同一视图切片（m_activeView = 最近一次 onScenePass 的视图）
         const vBase = this.m_activeView * this.m_groupCount;
         this.m_uGroupBase.value = vBase;
+        const dispatches: NaniteComputeDispatch[] = [];
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
                 let kernels = this.m_postClusterKernel[g];
@@ -1153,15 +1157,33 @@ export class NaniteSoftwareRaster {
                 // 组号是 buildRasterKernel 的构建期输入（构造函数里逐组设置）；惰性构建必须先设它，
                 // 否则全部后遍内核都按最后一个组构建（实机：读到空组、零输出）
                 this.m_groupIndex = g;
-                const kernel = kernels[pass] ?? (kernels[pass] = this.buildRasterKernel(pass, true));
-                r.compute(kernel, this.m_pipeline.swDispatchPostAttrs[vBase + g]);
+                const kernel =
+                    kernels[pass] ?? (kernels[pass] = this.buildRasterKernel(pass, true));
+                dispatches.push({
+                    node: kernel,
+                    dispatchSize: this.m_pipeline.swDispatchPostAttrs[vBase + g]
+                });
             }
         }
+        runNaniteComputeBatch(renderer, dispatches);
     }
 
     /** 本光栅器消费的割管线（阴影视图的光栅器与阴影视图割管线配对用） */
     get pipeline(): GpuCutPipeline {
         return this.m_pipeline;
+    }
+
+    /** All compute kernels built for this raster (clear, per-group raster, post, debug). */
+    get computeNodes(): ComputeNode[] {
+        const nodes: Array<ComputeNode | undefined> = [this.m_debugKernel];
+        for (const group of this.m_clusterKernel) {
+            nodes.push(...Object.values(group));
+        }
+        for (const group of this.m_postClusterKernel) {
+            nodes.push(...Object.values(group));
+        }
+        nodes.push(...this.m_vis.computeNodes);
+        return nodes.filter((node): node is ComputeNode => node != null);
     }
 
     /** 内核至少派发过一次（未派发时 scratch 缓冲在 GPU 上还不存在，不能回读） */
@@ -1217,10 +1239,7 @@ export class NaniteSoftwareRaster {
      * 已建材质立即更新，尚未创建的 resolve 材质在创建时继承当前覆盖率。
      */
     setOpacity(factor: number, invertDither: boolean = false): void {
-        this.m_opacityFactor = Math.min(
-            1,
-            Math.max(0, Number.isFinite(factor) ? factor : 1)
-        );
+        this.m_opacityFactor = Math.min(1, Math.max(0, Number.isFinite(factor) ? factor : 1));
         this.m_invertDither = invertDither;
         for (const mesh of this.m_resolveMeshes) {
             const material = mesh.material as Material | null;
@@ -1335,8 +1354,8 @@ export class NaniteSoftwareRaster {
         // 必须包在 Fn 里：If 只能在 TSL 构建栈内创建（JS 侧直接展开会让
         // three.tsl.js 的 If 拿到 null builder）。Fn 同时把展开体延迟到着色器构建。
         return Fn(() => {
-            const runOffset = uints.element(uint(this.m_pipeline.runOffsetOffset).add(c)).toVar();
-            const runCount = uints.element(uint(this.m_pipeline.runCountOffset).add(c)).toVar();
+            const runOffset = uints.element(uint(this.m_pipeline.layout.uRunOffset).add(c)).toVar();
+            const runCount = uints.element(uint(this.m_pipeline.layout.uRunCount).add(c)).toVar();
             const mat = uint(0).toVar();
             const acc = uint(0).toVar();
             const found = uint(0).toVar();
@@ -1347,7 +1366,10 @@ export class NaniteSoftwareRaster {
             // 展开次数用 UE 上限 NANITE_MAX_CLUSTER_MATERIALS 的保守值 8。
             const MAX_RUNS = 8;
             for (let k = 0; k < MAX_RUNS; k++) {
-                const at = runOffset.add(uint(k)).mul(uint(3)).add(uint(this.m_pipeline.runsOffset));
+                const at = runOffset
+                    .add(uint(k))
+                    .mul(uint(3))
+                    .add(uint(this.m_pipeline.layout.uRuns));
                 const count = uints.element(at.add(uint(2))).div(uint(3));
                 // run 的三角形数相对簇起点，必须拿簇内三角形号比
                 If(uint(k).lessThan(runCount), () => {
@@ -1377,18 +1399,24 @@ export class NaniteSoftwareRaster {
         const c = record.cluster;
         // srcIndex 里的全局三角形号（簇区间起点 + 簇内三角形号）
         const globalTri = uints
-            .element(uint(this.m_pipeline.triStartOffset).add(c))
+            .element(uint(this.m_pipeline.layout.uTriStart).add(c))
             .add(triIndex)
             .toVar();
         // 打包值 = inst<<24 + 簇 arena 基址 + 簇内顶点槽位（加法：arena 基址不保证按槽位
         // 位宽对齐，位或会把两者叠在一起）
         const base = record.inst.shiftLeft(uint(24)).toVar();
-        const arenaBase = uints.element(uint(this.m_pipeline.arenaBaseOffset).add(c)).toVar();
-        const src = uint(this.m_pipeline.srcIndexOffset).add(globalTri.mul(uint(3)));
+        const arenaBase = uints.element(uint(this.m_pipeline.layout.uArenaBase).add(c)).toVar();
+        const src = uint(this.m_pipeline.layout.uSrcIndexOff).add(globalTri.mul(uint(3)));
         return {
             p0: base.add(arenaBase).add(uints.element(src)).toVar(),
-            p1: base.add(arenaBase).add(uints.element(src.add(uint(1)))).toVar(),
-            p2: base.add(arenaBase).add(uints.element(src.add(uint(2)))).toVar(),
+            p1: base
+                .add(arenaBase)
+                .add(uints.element(src.add(uint(1))))
+                .toVar(),
+            p2: base
+                .add(arenaBase)
+                .add(uints.element(src.add(uint(2))))
+                .toVar(),
             inst: record.inst
         };
     }
@@ -1400,7 +1428,7 @@ export class NaniteSoftwareRaster {
      */
     private decodeTriangleSlots(triStart: Node, triIndex: Node): [Node, Node, Node] {
         const uints = this.m_pipeline.uintsNode;
-        const src = uint(this.m_pipeline.srcIndexOffset)
+        const src = uint(this.m_pipeline.layout.uSrcIndexOff)
             .add(triStart.add(triIndex).mul(uint(3)))
             .toVar();
         return [
@@ -1439,7 +1467,7 @@ export class NaniteSoftwareRaster {
         const stride = uint(this.m_vis.width).toVar();
         // UE PackVisPixelX（NaniteDataDecode.ush:890-893）：((可见簇下标 + 1) << 8) | 三角形号；
         // 高 6 位 = 本光栅器的 pipelineId（可见簇下标 < 2^17，+1 后再移 8 位不越 26 位）
-        const payload = uint(this.pipelineId)
+        const payload = this.m_uPipelineId
             .shiftLeft(uint(26))
             .bitOr(visibleIndex.add(uint(1)).shiftLeft(uint(8)))
             .bitOr(triIndex)
@@ -1456,7 +1484,7 @@ export class NaniteSoftwareRaster {
                       // 与 resolve 同一个 texel 密度 uniform（每帧随贴图加载刷新）
                       ts: this.m_uTexelSize[this.m_groupIndex],
                       mipMax: log2(this.m_uTexelSize[this.m_groupIndex]),
-                      cutoff: float(def.alphaCutoff ?? 0.5)
+                      cutoff: uniform(def.alphaCutoff ?? 0.5)
                   }
                 : null;
 
@@ -1473,10 +1501,7 @@ export class NaniteSoftwareRaster {
         const rasterize = (raster: (t: RasterTri, w: PixelWriter) => void): void => {
             // 诊断：实际光栅的包围盒像素数（求和 / 单线程上限）
             const bboxPx = uint(
-                tri.maxPx.x
-                    .sub(tri.minPx.x)
-                    .add(1.0)
-                    .mul(tri.maxPx.y.sub(tri.minPx.y).add(1.0))
+                tri.maxPx.x.sub(tri.minPx.x).add(1.0).mul(tri.maxPx.y.sub(tri.minPx.y).add(1.0))
             ).toVar();
             // BBOX_IN_VIEW 与 SOFT：SetupTriangle 的"无像素覆盖"判定与 bIsValid 是同一个结果
             diag.add(2);
@@ -1511,9 +1536,12 @@ export class NaniteSoftwareRaster {
                     // scope 内可写 storage 绑定别名）。EarlyDepthTest 只省掉必然落选像素的材质求值，
                     // 不改变裁决（Pixel.Write 仍按深度取最大）；差别仅在深度位完全相同的平局取值。
                     if (pass === "depth") {
-                        If(atomicLoad(vis.depth.element(pixelIndex)).greaterThanEqual(depthInt), () => {
-                            passed.assign(uint(0));
-                        });
+                        If(
+                            atomicLoad(vis.depth.element(pixelIndex)).greaterThanEqual(depthInt),
+                            () => {
+                                passed.assign(uint(0));
+                            }
+                        );
                     }
                     if (mask) {
                         // UE 在 EarlyDepthTest 失败后直接 return，CalculateBarycentrics / EvaluatePixel
@@ -1547,11 +1575,13 @@ export class NaniteSoftwareRaster {
                                 .mul(mask.ts)
                                 .toVar();
                             const mip = min(isotropicMipLevel(ddx, ddy), mask.mipMax);
-                            const alpha = texture(mask.map as never, uv as never).level(mip as never).a;
+                            const alpha = texture(mask.map as never, uv as never).level(
+                                mip as never
+                            ).a;
                             // bValid = GetDitheredMaterialMask( ... ) >= 0.0：本仓 mask = alpha 过阈值
-                            // （硬阈值 + mip 渐弱，与硬件批处理材质同式；a <= 阈值丢弃）
-                            const threshold = mipFadeAlphaTest(mask.cutoff, ddx, ddy);
-                            If(alpha.lessThanEqual(threshold), () => {
+                            // （UE 固定 OpacityMaskClipValue；覆盖率由 AlphaCutoutTexture 的
+                            // mip 链 alpha coverage 缩放保持，不再随 mip 降阈值；a <= 阈值丢弃）
+                            If(alpha.lessThanEqual(mask.cutoff), () => {
                                 passed.assign(uint(0));
                             });
                         });
@@ -1678,9 +1708,9 @@ export class NaniteSoftwareRaster {
             const rangeNum = packed.bitAnd(uint(0xff)).toVar();
             const record = this.readVisibleCluster(visibleIndex);
             const c = record.cluster;
-            const triStart = uints.element(uint(this.m_pipeline.triStartOffset).add(c)).toVar();
-            const arenaBase = uints.element(uint(this.m_pipeline.arenaBaseOffset).add(c)).toVar();
-            const numVerts = uints.element(uint(this.m_pipeline.numVertsOffset).add(c)).toVar();
+            const triStart = uints.element(uint(this.m_pipeline.layout.uTriStart).add(c)).toVar();
+            const arenaBase = uints.element(uint(this.m_pipeline.layout.uArenaBase).add(c)).toVar();
+            const numVerts = uints.element(uint(this.m_pipeline.layout.uNumVerts).add(c)).toVar();
             // FNaniteView.TranslatedWorldToClip × InstanceData.LocalToTranslatedWorld：逐实例矩阵块
             // 前半段 = MVP（CPU f64 预算，见 onScenePass）
             const mvp = mat4FromStorage(
@@ -1691,7 +1721,7 @@ export class NaniteSoftwareRaster {
             const slotOf = (triIndex: Node, k: number): Node =>
                 uints
                     .element(
-                        uint(this.m_pipeline.srcIndexOffset)
+                        uint(this.m_pipeline.layout.uSrcIndexOff)
                             .add(triStart.add(triIndex).mul(uint(3)))
                             .add(uint(k))
                     )
@@ -1714,9 +1744,7 @@ export class NaniteSoftwareRaster {
                 // 实例矩阵块后半段 = 模型矩阵（InstanceData.LocalToTranslatedWorld，本仓 RTE 世界）
                 const model = mat4FromStorage(
                     this.m_mvp,
-                    record.inst
-                        .mul(uint(NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE))
-                        .add(uint(16))
+                    record.inst.mul(uint(NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE)).add(uint(16))
                 ).toVar();
                 const positionLocal = vertexPosition(positions, arenaBase.add(slot)).toVar();
                 const vertexWindCh = vertexWind(this.m_vertex.wind, arenaBase.add(slot));
@@ -1748,10 +1776,18 @@ export class NaniteSoftwareRaster {
             if (!pixelProgrammable) {
                 // ---- (B) 非像素可编程：全簇顶点缓存（NaniteRasterizer.usf:782-873）----
                 // groupshared float GroupVertsX/Y/Z[VERTEX_CACHE_SIZE]
-                const groupVerts = workgroupArray("vec4", VERTEX_CACHE_SIZE);
+                // 固定变量名：three 缺省用 `<scope>Array_<节点 id>`，全局递增的 id 会进 WGSL 文本
+                const groupVerts = workgroupArray("vec4", VERTEX_CACHE_SIZE).setName(
+                    "naniteGroupVerts"
+                );
                 // UNROLL for( uint i = 0; i < VERTEX_CACHE_SIZE; i += THREADGROUP_SIZE )
                 Loop(
-                    { name: "i", start: uint(0), end: VERTEX_CACHE_SIZE / threadGroupSize, type: "uint" },
+                    {
+                        name: "i",
+                        start: uint(0),
+                        end: VERTEX_CACHE_SIZE / threadGroupSize,
+                        type: "uint"
+                    },
                     ({ i }) => {
                         const vertIndex = localId.x.add(i.mul(uint(threadGroupSize))).toVar();
                         // BRANCH if (VertIndex >= Cluster.NumVerts) break;
@@ -1766,7 +1802,12 @@ export class NaniteSoftwareRaster {
                 // UNROLL for( uint j = 0; j < NANITE_MAX_CLUSTER_TRIANGLES; j += THREADGROUP_SIZE )
                 // （TSL 的 Loop(count, fn) 只按【下标】给循环变量命名 i/j/k——与解构名无关，这里显式命名）
                 Loop(
-                    { name: "j", start: uint(0), end: MAX_CLUSTER_TRIANGLES / threadGroupSize, type: "uint" },
+                    {
+                        name: "j",
+                        start: uint(0),
+                        end: MAX_CLUSTER_TRIANGLES / threadGroupSize,
+                        type: "uint"
+                    },
                     ({ j }) => {
                         // ThreadIndex = GroupThreadIndex + j; TriIndex = ThreadIndex + TriRange.Start;
                         const threadIndex = localId.x.add(j.mul(uint(threadGroupSize))).toVar();
@@ -1789,7 +1830,11 @@ export class NaniteSoftwareRaster {
                         this.emitRasterTriangle(
                             pass,
                             diag,
-                            [groupVerts.element(s[0]), groupVerts.element(s[1]), groupVerts.element(s[2])],
+                            [
+                                groupVerts.element(s[0]),
+                                groupVerts.element(s[1]),
+                                groupVerts.element(s[2])
+                            ],
                             null,
                             triIndex,
                             visibleIndex,
@@ -1878,7 +1923,6 @@ export class NaniteSoftwareRaster {
             ? this.pixelIndex().add(visCurBase).mul(uint(2))
             : this.pixelIndex().add(visCurBase);
         const uViewport = this.m_uViewport;
-        const pipelineId = this.pipelineId;
         // 逐实例矩阵块（与光栅内核同一份 storage）：前 16 = MVP，后 16 = 模型
         const instanceStride = uint(NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE);
         const geometry = new BufferGeometry();
@@ -1930,9 +1974,9 @@ export class NaniteSoftwareRaster {
             const viewPoint = cameraProjectionMatrixInverse.mul(vec4(ndc, 1.0));
             const viewPosition = viewPoint.xyz.div(viewPoint.w);
             material.vertexNode = vec4(ndc, 1.0);
-            material.positionNode = this.m_uInvModel
-                .mul(cameraWorldMatrix.mul(vec4(viewPosition, 1.0)))
-                .xyz;
+            material.positionNode = this.m_uInvModel.mul(
+                cameraWorldMatrix.mul(vec4(viewPosition, 1.0))
+            ).xyz;
             // 深度直出可见性缓冲的 NDC z：reversed 深度缓冲（reversedDepthBuffer）
             // 下硬件比较 GreaterEqual（大=近），与割投影同一 convention，直出即可
             material.depthNode = uintBitsToFloat(
@@ -1968,7 +2012,7 @@ export class NaniteSoftwareRaster {
                 Discard(
                     payloadVar
                         .equal(uint(0))
-                        .or(idVar.notEqual(uint(pipelineId)))
+                        .or(idVar.notEqual(this.m_uPipelineId))
                         .or(matVar.notEqual(uint(m)))
                 );
             // 打包索引必须先剥实例位（低 24 位 = arena 全局槽位）——直接
@@ -1991,10 +2035,9 @@ export class NaniteSoftwareRaster {
             // WPO（UE MaterialShader.EvaluateWorldPositionOffset，按记录的 ENABLE_WPO 旗标逐簇开关）：
             // 三顶点世界位置 = LocalToTranslatedWorld × 局部位置，启用时再加材质图位移——裁剪坐标、
             // 阴影查找位置、切线架的视空间位置全部用位移后的位置，与光栅内核 / 硬件段同一式
-            const wpoOn =
-                this.m_wpo ?
-                    record.flags.bitAnd(uint(NANITE_CULLING_FLAG.ENABLE_WPO)).notEqual(uint(0))
-                :   null;
+            const wpoOn = this.m_wpo
+                ? record.flags.bitAnd(uint(NANITE_CULLING_FLAG.ENABLE_WPO)).notEqual(uint(0))
+                : null;
             const wind0 = vertexWind(this.m_vertex.wind, v0Var);
             const wind1 = vertexWind(this.m_vertex.wind, v1Var);
             const wind2 = vertexWind(this.m_vertex.wind, v2Var);
@@ -2020,9 +2063,9 @@ export class NaniteSoftwareRaster {
             const worldPos2 = worldPosAt(local2, wind2);
             // 裁剪坐标：非 WPO 资产保持 MVP × 局部位置；WPO 资产 = TranslatedWorldToClip × 位移后位置
             const clipAt = (local: Node, world: Node): Node =>
-                this.m_wpo ?
-                    cameraProjectionMatrix.mul(cameraViewMatrix).mul(vec4(world, 1.0))
-                :   mvpVar.mul(vec4(local, 1.0));
+                this.m_wpo
+                    ? cameraProjectionMatrix.mul(cameraViewMatrix).mul(vec4(world, 1.0))
+                    : mvpVar.mul(vec4(local, 1.0));
             const c0Var = clipAt(local0, worldPos0).toVar();
             const c1Var = clipAt(local1, worldPos1).toVar();
             const c2Var = clipAt(local2, worldPos2).toVar();
@@ -2036,26 +2079,13 @@ export class NaniteSoftwareRaster {
             const e1c = edgeFunction(s1Var, s2Var, pPix);
             const e2c = edgeFunction(s2Var, s0Var, pPix);
             // 【TSL select 是 (cond, ifTrue, ifFalse)——JS 语义序。】
-            const safeAreaVar = select(
-                areaVar.abs().lessThan(1e-6),
-                float(1e-6),
-                areaVar
-            ).toVar();
+            const safeAreaVar = select(areaVar.abs().lessThan(1e-6), float(1e-6), areaVar).toVar();
             // 透视校正权重（UE Barycentrics.ush：UVW = (C·RcpW) / dot(C·RcpW)，
             // 分量 i 用对边 (i+1, i+2) 的边函数）。不 clamp：光栅是中心采样，像素
             // 中心恒在胜出三角形内，三系数天然 ∈ [0,1]。
-            const w0Var = e1c
-                .div(safeAreaVar)
-                .div(c0Var.w.max(1e-6))
-                .toVar();
-            const w1Var = e2c
-                .div(safeAreaVar)
-                .div(c1Var.w.max(1e-6))
-                .toVar();
-            const w2Var = e0c
-                .div(safeAreaVar)
-                .div(c2Var.w.max(1e-6))
-                .toVar();
+            const w0Var = e1c.div(safeAreaVar).div(c0Var.w.max(1e-6)).toVar();
+            const w1Var = e2c.div(safeAreaVar).div(c1Var.w.max(1e-6)).toVar();
+            const w2Var = e0c.div(safeAreaVar).div(c2Var.w.max(1e-6)).toVar();
             const invWVar = w0Var.add(w1Var).add(w2Var).max(1e-6).toVar();
             const uv0Var = vertexUv(uvs, v0Var).toVar();
             const uv1Var = vertexUv(uvs, v1Var).toVar();
@@ -2082,9 +2112,7 @@ export class NaniteSoftwareRaster {
                 .mul(twoSidedSign)
                 .toVar();
             const normalViewVar = normalize(
-                cameraViewMatrix.mul(
-                    vec4(modelVar.mul(vec4(normalLocalVar, 0.0)).xyz, 0.0)
-                ).xyz
+                cameraViewMatrix.mul(vec4(modelVar.mul(vec4(normalLocalVar, 0.0)).xyz, 0.0)).xyz
             ).toVar();
             // 解析导数：全屏三角形上硬件导数不可用——quad 内两像素常取 unrelated
             // 三角形，差分是垃圾值（fwidth/材质内部导数同理）。按 UE compute 材质
@@ -2130,12 +2158,8 @@ export class NaniteSoftwareRaster {
             }
 
             // UV 导数（UV 单位）
-            const ddxUv = perspSample(shifted.x, uv0Var, uv1Var, uv2Var)
-                .sub(uvFinalVar)
-                .toVar();
-            const ddyUv = perspSample(shifted.y, uv0Var, uv1Var, uv2Var)
-                .sub(uvFinalVar)
-                .toVar();
+            const ddxUv = perspSample(shifted.x, uv0Var, uv1Var, uv2Var).sub(uvFinalVar).toVar();
+            const ddyUv = perspSample(shifted.y, uv0Var, uv1Var, uv2Var).sub(uvFinalVar).toVar();
             // 基础色贴图的导数（texel 单位）与解析 mip。
             // 【mip 必须钳到贴图 mip 链上限】：亚像素三角形密度可达数万 texel/px
             // → log2 超过贴图最大 mip 级 → textureSampleLevel 越界 = 未定义行为
@@ -2150,10 +2174,7 @@ export class NaniteSoftwareRaster {
             // 分辨率时 mip 级差 log2(S_slot/S_base)）
             const slotMip = (tex: Texture): Node => {
                 const size = this.trackTexelSize(tex);
-                return min(
-                    isotropicMipLevel(ddxUv.mul(size), ddyUv.mul(size)),
-                    log2(size)
-                ).toVar();
+                return min(isotropicMipLevel(ddxUv.mul(size), ddyUv.mul(size)), log2(size)).toVar();
             };
 
             // normalNode：共享链的视空间法线（变换已并入链）；有法线贴图时接解析切线架
@@ -2199,12 +2220,9 @@ export class NaniteSoftwareRaster {
             fly.alphaTestNode = null;
             fly.alphaTest = 0;
             if (definition.map && uvs !== null && definition.alphaMode === "MASK") {
-                // 阈值与硬件批处理材质同式（任意尺寸三角形都衰减，见 mipFadeAlphaTest）
-                const cutThr = mipFadeAlphaTest(
-                    float(definition.alphaCutoff ?? 0.5),
-                    ddxVar,
-                    ddyVar
-                );
+                // UE 固定 OpacityMaskClipValue（mip 覆盖率由贴图 mip 链保持，不做 shader 阈值衰减）；
+                // 阈值是材质参数，走 uniform——不进着色器文本
+                const cutThr = uniform(definition.alphaCutoff ?? 0.5);
                 material.alphaTestNode = Fn(() => {
                     const aFinal = texture(definition.map as never, uvFinalVar).level(
                         mipVar as never
@@ -2291,4 +2309,3 @@ export class NaniteSoftwareRaster {
         }
     }
 }
-

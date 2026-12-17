@@ -138,8 +138,12 @@ export function setupTriangle(
     const maxSubpixel = max(max(vert0, vert1), vert2).toVar();
 
     // Round to nearest pixel
-    const minPx = floor(minSubpixel.add(SUBPIXEL_SAMPLES / 2 - 1).mul(1.0 / SUBPIXEL_SAMPLES)).toVar();
-    const maxPx = floor(maxSubpixel.sub(SUBPIXEL_SAMPLES / 2 + 1).mul(1.0 / SUBPIXEL_SAMPLES)).toVar();
+    const minPx = floor(
+        minSubpixel.add(SUBPIXEL_SAMPLES / 2 - 1).mul(1.0 / SUBPIXEL_SAMPLES)
+    ).toVar();
+    const maxPx = floor(
+        maxSubpixel.sub(SUBPIXEL_SAMPLES / 2 + 1).mul(1.0 / SUBPIXEL_SAMPLES)
+    ).toVar();
 
     // Scissor: Tri.MinPixel = max( Tri.MinPixel, ScissorRect.xy ); Tri.MaxPixel = min( Tri.MaxPixel, ScissorRect.zw - 1 );
     minPx.assign(max(minPx, vec2(0.0)));
@@ -149,12 +153,9 @@ export function setupTriangle(
     maxPx.assign(min(maxPx, minPx.add(MAX_RASTER_EXTENT)));
 
     // Cull when no pixels covered: if( any( Tri.MinPixel > Tri.MaxPixel ) ) Tri.bIsValid = false;
-    If(
-        minPx.x.greaterThan(maxPx.x).or(minPx.y.greaterThan(maxPx.y)),
-        () => {
-            valid.assign(uint(0));
-        }
-    );
+    If(minPx.x.greaterThan(maxPx.x).or(minPx.y.greaterThan(maxPx.y)), () => {
+        valid.assign(uint(0));
+    });
 
     // Rebase off MinPixel with half pixel offset
     const baseSubpixel = minPx.mul(SUBPIXEL_SAMPLES).add(SUBPIXEL_SAMPLES / 2);
@@ -404,13 +405,10 @@ export function pullRollingVertex(
         // if( ( Index - NumCachedVerts ) & 32 ) Vert = A; else Vert = B;
         const v = vec4(0.0).toVar();
         const u = vec2(0.0).toVar();
-        If(
-            s[k].sub(numCachedVerts).bitAnd(uint(32)).notEqual(uint(0)),
-            () => {
-                v.assign(a);
-                u.assign(aUv);
-            }
-        ).Else(() => {
+        If(s[k].sub(numCachedVerts).bitAnd(uint(32)).notEqual(uint(0)), () => {
+            v.assign(a);
+            u.assign(aUv);
+        }).Else(() => {
             v.assign(b);
             u.assign(bUv);
         });

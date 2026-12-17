@@ -74,7 +74,12 @@ export interface VisibleClusterRecord {
 }
 
 /** UE BitPacking.ush:284-296 WriteBits（Data 为 4 个 u32；本记录只用前 2 个） */
-export function writeBits(data: Uint32Array, position: number, value: number, numBits: number): number {
+export function writeBits(
+    data: Uint32Array,
+    position: number,
+    value: number,
+    numBits: number
+): number {
     const dwordIndex = position >>> 5;
     const bitIndex = position & 31;
     data[dwordIndex] |= value << bitIndex;
@@ -85,7 +90,11 @@ export function writeBits(data: Uint32Array, position: number, value: number, nu
 }
 
 /** UE BitPacking.ush:267-282 ReadBits */
-export function readBits(data: Uint32Array, position: number, numBits: number): { value: number; position: number } {
+export function readBits(
+    data: Uint32Array,
+    position: number,
+    numBits: number
+): { value: number; position: number } {
     const dwordIndex = position >>> 5;
     const bitIndex = position & 31;
     let value = data[dwordIndex] >>> bitIndex;
@@ -114,7 +123,12 @@ export function packVisibleCluster(record: VisibleClusterRecord): [number, numbe
     const data = new Uint32Array(4);
     let position = 0;
     position = writeBits(data, position, record.flags, NANITE_NUM_CULLING_FLAG_BITS);
-    position = writeBits(data, position, record.viewId, NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS);
+    position = writeBits(
+        data,
+        position,
+        record.viewId,
+        NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS
+    );
     position = writeBits(data, position, record.instanceId, NANITE_MAX_INSTANCES_BITS);
     position = writeBits(data, position, record.clusterIndex, NANITE_POOL_CLUSTER_REF_BITS);
     return [data[0], data[1]];
@@ -149,8 +163,12 @@ export function packVisibleClusterWords(record: VisibleClusterRecord): [number, 
     checkRange(record.viewId, NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS, "viewId");
     checkRange(record.instanceId, NANITE_MAX_INSTANCES_BITS, "instanceId");
     checkRange(record.clusterIndex, NANITE_POOL_CLUSTER_REF_BITS, "clusterIndex");
-    const dword0 = ((record.flags | (record.viewId << NANITE_NUM_CULLING_FLAG_BITS) | ((record.instanceId & 0x7fff) << 17)) >>> 0);
-    const dword1 = (((record.instanceId >>> 15) | (record.clusterIndex << 9)) >>> 0);
+    const dword0 =
+        (record.flags |
+            (record.viewId << NANITE_NUM_CULLING_FLAG_BITS) |
+            ((record.instanceId & 0x7fff) << 17)) >>>
+        0;
+    const dword1 = ((record.instanceId >>> 15) | (record.clusterIndex << 9)) >>> 0;
     return [dword0, dword1];
 }
 
@@ -160,7 +178,9 @@ export function unpackVisibleClusterWords(dword0: number, dword1: number): Visib
     const d1 = dword1 >>> 0;
     return {
         flags: d0 & ((1 << NANITE_NUM_CULLING_FLAG_BITS) - 1),
-        viewId: (d0 >>> NANITE_NUM_CULLING_FLAG_BITS) & ((1 << NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS) - 1),
+        viewId:
+            (d0 >>> NANITE_NUM_CULLING_FLAG_BITS) &
+            ((1 << NANITE_MAX_VIEWS_PER_CULL_RASTERIZE_PASS_BITS) - 1),
         instanceId: ((d0 >>> 17) | ((d1 & 0x1ff) << 15)) >>> 0,
         clusterIndex: d1 >>> 9
     };

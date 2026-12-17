@@ -31,7 +31,9 @@ export const nanitePerf = {
     /** Time spent reading the structure section. */
     structureMs: 0,
     /** Bytes read for the structure section. */
-    structureBytes: 0
+    structureBytes: 0,
+    /** Time spent constructing `NaniteResource` (table views + arena allocation). */
+    resourceMs: 0
 };
 
 /** One contiguous range of decoded vertices (for partial attribute uploads). */
@@ -237,16 +239,28 @@ export class NaniteResource {
             const start = structure.byteOffset + section.offset;
             switch (section.type) {
                 case "Float32Array":
-                    this.m_views[name] = new Float32Array(structure.buffer, start, section.bytes / 4);
+                    this.m_views[name] = new Float32Array(
+                        structure.buffer,
+                        start,
+                        section.bytes / 4
+                    );
                     break;
                 case "Uint32Array":
-                    this.m_views[name] = new Uint32Array(structure.buffer, start, section.bytes / 4);
+                    this.m_views[name] = new Uint32Array(
+                        structure.buffer,
+                        start,
+                        section.bytes / 4
+                    );
                     break;
                 case "Int32Array":
                     this.m_views[name] = new Int32Array(structure.buffer, start, section.bytes / 4);
                     break;
                 case "Uint16Array":
-                    this.m_views[name] = new Uint16Array(structure.buffer, start, section.bytes / 2);
+                    this.m_views[name] = new Uint16Array(
+                        structure.buffer,
+                        start,
+                        section.bytes / 2
+                    );
                     break;
                 default:
                     this.m_views[name] = new Uint8Array(structure.buffer, start, section.bytes);
@@ -546,6 +560,11 @@ export class NaniteResource {
         return this.m_pageGeneration;
     }
 
+    /**
+     * UE `FCluster.SphereBounds`（`Sphere.cpp` `ConstructFromPoints` 的 Ritter 球）。拟合判据沿用
+     * 初始半径，不保证包住本簇顶点——**不是剔除包围体**（UE 与本仓都用顶点精确盒，见
+     * `NaniteCullBounds`）；仅供诊断 / 校验读取。
+     */
     clusterSphere(cluster: number): ArrayLike<number> {
         return this.f32("clusterSphere").subarray(cluster * 4, cluster * 4 + 4);
     }

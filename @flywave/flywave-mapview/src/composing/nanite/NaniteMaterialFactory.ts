@@ -2,13 +2,17 @@
 
 /**
  * Builds engine materials for a Nanite resource from its manifest: base color
- * (sRGB, glTF UV convention), normal and metallic-roughness textures, plus the
- * masked-alpha coverage handling of {@link FlywaveStandardMaterial} so distant
- * foliage keeps its coverage instead of being clipped away.
+ * (sRGB, glTF UV convention), normal and metallic-roughness textures. Masked
+ * (MASK) base color textures get the UE-style cutout preprocessing
+ * ({@link AlphaCutoutMipOptions}): RGB dilation into transparent texels plus a
+ * coverage-preserving mip chain, so fixed-cutoff alpha tests keep foliage
+ * coverage at distance without black fringes.
  */
 
-import { FlywaveStandardMaterial } from "@flywave/flywave-materials";
+import { type AlphaCutoutMipOptions, FlywaveStandardMaterial } from "@flywave/flywave-materials";
 import {
+    type Material,
+    type Texture,
     Color,
     DoubleSide,
     FrontSide,
@@ -16,9 +20,7 @@ import {
     LinearSRGBColorSpace,
     MeshStandardNodeMaterial,
     RepeatWrapping,
-    SRGBColorSpace,
-    type Material,
-    type Texture
+    SRGBColorSpace
 } from "three/webgpu";
 
 import type { NaniteResourceMeta } from "./NaniteResource";
@@ -29,15 +31,20 @@ import type { NaniteResourceMeta } from "./NaniteResource";
  */
 export interface TextureLoaderLike {
     load(url: string): Texture;
+    /**
+     * Optional masked-cutout variant of {@link load}: returns a Texture whose
+     * image/mipmaps are preprocessed with {@link AlphaCutoutMipOptions} once
+     * the async image decode completes (still synchronous create contract).
+     */
+    loadAlphaCutout?(url: string, options?: AlphaCutoutMipOptions): Texture;
 }
 
-function loadTexture(loader: TextureLoaderLike, url: string, srgb: boolean): Texture {
-    const texture = loader.load(url);
+function configureTexture(texture: Texture, srgb: boolean, gpuMipmaps: boolean): Texture {
     texture.flipY = false;
     texture.wrapS = RepeatWrapping;
     texture.wrapT = RepeatWrapping;
     texture.minFilter = LinearMipmapLinearFilter;
-    texture.generateMipmaps = true;
+    texture.generateMipmaps = gpuMipmaps;
     // 注意：不要开 anisotropy——resolve 用 textureSampleLevel（显式 LOD，
     // 规范上不吃各向异性），但驱动仍按 anisotropy 展开 8-tap 采样：
     // 冠内全覆盖时帧时间 17ms→79ms 的实测回归即此（2026-12-04 撤除）。
@@ -45,6 +52,25 @@ function loadTexture(loader: TextureLoaderLike, url: string, srgb: boolean): Tex
         texture.colorSpace = SRGBColorSpace;
     }
     return texture;
+}
+
+function loadTexture(loader: TextureLoaderLike, url: string, srgb: boolean): Texture {
+    return configureTexture(loader.load(url), srgb, true);
+}
+
+function loadAlphaCutoutTexture(
+    loader: TextureLoaderLike,
+    url: string,
+    alphaCutoff: number
+): Texture {
+    if (loader.loadAlphaCutout) {
+        return configureTexture(
+            loader.loadAlphaCutout(url, { srgb: true, dilateMinAlpha: alphaCutoff }),
+            true,
+            false
+        );
+    }
+    return loadTexture(loader, url, true);
 }
 
 /**
@@ -76,21 +102,23 @@ export function createNaniteMaterials(
         const baseColor = definition.baseColorTexture;
         const baseColorTexture =
             baseColor !== undefined && meta.textures[baseColor]
-                ? loadTexture(loader, urlOf(baseColor), true)
+                ? definition.alphaMode === "MASK"
+                    ? loadAlphaCutoutTexture(
+                          loader,
+                          urlOf(baseColor),
+                          definition.alphaCutoff ?? 0.5
+                      )
+                    : loadTexture(loader, urlOf(baseColor), true)
                 : undefined;
         const normalTexture = definition.normalTexture;
         const metallicRoughness = definition.metallicRoughnessTexture;
 
         if (definition.alphaMode === "MASK") {
-            // alphaCoverage needs the base color texture it samples.
             const material = new FlywaveStandardMaterial({
                 ...options,
                 alphaTest: definition.alphaCutoff ?? 0.5,
                 // SpeedTree 叶子（glTF extras.foliage）：UE Two Sided Foliage 透光项
-                foliage: definition.foliage === true,
-                ...(baseColorTexture
-                    ? { alphaCoverage: { texture: baseColorTexture, uvChannel: 0 } }
-                    : {})
+                foliage: definition.foliage === true
             });
             material.map = baseColorTexture ?? null;
             material.normalMap =

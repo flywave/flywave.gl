@@ -80,8 +80,10 @@ export function installAtomicVec2UAdapterProxy(): void {
 
 /** 设备是否已启用该特性（three backend.device 上的 features 集合）。 */
 export function deviceSupportsAtomicVec2U(renderer: unknown): boolean {
-    const device = (renderer as {
-        backend?: { device?: { features?: Set<string> } };
-    }).backend?.device;
+    const device = (
+        renderer as {
+            backend?: { device?: { features?: Set<string> } };
+        }
+    ).backend?.device;
     return device?.features?.has(ATOMIC_VEC2U_FEATURE) === true;
 }

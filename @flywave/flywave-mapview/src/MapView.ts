@@ -58,6 +58,7 @@ import {
     MapRenderingManager
 } from "./composing";
 import { installCoalescedUniformUploads } from "./composing/CoalescedUniformBackend";
+import { PrewarmCoordinator, type PrewarmStatus } from "./composing/PrewarmCoordinator";
 import { collectNaniteInstances } from "./composing/nanite/collectNaniteInstances";
 import { installAtomicVec2UAdapterProxy } from "./composing/nanite/NaniteAtomicFeature";
 import type { NaniteMesh } from "./composing/nanite/NaniteMesh";
@@ -1098,6 +1099,12 @@ export class MapView extends EventDispatcher {
     private m_animationCount: number = 0;
     private m_animationFrameHandle: number | undefined;
     private m_drawing: boolean = false;
+    /** Engine-level first-frame pipeline precompilation (idle → data → compute → scene → done). */
+    private m_prewarm?: PrewarmCoordinator;
+    /** Background incremental precompile after new tiles/content mounted. */
+    private m_incrementalPrewarmRunning = false;
+    private m_incrementalPrewarmDirty = false;
+    private m_prewarmAnchorVersion = 0;
     private m_updatePending: boolean = false;
     private readonly m_renderer: Renderer;
     private readonly m_rendererCapabilities: RendererCapabilities;
@@ -1302,7 +1309,15 @@ export class MapView extends EventDispatcher {
             canvas: this.canvas,
             forceWebGL,
             antialias: this.nativeWebglAntialiasEnabled,
-            alpha: this.m_options.alpha,
+            // Options.alpha documents "Default is false" — enforce it here.
+            // Passing `undefined` through makes three r187 default it to TRUE
+            // (premultiplied canvas), which turns every view that does not
+            // declare `alpha` into a transparent canvas. The VRM's FSR output
+            // does not carry the scene's alpha (the temporal path binds the
+            // locks texture as the alpha source), so such views composite as
+            // if fully transparent — washed-out frames and screenshots whose
+            // background reads as black in image viewers.
+            alpha: this.m_options.alpha ?? false,
             // Reversed depth works on the WebGPU backend. On the WebGL2
             // compatibility backend the multisample depth/stencil resolve blit
             // fails GL validation ("Depth/stencil buffer format combination
@@ -1715,6 +1730,7 @@ export class MapView extends EventDispatcher {
         for (const dataSource of this.m_tileDataSources) {
             dataSource.dispose();
         }
+        this.m_prewarm?.dispose();
         this.disposeHlod();
         this.m_surfaceCapturePass?.dispose();
         this.m_visibleTiles.clearTileCache();
@@ -3178,7 +3194,13 @@ export class MapView extends EventDispatcher {
             this.m_textElementsRenderer.isUpdatePending ||
             this.m_textElementsRenderer.loading ||
             this.hasAnimatedTiles ||
+            this.m_prewarm?.isRunning === true ||
+            this.m_incrementalPrewarmRunning ||
             this.m_sceneEnvironment?.isSunTimeAnimating === true ||
+            // Nanite vertex pages are scheduled inside the frames; keep producing them while a
+            // wanted page is in flight or has just been decoded, otherwise the assets freeze at
+            // their streaming frontier (coarse parent clusters) until the camera moves.
+            this.m_naniteSystem?.isStreaming === true ||
             // Post-processing pipeline rebuilds requested outside the frame
             // loop (e.g. an async LUT/cloud texture finishing its load) must
             // keep the loop alive until vrm.render() consumed the flag.
@@ -3752,7 +3774,7 @@ export class MapView extends EventDispatcher {
         if (frameStartTime === undefined) {
             frameStartTime = PerformanceTimer.now();
         }
-        this.renderGuarded(frameStartTime);
+        this.renderGuarded(frameStartTime, true);
     }
 
     /**
@@ -3791,6 +3813,90 @@ export class MapView extends EventDispatcher {
      */
     requestUpdateIfNeeded() {
         this.update();
+    }
+
+    /**
+     * Remaining GPU compile work in the current prewarm phase (UE
+     * `FShaderPipelineCache::NumPrecompilesRemaining` analogue). `0` once the
+     * engine has finished precompiling and is ready to present frames.
+     */
+    get compileRemaining(): number {
+        return this.m_prewarm?.remaining ?? 0;
+    }
+
+    /** Read-only pipeline prewarm status. Applications need not call anything. */
+    get compileStatus(): PrewarmStatus {
+        return this.m_prewarm?.status ?? { phase: "idle", loaded: 0, total: 0, remaining: 0 };
+    }
+
+    /** Lazily creates the engine-internal prewarm coordinator. */
+    private getPrewarm(): PrewarmCoordinator {
+        if (!this.m_prewarm) {
+            this.m_prewarm = new PrewarmCoordinator({
+                runner: {
+                    // Never block the first frame on optional/background data
+                    // sources (e.g. a model-preview ground-tile raster that may
+                    // load slowly or fail): prewarm what is mounted now and let
+                    // incremental prewarm handle content arriving later.
+                    isDataReady: () => true,
+                    collectComputeNodes: () => this.m_naniteSystem?.collectComputeNodes() ?? [],
+                    compileCompute: async (nodes, onProgress) => {
+                        await this.m_renderer.compileComputeAsync([...nodes], event =>
+                            onProgress(event.loaded, event.total)
+                        );
+                    },
+                    compileScene: async (scene, camera, onProgress) => {
+                        await this.m_renderer.compileAsync(scene, camera, null, event =>
+                            onProgress(event.loaded, event.total)
+                        );
+                    }
+                },
+                onComplete: () => {
+                    if (!this.disposed) {
+                        this.update();
+                    }
+                }
+            });
+        }
+        return this.m_prewarm;
+    }
+
+    /**
+     * Incremental, non-blocking pipeline prewarm for content mounted after the
+     * first frame (streamed GLB / tiles / Nanite pages). Runs through three's
+     * budgeted compile scheduler and never gates the current frame; cached
+     * pipelines are skipped by three's node-hash cache.
+     */
+    private scheduleIncrementalPrewarm(camera: THREE.Camera): void {
+        if (this.m_incrementalPrewarmRunning) {
+            this.m_incrementalPrewarmDirty = true;
+            return;
+        }
+        this.m_incrementalPrewarmRunning = true;
+        this.m_incrementalPrewarmDirty = false;
+        const scene = this.m_scene;
+        void (async () => {
+            try {
+                const nodes = this.m_naniteSystem?.collectComputeNodes() ?? [];
+                if (nodes.length > 0) {
+                    await this.m_renderer.compileComputeAsync([...nodes]);
+                }
+                await this.m_renderer.compileAsync(scene, camera, null);
+            } catch (error) {
+                logger.warn("incremental prewarm failed; falling back to lazy compilation", error);
+            } finally {
+                this.m_incrementalPrewarmRunning = false;
+                if (this.disposed) {
+                    // ignore
+                } else if (this.m_incrementalPrewarmDirty) {
+                    this.m_incrementalPrewarmDirty = false;
+                    this.scheduleIncrementalPrewarm(camera);
+                } else {
+                    // frames were held while the renderer state was precompiling
+                    this.update();
+                }
+            }
+        })();
     }
 
     /**
@@ -4932,16 +5038,16 @@ export class MapView extends EventDispatcher {
      * every later frame returned early — the map appeared frozen even though
      * the loop kept scheduling frames.
      */
-    private renderGuarded(frameStartTime: number): void {
+    private renderGuarded(frameStartTime: number, synchronous = false): void {
         // Nested call (e.g. from an event dispatched inside a running frame):
         // render() will bail out on its own; do not touch the in-progress
         // frame's flag.
         if (this.m_drawing) {
-            this.render(frameStartTime);
+            this.render(frameStartTime, synchronous);
             return;
         }
         try {
-            this.render(frameStartTime);
+            this.render(frameStartTime, synchronous);
         } finally {
             this.m_drawing = false;
         }
@@ -5085,7 +5191,7 @@ export class MapView extends EventDispatcher {
         }
     }
 
-    private render(frameStartTime: number): void {
+    private render(frameStartTime: number, synchronous = false): void {
         if (this.m_drawing) {
             return;
         }
@@ -5290,6 +5396,45 @@ export class MapView extends EventDispatcher {
         );
         this.updateNaniteInstances();
 
+        // Engine-side pipeline prewarm: compile compute kernels and scene
+        // pipelines through three's budgeted scheduler before presenting the
+        // first frame. While it runs, isDynamicFrame keeps the rAF loop alive
+        // and each frame is skipped here; no application call is involved.
+        if (!synchronous && this.m_options.synchronousRendering !== true) {
+            const prewarm = this.getPrewarm();
+            if (!prewarm.isComplete || this.m_incrementalPrewarmRunning) {
+                if (!prewarm.isComplete) {
+                    prewarm.start({ scene: this.m_scene, camera });
+                }
+                this.m_drawing = false;
+                return;
+            }
+        }
+
+        // New streamed tiles/content after the first frame: run a bounded
+        // incremental compile only once the visible set is stable. Starting it
+        // in the middle of terrain streaming (or during camera motion) would
+        // interleave three's compileAsync state with normal frames and flicker
+        // the canvas.
+        let incrementalPrewarm = false;
+        if (
+            this.m_firstFrameRendered &&
+            this.m_prewarm?.isComplete === true &&
+            !this.cameraIsMoving
+        ) {
+            const anchorsChanged = this.m_mapAnchors.version !== this.m_prewarmAnchorVersion;
+            // Tile-driven incremental warm waits until the visible terrain set
+            // is settled so streaming tiles do not trigger repeated compiles;
+            // anchor-driven content (e.g. GLB preview models) is independent of
+            // data-source tile loading and may run immediately.
+            const tilesChanged =
+                this.m_visibleTiles.allVisibleTilesLoaded && this.checkIfTilesChanged();
+            if (tilesChanged || anchorsChanged) {
+                this.m_prewarmAnchorVersion = this.m_mapAnchors.version;
+                incrementalPrewarm = true;
+            }
+        }
+
         this.mapRenderingManager.render(
             this.m_renderer,
             this.m_scene,
@@ -5297,6 +5442,10 @@ export class MapView extends EventDispatcher {
             !this.isDynamicFrame,
             this.m_previousFrameTimeStamp
         );
+
+        if (incrementalPrewarm) {
+            this.scheduleIncrementalPrewarm(camera);
+        }
 
         // NOTE: deliberately no depth clear here. renderer.clear() always
         // renders through the internal framebuffer-target path (samples=0 —
@@ -5341,6 +5490,7 @@ export class MapView extends EventDispatcher {
 
         if (!this.m_firstFrameRendered) {
             this.m_firstFrameRendered = true;
+            this.m_prewarmAnchorVersion = this.m_mapAnchors.version;
 
             if (gatherStatistics) {
                 stats.appResults.set("firstFrame", frameStartTime);

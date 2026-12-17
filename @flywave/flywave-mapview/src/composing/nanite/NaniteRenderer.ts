@@ -42,6 +42,7 @@ import {
     Vector4,
     type Camera,
     type Color,
+    type ComputeNode,
     type DirectionalLight,
     type IndirectStorageBufferAttribute,
     type Material,
@@ -88,10 +89,7 @@ import {
     varying,
     vertexIndex
 } from "three/tsl";
-import {
-    tangentSpaceNormalMap,
-    wireStandardTextureSlots
-} from "./NaniteMaterialSlots";
+import { tangentSpaceNormalMap, wireStandardTextureSlots } from "./NaniteMaterialSlots";
 import { createScreenDoorFade, type ScreenDoorFade } from "../../hlod/screenDoorFade";
 
 import {
@@ -311,7 +309,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
      */
     private readonly m_wpo = new WeakMap<NaniteAsset, NaniteWpoBinding>();
     /** 全部资产、全部路径共用的时间（秒）uniform：WPO 材质图的 VertexParameters.Time */
-    readonly uTime = uniform(0, 'float');
+    readonly uTime = uniform(0, "float");
     /** 全局风（UE WindDirectionalSource + SpeedTree uniform 的对应物）：风向×风强 / 相位 / 摆幅 / 高度归一 / 指数 / 依附 */
     readonly uWindDirStrength = uniform(new Vector2(0, 0));
     readonly uWindPhase = uniform(0);
@@ -564,7 +562,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
         for (const pipeline of this.pipelinesOf(asset)) {
             pipeline.invalidateCut();
         }
-        const rasters = this.m_rasterList.filter(raster => raster.pipeline.resource === asset.resource);
+        const rasters = this.m_rasterList.filter(
+            raster => raster.pipeline.resource === asset.resource
+        );
         for (const raster of rasters) {
             for (const mesh of raster.resolveMeshes) mesh.removeFromParent();
             const index = this.m_rasterList.indexOf(raster);
@@ -625,7 +625,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
 
     /**
      * Builds the screen-door mask for one opaque material clone. Alpha-tested
-     * foliage keeps its own `alphaTestNode` (mip coverage); the mask multiplies
+     * the material keeps its fixed alphaTest (texture mip chain preserves coverage); the mask multiplies
      * the diffuse alpha so a rejected pixel is discarded, never blended.
      */
     private createMaterialDither(material: Material, baseOpacity: number): ScreenDoorFade {
@@ -701,14 +701,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (params.directionDeg !== undefined || params.strength !== undefined) {
             const angle = ((params.directionDeg ?? this.m_windDirectionDeg) * Math.PI) / 180;
             this.m_windDirectionDeg = params.directionDeg ?? this.m_windDirectionDeg;
-            const strength = Math.min(
-                Math.max(params.strength ?? this.m_windStrength, 0),
-                1
-            );
-            this.uWindDirStrength.value.set(
-                Math.cos(angle) * strength,
-                Math.sin(angle) * strength
-            );
+            const strength = Math.min(Math.max(params.strength ?? this.m_windStrength, 0), 1);
+            this.uWindDirStrength.value.set(Math.cos(angle) * strength, Math.sin(angle) * strength);
             this.m_windStrength = strength;
             // 风强为 0 = 关风：摆幅与依附一并归零（UE WindVector = 0 + WindGlobal.y = 0 的组合）
             this.uWindSway.value = strength > 0 ? this.m_windSwayMagnitude : 0;
@@ -771,7 +765,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
             return null;
         }
         const m = mesh.matrixWorld.elements;
-        const axisScale = (c: number): number => Math.max(1e-6, Math.hypot(m[c], m[c + 1], m[c + 2]));
+        const axisScale = (c: number): number =>
+            Math.max(1e-6, Math.hypot(m[c], m[c + 1], m[c + 2]));
         const disable = mesh.worldPositionOffsetDisableDistance;
         return {
             extent: [
@@ -889,10 +884,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const view = new Matrix4()
             .compose(camera.position, camera.quaternion, camera.scale)
             .invert();
-        const viewProjection = new Matrix4().multiplyMatrices(
-            camera.projectionMatrix,
-            view
-        );
+        const viewProjection = new Matrix4().multiplyMatrices(camera.projectionMatrix, view);
         const frustum = new Frustum().setFromProjectionMatrix(
             viewProjection,
             camera.coordinateSystem,
@@ -904,9 +896,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         this.m_frameRasters = [];
         this.m_mainPending = 0;
         this.m_cutPipelines = [];
-        this.m_capabilities ??= detectNaniteCapabilities(
-            frame.renderer as WebGPURenderer
-        );
+        this.m_capabilities ??= detectNaniteCapabilities(frame.renderer as WebGPURenderer);
         const vis = software
             ? this.ensureVisibilityBuffer(
                   frame.renderer,
@@ -1422,17 +1412,17 @@ export class NaniteRenderer implements NaniteRenderBackend {
             // DecodeTriangleIndices：srcIndex[(簇区间起点 + TriIndex) × 3 + corner]；
             // 打包值 = inst<<24 + 簇 arena 基址 + 簇内顶点槽位（与顶点池下标约定一致）
             const triIndex = rangeStart.add(localTriIndex).toVar();
-            const srcSlot = uint(pipeline.srcIndexOffset)
+            const srcSlot = uint(pipeline.layout.uSrcIndexOff)
                 .add(
                     uints
-                        .element(uint(pipeline.triStartOffset).add(cluster))
+                        .element(uint(pipeline.layout.uTriStart).add(cluster))
                         .add(triIndex)
                         .mul(uint(3))
                 )
                 .add(corner);
             const packedVertex = inst
                 .shiftLeft(uint(24))
-                .add(uints.element(uint(pipeline.arenaBaseOffset).add(cluster)))
+                .add(uints.element(uint(pipeline.layout.uArenaBase).add(cluster)))
                 .add(uints.element(srcSlot))
                 .toVar();
             const v = packedVertex.bitAnd(uint(0xffffff));
@@ -1496,9 +1486,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 // UE NaniteRasterizer.usf:2699-2705：关闭近裁剪的视图把顶点放到恒定深度 0.5（绕开硬件
                 // 深度裁剪；正交投影 clip.w = 1，x/y 不受 z 影响），真实深度由片元写出
                 const viewPos = cameraViewMatrix.mul(vec4(worldPosFinal, 1.0));
-                const clampedWorld = cameraWorldMatrix
-                    .mul(vec4(viewPos.xy, this.m_uShadowHalfDepthZ, 1.0))
-                    .xyz;
+                const clampedWorld = cameraWorldMatrix.mul(
+                    vec4(viewPos.xy, this.m_uShadowHalfDepthZ, 1.0)
+                ).xyz;
                 mat.castShadowPositionNode = select(
                     this.m_uShadowDepthClamp.greaterThan(0.5),
                     clampedWorld,
@@ -1543,10 +1533,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
             let uvFetched: Node | null = null;
             if (uvs) {
                 uvFetched = varying(
-                    vec2(
-                        uvs.element(v.mul(uint(2))),
-                        uvs.element(v.mul(uint(2)).add(uint(1)))
-                    )
+                    vec2(uvs.element(v.mul(uint(2))), uvs.element(v.mul(uint(2)).add(uint(1))))
                 );
                 // map 采样必须显式走拉取式 UV：MaterialNode.COLOR 的 map 节点用默认
                 // uv() 属性（r187 MaterialReferenceNode texture(null) 不消费 uvNode），
@@ -1564,7 +1551,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 // 材质"，阴影 pass 里 three 把 colorNode 移植到覆盖材质上求 alpha，那里的 color
                 // 是 undefined（NodeMaterial:ShadowMaterial）→ 更新 uniform 时读 undefined.r 抛错。
                 if (mat.map) {
-                    mat.colorNode = texture(mat.map, uvFetched).mul(reference("color", "color", mat));
+                    mat.colorNode = texture(mat.map, uvFetched).mul(
+                        reference("color", "color", mat)
+                    );
                     mat.map = null;
                 }
                 // 金属度/粗糙度/AO/自发光同理必须显式接管（否则单纹素常数，见
@@ -1588,24 +1577,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 }
             }
             mat.normalNode = normalNode;
-            // FlywaveStandard 的 mip-fade alphaTestNode 硬编码 uv attribute（序号索引下
-            // 读越界）——重写为基于拉取式 UV 的同款 mip 渐弱阈值
-            const fly = mat as unknown as {
-                alphaTestNode?: unknown;
-                alphaTest: number;
-            };
-            if (fly.alphaTestNode !== undefined && uvFetched) {
-                const map = src.map as { image?: { width?: number; height?: number } } | null;
-                const texSize = Math.max(
-                    map?.image?.width ?? 1024,
-                    map?.image?.height ?? 1024,
-                    1024
-                );
-                const texelsPerPixel = fwidth(uvFetched).length().mul(float(texSize));
-                const mipLevel = log2(max(texelsPerPixel, float(1)));
-                const fade = smoothstep(float(1), float(5), mipLevel);
-                fly.alphaTestNode = float(fly.alphaTest).mul(max(float(1).sub(fade), float(0.1)));
-            }
+            // 固定 alphaTest（UE OpacityMaskClipValue）：覆盖率由 AlphaCutoutTexture 的
+            // mip 链保持，材质不再挂逐 mip 降阈值的 alphaTestNode；three 的 alpha test
+            // 读取 colorNode 的 alpha（colorNode 显式采样拉取式 UV 的贴图）。
             return mat;
         });
         // HLOD 跨淡：构建时套用当前资产因子，并把克隆登记到资产名下；后续 setAssetOpacity
@@ -1685,7 +1659,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
             this.m_pipelines.set(asset, pool);
         }
         while (pool.length <= chunk) {
-            const pipeline = new GpuCutPipeline(asset.resource, this.m_maxInstances, this.m_sharedCut);
+            const pipeline = new GpuCutPipeline(
+                asset.resource,
+                this.m_maxInstances,
+                this.m_sharedCut
+            );
             pipeline.setParams(this.mainViewErrorTargetPx(), this.m_hwEdgePx);
             pool.push(pipeline);
         }
@@ -1693,6 +1671,48 @@ export class NaniteRenderer implements NaniteRenderBackend {
     }
 
     // ---------------- 阴影视图（UE RenderShadowDepthAtlasNanite） ----------------
+
+    /**
+     * First-use construction ahead of the asset's first visible frame (UE
+     * registers render state at mesh creation, not at first draw). Called by
+     * `NaniteSystem.drainPrewarm` — one asset per rendered frame — when an HLOD
+     * proxy finishes loading, so the level-switch frame does not pay:
+     * cut-pipeline construction (CPU tables + kernel node graphs), vertex
+     * storage buffers (hundreds of MB on coarse tiles), hardware/post segment
+     * meshes and the software raster with its resolve materials.
+     *
+     * What deliberately stays on first use: WGSL/pipeline compilation for the
+     * compute kernels (three r187 has no compile-only path for compute) and
+     * for the render materials (compiling outside the live scene would key a
+     * different lights node → a pipeline variant that the real frame would
+     * miss). The cut fingerprint also stays untouched — prewarm never runs a
+     * dispatch, so no GPU cut state is produced here.
+     */
+    prewarm(asset: NaniteAsset, renderer: ComputeRenderer): void {
+        if (this.m_prewarmed.has(asset)) {
+            return;
+        }
+        this.m_prewarmed.add(asset);
+        const pipeline = this.getPipeline(asset, 0);
+        const renderRoot = this.ensureRenderRoot(this.m_renderRootScene);
+        // 段/后遍段/光栅器与顶点 GPU 缓冲：全部与渲染路径同一条惰性构造链，
+        // 预热后首帧直接命中缓存。可见缓冲未初始化（首个渲染帧之前）时跳过
+        // 光栅器——它依赖绘制缓冲尺寸，首帧会照旧惰性构建。
+        this.ensureBatchedChunk(asset, 0, renderRoot, renderer);
+        this.ensurePostSegments(asset, pipeline, renderRoot, renderer);
+        this.getAttributes(asset);
+        if (this.m_vis) {
+            const raster = this.getRaster(pipeline, asset);
+            // Resolve 网格平时由渲染路径的 raster.addToScene 挂场景；预热期先挂上
+            // （幂等），boot 的 compileScene 才能把 resolve 材质也编译掉——它们是
+            // 切层帧残留 render-pipeline 编译的最大一块。
+            if (raster && this.m_renderRootScene) {
+                raster.addToScene(this.m_renderRootScene);
+            }
+        }
+    }
+
+    private readonly m_prewarmed = new WeakSet<NaniteAsset>();
 
     /**
      * 每资产阴影视图的割管线池（分块规则同主 pass）：与主视图管线【分开】——同一帧里阴影视图
@@ -1770,7 +1790,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
             // CSM 的 updateFrustums 只在"级联范围变化 >4%/10%"时才重写 left/right + 投影——
             // 相机对象的 projectionMatrix 可能停留在旧状态；prepare 用它算 ViewToPixels/uvp，
             // 必须与阴影渲染实际用的范围一致（从当前 left/right/top/bottom 重算一遍）
-            (shadowCam as unknown as { updateProjectionMatrix: () => void }).updateProjectionMatrix();
+            (
+                shadowCam as unknown as { updateProjectionMatrix: () => void }
+            ).updateProjectionMatrix();
             cameras.push(shadowCam);
         }
         if (!cameras.includes(this.lastShadowView?.camera ?? null)) {
@@ -1793,7 +1815,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
                 console.warn(
                     "[nanite] 阴影多视图：旧割管线池视图数 %d ≠ 级联数 %d，重建阴影割管线池",
                     (() => {
-                        const pool = this.m_shadowPipelines.get(stalePoolAsset() ?? this.m_active[0]?.asset);
+                        const pool = this.m_shadowPipelines.get(
+                            stalePoolAsset() ?? this.m_active[0]?.asset
+                        );
                         return pool?.[0]?.viewCount ?? -1;
                     })(),
                     cameras.length
@@ -1879,7 +1903,11 @@ export class NaniteRenderer implements NaniteRenderBackend {
             );
             const batches = new Map<GpuCutPipeline, NaniteMesh[]>();
             for (let i = 0; i < meshes.length && i < capacity; i++) {
-                const pipeline = this.getShadowPipeline(asset, Math.floor(i / this.m_maxInstances), lights.length);
+                const pipeline = this.getShadowPipeline(
+                    asset,
+                    Math.floor(i / this.m_maxInstances),
+                    lights.length
+                );
                 let list = batches.get(pipeline);
                 if (!list) {
                     list = [];
@@ -1994,7 +2022,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
         projection: ArrayLike<number>,
         software: boolean
     ): void {
-        const v = this.m_mergedLights.map(light => light.shadow.camera as Camera).indexOf(shadowCamera);
+        const v = this.m_mergedLights
+            .map(light => light.shadow.camera as Camera)
+            .indexOf(shadowCamera);
         if (v < 0) {
             return;
         }
@@ -2042,7 +2072,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
                         viewportWidth: width,
                         viewportHeight: height,
                         nearPlane: shadowCamera.near,
-                        models: pipeline.modelsData.subarray(rowBase * 16, (rowBase + rows.length) * 16),
+                        models: pipeline.modelsData.subarray(
+                            rowBase * 16,
+                            (rowBase + rows.length) * 16
+                        ),
                         viewIndex: v,
                         rowBase
                     });
@@ -2078,7 +2111,12 @@ export class NaniteRenderer implements NaniteRenderBackend {
             if (!item.pipeline.hasPostCut) {
                 continue;
             }
-            const segments = this.ensureShadowPostSegments(item.asset, item.pipeline, item.parent, compute);
+            const segments = this.ensureShadowPostSegments(
+                item.asset,
+                item.pipeline,
+                item.parent,
+                compute
+            );
             for (let m = 0; m < segments.segments.length; m++) {
                 segments.segments[m].geometry.setIndirect(
                     item.pipeline.hwDrawArgsPostAttr,
@@ -2171,9 +2209,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
      * 带走其他实例的绘制段。段根挂在帧场景根，showSegments 仍按父链逆矩阵把段
      * 恒等化到世界空间（models 里的实例矩阵是 RTE 世界矩阵）。
      */
-    private ensureRenderRoot(scene: Object3D): Group {
+    private ensureRenderRoot(scene: Object3D | null): Group {
         if (this.m_renderRoot) {
-            if (this.m_renderRootScene !== scene || this.m_renderRoot.parent !== scene) {
+            if (scene && (this.m_renderRootScene !== scene || this.m_renderRoot.parent !== scene)) {
                 // 换场景/被外部 clear：整棵段根子树搬过去；BatchedSegments.parent 仍是同一对象
                 scene.add(this.m_renderRoot);
                 this.m_renderRootScene = scene;
@@ -2183,9 +2221,13 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const root = new Group();
         root.name = "nanite-render-root";
         root.matrixAutoUpdate = false;
-        scene.add(root);
+        // Prewarm 可能在首帧之前跑（无场景可挂）：先建离场根，首帧
+        // ensureRenderRoot(frame.scene) 时按上面的搬挂逻辑接上。
+        if (scene) {
+            scene.add(root);
+            this.m_renderRootScene = scene;
+        }
         this.m_renderRoot = root;
-        this.m_renderRootScene = scene;
         return root;
     }
 
@@ -2247,7 +2289,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
         // FProjectedShadowInfo::ShouldClampToNearPlane()（ShadowRendering.h:828）=
         // IsWholeSceneDirectionalShadow() || (bPreShadow && bDirectionalLight)——本仓的阴影视图只有
         // 引擎 CSM 的级联（正交）；透视阴影视图保留近裁剪
-        const ortho = (shadowCamera as { isOrthographicCamera?: boolean }).isOrthographicCamera === true;
+        const ortho =
+            (shadowCamera as { isOrthographicCamera?: boolean }).isOrthographicCamera === true;
         const clampToNearPlane = ortho;
         const nearClip = !clampToNearPlane;
         const projection = shadowCamera.projectionMatrix.elements;
@@ -2400,7 +2443,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const rasters: NaniteSoftwareRaster[] = [];
         for (const item of work) {
             const parent = this.m_renderRoot ?? (item.meshes[0].parent as Object3D);
-            this.showSegments(this.ensureShadowSegments(item.asset, item.pipeline, parent, compute));
+            this.showSegments(
+                this.ensureShadowSegments(item.asset, item.pipeline, parent, compute)
+            );
             this.shadowStats.instances += item.meshes.length;
             if (software) {
                 const raster = this.getShadowRaster(item.pipeline, item.asset);
@@ -2597,9 +2642,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
             (max[1] - min[1]) / 2,
             (max[2] - min[2]) / 2
         ];
-        const localToClip = this.m_scratchLocalToClip
-            .multiplyMatrices(viewProjection, mesh.matrixWorld)
-            .elements;
+        const localToClip = this.m_scratchLocalToClip.multiplyMatrices(
+            viewProjection,
+            mesh.matrixWorld
+        ).elements;
         const cull = useOrthoCull
             ? boxCullFrustumOrtho(centerLocal, extentLocal, localToClip, nearClip)
             : boxCullFrustumPerspective(centerLocal, extentLocal, localToClip, clipZ);
@@ -2644,7 +2690,10 @@ export class NaniteRenderer implements NaniteRenderBackend {
         }
     }
 
-    private getShadowRaster(pipeline: GpuCutPipeline, asset: NaniteAsset): NaniteSoftwareRaster | null {
+    private getShadowRaster(
+        pipeline: GpuCutPipeline,
+        asset: NaniteAsset
+    ): NaniteSoftwareRaster | null {
         const existing = this.m_shadowRasters.get(pipeline);
         if (existing) {
             return existing;
@@ -2787,17 +2836,15 @@ export class NaniteRenderer implements NaniteRenderBackend {
         // P·V·M·M⁻¹V⁻¹P⁻¹ 往返，float32 误差让 z 落到边界外 → 整个三角形被裁掉、阴影图恒空（实机）。
         const unprojected = cameraProjectionMatrixInverse.mul(vec4(positionGeometry.xy, 0.5, 1.0));
         const viewPoint = unprojected.xyz.div(unprojected.w);
-        material.positionNode = this.m_uInvHost
-            .mul(cameraWorldMatrix.mul(vec4(viewPoint, 1.0)))
-            .xyz;
+        material.positionNode = this.m_uInvHost.mul(
+            cameraWorldMatrix.mul(vec4(viewPoint, 1.0))
+        ).xyz;
         // int2 PixelPos = (int2)SvPosition.xy; uint DepthInt = DepthBuffer[PixelPos + SourceOffset];
         // （SourceOffset = 0：本仓每个级联独占一张阴影图，视图矩形 = 整图）
         const pixelX = int(floor(screenCoordinate.x));
         const pixelY = int(floor(screenCoordinate.y));
         const depthInt = depth.depthRead.element(
-            uint(pixelY)
-                .mul(uint(this.m_uShadowMapSize.x))
-                .add(uint(pixelX))
+            uint(pixelY).mul(uint(this.m_uShadowMapSize.x)).add(uint(pixelX))
         );
         material.depthNode = bitcast(depthInt, "float");
         material.colorNode = Fn(() => {
@@ -2848,6 +2895,41 @@ export class NaniteRenderer implements NaniteRenderBackend {
             }
         }
         return out;
+    }
+
+    /**
+     * Every compute kernel owned by the active Nanite content (cut pipelines,
+     * software rasters, shadow variations). Used by the engine prewarm phase;
+     * deduplicated because rasters and pipelines share some kernels.
+     */
+    collectComputeNodes(): ComputeNode[] {
+        const nodes = new Set<ComputeNode>();
+        const add = (kernel: ComputeNode | undefined): void => {
+            if (kernel != null) {
+                nodes.add(kernel);
+            }
+        };
+        for (const pipeline of this.pipelines) {
+            for (const kernel of pipeline.computeNodes) {
+                add(kernel);
+            }
+        }
+        for (const raster of this.rasters) {
+            for (const kernel of raster.computeNodes) {
+                add(kernel);
+            }
+        }
+        for (const pipeline of this.shadowPipelines) {
+            for (const kernel of pipeline.computeNodes) {
+                add(kernel);
+            }
+        }
+        for (const raster of this.shadowRasters) {
+            for (const kernel of raster.computeNodes) {
+                add(kernel);
+            }
+        }
+        return [...nodes];
     }
 
     /** 实例在 asset 割池里的固定槽位（回收优先，总容量受分块数约束）。 */
@@ -2905,10 +2987,7 @@ export class NaniteRenderer implements NaniteRenderBackend {
         return this.m_vis;
     }
 
-    private getRaster(
-        pipeline: GpuCutPipeline,
-        asset: NaniteAsset
-    ): NaniteSoftwareRaster | null {
+    private getRaster(pipeline: GpuCutPipeline, asset: NaniteAsset): NaniteSoftwareRaster | null {
         const wpo = this.m_wpo.get(asset) ?? null;
         const existing = this.m_rasters.get(pipeline);
         if (existing) {
@@ -2964,14 +3043,9 @@ export class NaniteRenderer implements NaniteRenderBackend {
         const normals = resource.normals();
         const uvs = resource.uvs();
         const wind = resource.wind();
-        const positionAttr = new StorageBufferAttribute(
-            positions as unknown as number,
-            1
-        );
+        const positionAttr = new StorageBufferAttribute(positions as unknown as number, 1);
         const normalAttr = new StorageBufferAttribute(normals as unknown as number, 1);
-        const uvAttr = uvs
-            ? new StorageBufferAttribute(uvs as unknown as number, 1)
-            : null;
+        const uvAttr = uvs ? new StorageBufferAttribute(uvs as unknown as number, 1) : null;
         const windAttr = wind ? new StorageBufferAttribute(wind as unknown as number, 1) : null;
         const set: NaniteVertexStorage = {
             positions: storage(positionAttr, "float", positions.length),
@@ -3109,10 +3183,8 @@ export class NaniteRenderer implements NaniteRenderBackend {
         if (existing) {
             return existing;
         }
-        const materials = createNaniteMaterials(
-            asset.meta,
-            asset.textureLoader,
-            index => asset.textureUrl(index)
+        const materials = createNaniteMaterials(asset.meta, asset.textureLoader, index =>
+            asset.textureUrl(index)
         );
         this.m_materials.set(asset, materials);
         return materials;

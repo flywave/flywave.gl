@@ -155,6 +155,11 @@ export class NaniteHlodProxyFactory implements HlodProxyFactory {
         throwIfAborted(request);
         const mesh = await this.m_loader.load(request.assetUrl, { signal: request.signal });
         throwIfAborted(request);
+        // First-use construction ahead of the first visible frame (UE
+        // registers render state at mesh creation): queue the asset so the
+        // level-switch frame pays compile-only costs, not pipeline/buffer/
+        // material construction. One asset drains per rendered frame.
+        this.m_system?.()?.prewarm?.(mesh);
         return new NaniteHlodProxy(mesh, this.m_loader, this.m_system);
     }
 }
@@ -202,7 +207,9 @@ function parseInstancedPayload(value: unknown, request: HlodProxyLoadRequest): I
         throw new Error(`${context}: instancing payload must be a JSON object`);
     }
     if (value.version !== 1) {
-        throw new Error(`${context}: unsupported instancing payload version ${String(value.version)}`);
+        throw new Error(
+            `${context}: unsupported instancing payload version ${String(value.version)}`
+        );
     }
     if (!Array.isArray(value.assets) || value.assets.length === 0) {
         throw new Error(`${context}: instancing payload has no assets`);

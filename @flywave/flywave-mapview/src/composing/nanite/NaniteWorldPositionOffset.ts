@@ -27,13 +27,22 @@
  * 纯函数，且只能用 compute 里合法的节点（uniform / storage / 显式 level 的纹理采样；没有导数）。
  */
 
-import { abs, float, fract, length, max, normalize, pow, select, step, vec2, vec3, vec4 } from "three/tsl";
-import type { Node } from "three/tsl";
 import {
-    SPEEDTREE_WIND_TYPE,
-    branchWind,
-    leafWind
-} from "./NaniteSpeedTreeWind";
+    abs,
+    float,
+    fract,
+    length,
+    max,
+    normalize,
+    pow,
+    select,
+    step,
+    vec2,
+    vec3,
+    vec4
+} from "three/tsl";
+import type { Node } from "three/tsl";
+import { SPEEDTREE_WIND_TYPE, branchWind, leafWind } from "./NaniteSpeedTreeWind";
 
 /** WPO 钩子的顶点输入（UE FMaterialVertexParameters 里本仓提供的子集） */
 export interface NaniteWpoVertex {
@@ -191,9 +200,7 @@ export function compileWindSway(
             // 源注释："big numbers don't play nice with the trig functions"。UE 世界坐标是公里级所以
             // 要除；本仓 RTE 坐标是米~百米级，不除（同一公式、同一常数的适用区间修正——
             // 500 棵树挤在百米内，÷1024 后树间相位差 ≈0.05rad，全场同相 = 实机可见的"整体移动"）
-            const vOscX = trigApproximateScalar(
-                instanceTranslation.x.add(uniforms.phase)
-            ).toVar();
+            const vOscX = trigApproximateScalar(instanceTranslation.x.add(uniforms.phase)).toVar();
             const vOscY = trigApproximateScalar(
                 instanceTranslation.y.add(uniforms.phase.mul(0.8))
             ).toVar();
@@ -206,9 +213,11 @@ export function compileWindSway(
                 .mul(fAdjust)
                 .toVar();
             // vPos.xy += WindVector.xy · fMove（:377，Z_UP）
-            const displaced = original.add(
-                vec3(uniforms.dirStrength.x.mul(fMove), uniforms.dirStrength.y.mul(fMove), 0.0)
-            ).toVar();
+            const displaced = original
+                .add(
+                    vec3(uniforms.dirStrength.x.mul(fMove), uniforms.dirStrength.y.mul(fMove), 0.0)
+                )
+                .toVar();
             // bPreserveShape（:409-411）：拉回原半径；风强为零时位移严格为 0（保留 shape 的
             // normalize·length 在 f32 下有 ±1e-6 自恢复抖动，会让 tie 边界像素闪烁——关风 =
             // 逐位一致，A/B 对账依赖它）
@@ -247,10 +256,17 @@ export function windSwayMaxExtent(
     // vPos = 世界系去平移坐标：z 顶 = bounds.max[2]·scaleCap（0.25·h 在世界米系，不随缩放）
     const heightWorld = bounds.max[2] * scaleCap;
     const horizontal =
-        Math.max(Math.abs(bounds.max[0]), Math.abs(bounds.min[0]), Math.abs(bounds.max[1]), Math.abs(bounds.min[1])) *
-        scaleCap;
+        Math.max(
+            Math.abs(bounds.max[0]),
+            Math.abs(bounds.min[0]),
+            Math.abs(bounds.max[1]),
+            Math.abs(bounds.min[1])
+        ) * scaleCap;
     // fAdjust 单调随 vPos.z 增：顶点在包围盒顶时最大
-    const fAdjustMax = Math.pow(Math.max(heightWorld - 0.25 * fullSwayHeight, 0) / fullSwayHeight, w);
+    const fAdjustMax = Math.pow(
+        Math.max(heightWorld - 0.25 * fullSwayHeight, 0) / fullSwayHeight,
+        w
+    );
     // fOsc = vOsc.x + vOsc.y² ∈ [−1, 2]（两支 TrigApproximate 各 ∈ [−1,1]）
     const fMoveMax = (2 * sway + adherence * fullSwayHeight) * strengthCap * scaleCap;
     // preserve-shape（位移后拉回原半径 R）：offset = R·u′ − v，u′ = normalize(v + Δ)。
@@ -335,7 +351,9 @@ export interface NaniteSpeedTreeParams extends NaniteWindSwayParams {
 }
 
 /** UE 构造器默认的枝/叶旋钮（文档见 NaniteSpeedTreeParams） */
-export const SPEEDTREE_WIND_DEFAULTS: Required<Omit<NaniteSpeedTreeParams, keyof NaniteWindSwayParams | "scaleCap">> = {
+export const SPEEDTREE_WIND_DEFAULTS: Required<
+    Omit<NaniteSpeedTreeParams, keyof NaniteWindSwayParams | "scaleCap">
+> = {
     windType: SPEEDTREE_WIND_TYPE.BEST,
     branchDistance: 0,
     branchFrequency: 0,
@@ -400,7 +418,7 @@ export function compileSpeedTreeWind(
     };
 
     const definition: NaniteWpoDefinition = {
-        offset: (vertex) => {
+        offset: vertex => {
             const { positionWorld, instanceTranslation, instanceLinear, windA, windB } = vertex;
             if (!windA || !windB || !instanceLinear) {
                 throw new Error(
@@ -415,7 +433,9 @@ export function compileSpeedTreeWind(
             const leafScale = windB.y;
             // 锚点局部 → 实例系（= UE mul(Anchor, LocalToWorld)/TreeScale 的 R·s 部分）
             const anchorLocal = vec3(windA.z, windA.w, windB.x);
-            const anchorInstance = instanceLinear.mul(vec4(anchorLocal, 1.0)).xyz.sub(instanceTranslation);
+            const anchorInstance = instanceLinear
+                .mul(vec4(anchorLocal, 1.0))
+                .xyz.sub(instanceTranslation);
             const leaf = leafWind(
                 stData,
                 pos,
@@ -446,16 +466,18 @@ export function compileSpeedTreeWind(
             ).toVar();
             // 主振荡（:363-366）
             const vOscX = trigApproximateScalar(instanceTranslation.x.add(global.phase)).toVar();
-            const vOscY = trigApproximateScalar(instanceTranslation.y.add(global.phase.mul(0.8))).toVar();
+            const vOscY = trigApproximateScalar(
+                instanceTranslation.y.add(global.phase.mul(0.8))
+            ).toVar();
             const fOsc = vOscX.add(vOscY.mul(vOscY)).toVar();
             const fMove = global.sway
                 .mul(fOsc)
                 .add(global.adherence.div(global.heightFactor))
                 .mul(fAdjust)
                 .toVar();
-            const displaced = pos.add(
-                vec3(global.dirStrength.x.mul(fMove), global.dirStrength.y.mul(fMove), 0.0)
-            ).toVar();
+            const displaced = pos
+                .add(vec3(global.dirStrength.x.mul(fMove), global.dirStrength.y.mul(fMove), 0.0))
+                .toVar();
             // bPreserveShape（:409-411，fLength = 入口长度）：关风 = 逐位一致（windSway 同款门）
             const hasWind = step(length(global.dirStrength), 0.0).oneMinus();
             const finalPos = select(
@@ -484,10 +506,22 @@ export function speedTreeMaxExtent(
     // 叶层：ripple ≤ √3·距离；tumble 旋转把点移出 ≤ 2×叶半径（对任意轴角）——叶半径按
     // 树冠半径（包围盒水平半跨）保守取
     const crownRadius =
-        Math.max(Math.abs(bounds.max[0]), Math.abs(bounds.min[0]), Math.abs(bounds.max[1]), Math.abs(bounds.min[1])) *
-        scaleCap;
+        Math.max(
+            Math.abs(bounds.max[0]),
+            Math.abs(bounds.min[0]),
+            Math.abs(bounds.max[1]),
+            Math.abs(bounds.min[1])
+        ) * scaleCap;
     const rippleExtent = Math.sqrt(3) * p.leafRippleDistance;
-    const tumbleExtent = 2 * crownRadius * (Math.abs(p.leafTumbleFlip) + Math.abs(p.leafTumbleTwist) + Math.abs(p.leafTumbleAdherence) > 0 ? 1 : 0);
+    const tumbleExtent =
+        2 *
+        crownRadius *
+        (Math.abs(p.leafTumbleFlip) +
+            Math.abs(p.leafTumbleTwist) +
+            Math.abs(p.leafTumbleAdherence) >
+        0
+            ? 1
+            : 0);
     return [
         globalExtent[0] + branchExtent + Math.max(rippleExtent, tumbleExtent),
         globalExtent[1] + branchExtent + Math.max(rippleExtent, tumbleExtent),

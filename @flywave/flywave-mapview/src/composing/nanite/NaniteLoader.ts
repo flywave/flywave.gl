@@ -26,6 +26,17 @@ function isContainerUrl(url: string): boolean {
     return /\.nanite(?:[?#]|$)/i.test(url);
 }
 
+/** Resolves on the next animation frame (setTimeout fallback off the main page). */
+function yieldFrame(): Promise<void> {
+    return new Promise(resolve => {
+        if (typeof requestAnimationFrame === "function") {
+            requestAnimationFrame(() => resolve());
+        } else {
+            setTimeout(resolve, 16);
+        }
+    });
+}
+
 /** A Nanite resource ready for rendering: structural views + decoded pages. */
 export class NaniteAsset {
     readonly meta: NaniteResourceMeta;
@@ -95,6 +106,30 @@ export class NaniteAsset {
     streamingOrder: number[] | null = null;
 
     /**
+     * The page `loadNextPage()` would decode next, or -1. Lets the streaming
+     * scheduler budget compressed page bytes before committing to a decode.
+     */
+    peekNextPage(): number {
+        const totalPages = this.resource.totalPages;
+        // 流式优先序：镜像割产出的 wanted 页优先（demand-driven），退化取最低
+        // 未加载页（粗到细兜底）。
+        const order = this.streamingOrder;
+        if (order) {
+            for (const p of order) {
+                if (p >= 0 && p < totalPages && !this.resource.isPageLoaded(p)) {
+                    return p;
+                }
+            }
+        }
+        for (let p = 0; p < totalPages; p++) {
+            if (!this.resource.isPageLoaded(p)) {
+                return p;
+            }
+        }
+        return -1;
+    }
+
+    /**
      * Decodes the next vertex page (coarse to fine). Concurrent calls share the
      * same in-flight page.
      *
@@ -106,27 +141,8 @@ export class NaniteAsset {
         if (this.m_loading) {
             return this.m_loading;
         }
+        const pageIndex = this.peekNextPage();
         const totalPages = this.resource.totalPages;
-        // 流式优先序：镜像割产出的 wanted 页优先（demand-driven），退化取最低
-        // 未加载页（粗到细兜底）。
-        let pageIndex = -1;
-        const order = this.streamingOrder;
-        if (order) {
-            for (const p of order) {
-                if (p >= 0 && p < totalPages && !this.resource.isPageLoaded(p)) {
-                    pageIndex = p;
-                    break;
-                }
-            }
-        }
-        if (pageIndex === -1) {
-            for (let p = 0; p < totalPages; p++) {
-                if (!this.resource.isPageLoaded(p)) {
-                    pageIndex = p;
-                    break;
-                }
-            }
-        }
         if (pageIndex === -1 || pageIndex >= totalPages) {
             return Promise.resolve([]);
         }
@@ -158,6 +174,32 @@ export class NaniteLoader {
     private readonly m_loaded = new Map<string, { asset: NaniteAsset; refs: number }>();
     /** URL → in-flight load, so concurrent tiles share one container read. */
     private readonly m_pending = new Map<string, Promise<NaniteAsset>>();
+    /**
+     * Tail of the CPU-section gate: container parses run strictly one per
+     * frame. Concurrent HLOD proxy loads (level preload fires several at once)
+     * resolve their fetches in the same frame; without this gate their
+     * `NaniteResource` constructions — tens to hundreds of milliseconds of
+     * main-thread typed-array work each — land in one long frame.
+     */
+    private m_cpuTail: Promise<void> = Promise.resolve();
+
+    /**
+     * Runs `run` after every previously enqueued CPU section AND after a frame
+     * boundary, so at most one section executes per frame.
+     */
+    private enqueueCpu<T>(run: () => T): Promise<T> {
+        const result = this.m_cpuTail.then(async () => {
+            await yieldFrame();
+            return run();
+        });
+        // Keep the tail waiting only on completion (not the value), so one
+        // failing section cannot wedge the chain for later containers.
+        this.m_cpuTail = result.then(
+            () => undefined,
+            () => undefined
+        );
+        return result;
+    }
 
     /**
      * Loads a Nanite resource and returns a scene object sharing the decoded
@@ -198,10 +240,7 @@ export class NaniteLoader {
         }
     }
 
-    private async openAsset(
-        url: string,
-        options: { signal?: AbortSignal }
-    ): Promise<NaniteAsset> {
+    private async openAsset(url: string, options: { signal?: AbortSignal }): Promise<NaniteAsset> {
         if (!isContainerUrl(url)) {
             throw new Error(
                 `Nanite 松散文件格式（.nanite.json/.nanite.bin/pages/兄弟贴图）已停止支持：${url}；` +
@@ -210,14 +249,24 @@ export class NaniteLoader {
         }
         const container = await NaniteContainer.open(url, { signal: options.signal });
         const meta = container.meta;
-        const structureStartedAt =
-            typeof performance !== "undefined" ? performance.now() : 0;
+        const structureStartedAt = typeof performance !== "undefined" ? performance.now() : 0;
         const structure = await container.readStructure(options.signal);
         if (structureStartedAt !== 0) {
             nanitePerf.structureMs += performance.now() - structureStartedAt;
             nanitePerf.structureBytes += structure.byteLength;
         }
-        const resource = new NaniteResource(meta, structure);
+        // 表视图 + 竞技场分配是打开容器的主要主线程开销：入 CPU 闸门（每帧至多
+        // 一个容器），并单独计时（structureMs 只盖住 Range 取字节，不含解析）。
+        const resource = await this.enqueueCpu(() => {
+            const startedAt = typeof performance !== "undefined" ? performance.now() : 0;
+            try {
+                return new NaniteResource(meta, structure);
+            } finally {
+                if (startedAt !== 0) {
+                    nanitePerf.resourceMs += performance.now() - startedAt;
+                }
+            }
+        });
         const asset = new NaniteAsset(url, meta, resource, container);
         // Root page first: the coarse layer makes the asset drawable.
         await asset.loadNextPage();
