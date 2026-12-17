@@ -14,7 +14,14 @@ export abstract class AtmosphereLUTTexturesContext extends AtmosphereContextBase
     luminanceFromRadiance = uniform(new Matrix3());
 
     constructor(parameters: AtmosphereParameters, textureType: AnyFloatType) {
-        super(parameters);
+        // LUT compute kernels read the mutable physical parameters through
+        // their own uniform nodes (distinct name prefix). With the WGSL text
+        // independent of the parameter values, a slider edit only rebuilds the
+        // compute pipeline, not the shader program. `uniformGroup = null`:
+        // compute kernels use the default object group (the shared
+        // `renderGroup` buffer is a render-pass mechanism; a compute dispatch
+        // never refreshes it).
+        super(parameters, true, "atmosphereLut", null);
         this.textureType = textureType;
     }
 }

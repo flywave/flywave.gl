@@ -401,7 +401,10 @@ export class AtmosphereContext extends AtmosphereContextBase {
         parameters = new AtmosphereParameters(),
         lutNode = new AtmosphereLUTNode(parameters)
     ) {
-        super(parameters);
+        // Render context: the mutable physical parameters ride uniform nodes
+        // (theme `atmosphere.atmosphereParams`), so slider edits are uniform
+        // writes instead of a full node-graph rebuild + shader recompile.
+        super(parameters, true);
         this.lutNode = lutNode;
     }
 

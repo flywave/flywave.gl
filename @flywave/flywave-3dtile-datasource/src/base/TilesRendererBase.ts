@@ -299,7 +299,10 @@ export class TilesRendererBase {
         this.downloadQueue.priorityCallback = priorityCallback;
 
         this.parseQueue = new PriorityQueue<Tile>();
-        this.parseQueue.maxJobs = 1;
+        // Matches 3DTilesRendererJS 0.4.12+ (was 1). A single in-flight parse task per frame
+        // caps tile throughput at ~60 tiles/s, which stalls large tilesets behind serial external
+        // tileset expansion and content parsing.
+        this.parseQueue.maxJobs = 5;
         this.parseQueue.priorityCallback = priorityCallback;
 
         this.processNodeQueue = new PriorityQueue<Tile>();
@@ -887,9 +890,11 @@ export class TilesRendererBase {
             }
         }
 
-        // Determine base path
-        let basePath = url.replace(/\/[^/]*$/, "");
-        basePath = new URL(basePath, window.location.href).toString();
+        // Resolve the URL first and then strip the last path segment including its slash so the
+        // base path has no trailing slash (one is added when resolving content URIs against it).
+        // Matches 3DTilesRendererJS 0.5.5 (#1822): stripping before resolving breaks relative
+        // tileset URLs such as "tileset.json" or "/tileset.json".
+        const basePath = new URL(url, window.location.href).toString().replace(/\/[^/]*$/, "");
         this.preprocessNode(json.root as TileInternal, basePath, parent);
     }
 
@@ -1176,24 +1181,20 @@ export class TilesRendererBase {
  * Priority queue sort function for tile loading
  *
  * This function determines the priority of tiles for loading based on:
- * - Depth from rendered parent (shallower tiles first)
- * - Frustum visibility
  * - Usage status
- * - Error value
+ * - Error value (higher error first)
  * - Distance from camera
+ * - Depth from rendered parent (shallower tiles first)
+ *
+ * Matches 3DTilesRendererJS 0.4.13+ (`errorPriorityCallback`): depth-first ordering was replaced
+ * by error-first so high-error tiles near the camera are not blocked behind every shallow tile
+ * of the tileset (for example child content tiles behind distant parent tiles).
  * @param a First tile to compare
  * @param b Second tile to compare
  * @returns Comparison result (-1, 0, or 1)
  */
 function priorityCallback(a: Tile, b: Tile): number {
-    if (a.__depthFromRenderedParent !== b.__depthFromRenderedParent) {
-        // load shallower tiles first using "depth from rendered parent" to help
-        // even out depth disparities caused by non-content parent tiles
-        return a.__depthFromRenderedParent > b.__depthFromRenderedParent ? -1 : 1;
-    } else if (a.__inFrustum !== b.__inFrustum) {
-        // load tiles that are in the frustum at the current depth
-        return a.__inFrustum ? 1 : -1;
-    } else if (a.__used !== b.__used) {
+    if (a.__used !== b.__used) {
         // load tiles that have been used
         return a.__used ? 1 : -1;
     } else if (a.__error !== b.__error) {
@@ -1203,6 +1204,9 @@ function priorityCallback(a: Tile, b: Tile): number {
         // and finally visible tiles which have equal error (ex: if geometricError === 0)
         // should prioritize based on distance.
         return a.__distanceFromCamera > b.__distanceFromCamera ? -1 : 1;
+    } else if (a.__depthFromRenderedParent !== b.__depthFromRenderedParent) {
+        // when distance is equal (e.g. camera inside bounds), load shallower tiles first
+        return a.__depthFromRenderedParent > b.__depthFromRenderedParent ? -1 : 1;
     }
     return 0;
 }
@@ -1211,25 +1215,28 @@ function priorityCallback(a: Tile, b: Tile): number {
  * LRU cache sort function for tile unloading
  *
  * This function determines the priority of tiles for unloading based on:
- * - Depth from rendered parent (deeper tiles first)
- * - Loading state
  * - Last frame visited
+ * - Depth from rendered parent (deeper tiles first so parents are not disposed before children)
+ * - Loading state
  * - Content type
  * - Error value
+ *
+ * Matches 3DTilesRendererJS 0.4.13+: least-recently-visited takes priority so tiles around the
+ * current view are kept even when deep.
  * @param a First tile to compare
  * @param b Second tile to compare
  * @returns Comparison result (-1, 0, or 1)
  */
 function lruPriorityCallback(a: TileInternal, b: TileInternal): number {
-    if (a.__depthFromRenderedParent !== b.__depthFromRenderedParent) {
-        // dispose of deeper tiles first
+    if (a.__lastFrameVisited !== b.__lastFrameVisited) {
+        // dispose of least recent tiles first
+        return a.__lastFrameVisited > b.__lastFrameVisited ? -1 : 1;
+    } else if (a.__depthFromRenderedParent !== b.__depthFromRenderedParent) {
+        // dispose of deeper tiles first so parents are not disposed before children
         return a.__depthFromRenderedParent > b.__depthFromRenderedParent ? 1 : -1;
     } else if (a.__loadingState !== b.__loadingState) {
         // dispose of tiles that are earlier along in the loading process first
         return a.__loadingState > b.__loadingState ? -1 : 1;
-    } else if (a.__lastFrameVisited !== b.__lastFrameVisited) {
-        // dispose of least recent tiles first
-        return a.__lastFrameVisited > b.__lastFrameVisited ? -1 : 1;
     } else if (a.__hasUnrenderableContent !== b.__hasUnrenderableContent) {
         // dispose of external tile sets last
         return a.__hasUnrenderableContent ? -1 : 1;

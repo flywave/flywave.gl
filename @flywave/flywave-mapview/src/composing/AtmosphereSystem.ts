@@ -115,8 +115,9 @@ export class AtmosphereSystem {
     private m_envAOFactorNode?: unknown;
     private readonly m_celestialDirections: EarthCelestialDirections;
     private m_atmosphereContext?: AtmosphereContext;
-    /** Guards async LUT rebuilds against superseded parameter changes. */
-    private m_atmosphereRebuildGeneration = 0;
+    /** Serializes in-place LUT recomputes after live parameter edits. */
+    private m_lutRefreshRunning: boolean = false;
+    private m_lutRefreshPending: boolean = false;
     private m_skyNode?: SkyNode;
     private m_atmosphereLight?: AtmosphereLight;
     private m_csmShadowNode?: CascadedShadowMapsNode;
@@ -206,6 +207,11 @@ export class AtmosphereSystem {
         luminanceScale: 0
     };
 
+    // Earth-standard defaults the overrides scale. Kept unmutated so every
+    // apply (initial context creation and live slider edits) starts from the
+    // same baseline — a slider can move both up and down.
+    private readonly m_defaultAtmosphereParams = new AtmosphereParameters();
+
     private readonly m_rebuildScheduled: boolean = false;
     private m_toneMappingExposure: number = 3;
     private m_toneMappingMode?: ToneMappingMode;
@@ -238,14 +244,7 @@ export class AtmosphereSystem {
 
     private createAtmosphereContext(): AtmosphereContext {
         const baseParams = new AtmosphereParameters();
-        const o = this.m_atmosphereOverrides;
-
-        baseParams.rayleighScattering.multiplyScalar(o.rayleighScale);
-        baseParams.mieScattering.multiplyScalar(o.mieScale);
-        baseParams.mieExtinction.multiplyScalar(o.mieScale);
-        baseParams.groundAlbedo.setScalar(o.groundAlbedo);
-        baseParams.miePhaseFunctionG = o.miePhaseFunctionG;
-        if (o.luminanceScale > 0) baseParams.luminanceScale = o.luminanceScale;
+        this.applyAtmosphereOverrides(baseParams);
 
         const lutNode = new AtmosphereLUTNode(baseParams);
         const context = new AtmosphereContext(baseParams, lutNode);
@@ -273,64 +272,72 @@ export class AtmosphereSystem {
         return context;
     }
 
-    private rebuildAtmosphere(): void {
-        const previous = this.m_atmosphereContext;
-        if (!previous) return;
+    /**
+     * Writes the theme `atmosphereParams` overrides into `params`' mutable
+     * fields. `rayleighScale`/`mieScale`/`groundAlbedo`/`miePhaseFunctionG`
+     * also feed the LUT tables; `luminanceScale` is a pure output multiplier.
+     */
+    private applyAtmosphereOverrides(params: AtmosphereParameters): void {
+        const base = this.m_defaultAtmosphereParams;
+        const o = this.m_atmosphereOverrides;
+        params.rayleighScattering.copy(base.rayleighScattering).multiplyScalar(o.rayleighScale);
+        params.mieScattering.copy(base.mieScattering).multiplyScalar(o.mieScale);
+        params.mieExtinction.copy(base.mieExtinction).multiplyScalar(o.mieScale);
+        params.groundAlbedo.copy(base.groundAlbedo).setScalar(o.groundAlbedo);
+        params.miePhaseFunctionG = o.miePhaseFunctionG;
+        params.luminanceScale = o.luminanceScale > 0 ? o.luminanceScale : base.luminanceScale;
+    }
 
-        // Build the replacement without publishing it yet: the old graph keeps
-        // rendering the old (still alive) tables while the new LUTs are
-        // computed. Publishing first would let an on-demand frame sample
-        // uninitialized tables; since the map stops rendering afterwards, that
-        // black sky would persist until an unrelated frame triggered a redraw.
-        const next = this.createAtmosphereContext();
-        const generation = ++this.m_atmosphereRebuildGeneration;
-        const renderer = this.mapView.renderer as Renderer & {
-            contextNode?: { value: Record<string, unknown> };
-            _initialized?: boolean;
-        };
-        const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
+    /**
+     * Applies a live `atmosphereParams` edit without rebuilding the node
+     * graph: writes the mutable parameter uniforms in place (the render
+     * context's `parametersNode` fields are uniform nodes — see
+     * AtmosphereContextBase) and, when the edit touches a LUT input, recomputes
+     * the LUT tables over the same compute kernels. Every consuming shader
+     * keeps its compiled WGSL, so no pipeline is recompiled and the VRM graph
+     * is not rebuilt.
+     */
+    private applyAtmosphereParams(refreshLut: boolean): void {
+        const context = this.m_atmosphereContext;
+        if (context == null) return;
+        this.applyAtmosphereOverrides(context.parameters);
+        context.syncParameterUniforms();
+        if (refreshLut) {
+            this.requestLutRefresh();
+        }
+        this.mapView.update();
+    }
 
-        const finalize = (): void => {
-            if (generation !== this.m_atmosphereRebuildGeneration) {
-                // A newer parameter change superseded this rebuild.
-                next.dispose();
-                return;
-            }
-            this.m_atmosphereContext = next;
-            registerAtmosphereContext(next);
-            previous.dispose();
-
-            if (renderer?.contextNode?.value) {
-                renderer.contextNode.value[AtmosphereSystem.CONTEXT_KEY] = () =>
-                    this.m_atmosphereContext;
-            }
-            if (vrm) {
-                vrm.needsUpdate = true;
-                this.mapView.update();
-            }
-        };
-
-        if (vrm == null || renderer?._initialized === false) {
-            finalize();
+    /**
+     * Recomputes the LUT tables in place from the current parameters. Coalesces
+     * concurrent edits (a slider drag fires many changes): one refresh runs at
+     * a time and a pending request re-runs after it finishes. No-op before the
+     * bootstrap — `ensureLutComputed`'s compute reads the updated parameters.
+     */
+    private requestLutRefresh(): void {
+        if (!this.m_lutBootstrapDone) return;
+        const context = this.m_atmosphereContext;
+        const renderer = this.mapView.renderer as Renderer & { _initialized?: boolean };
+        if (context == null || renderer == null || renderer._initialized === false) return;
+        if (this.m_lutRefreshRunning) {
+            this.m_lutRefreshPending = true;
             return;
         }
-
-        try {
-            next.lutNode.initialize(renderer);
-        } catch (error) {
-            // eslint-disable-next-line no-console
-            console.error("AtmosphereSystem: failed to initialize the LUT textures", error);
-            finalize();
-            return;
-        }
-
-        void next.lutNode
+        this.m_lutRefreshRunning = true;
+        void context.lutNode
             .refreshTextures(renderer)
             .catch((error: unknown) => {
                 // eslint-disable-next-line no-console
-                console.error("AtmosphereSystem: failed to rebuild the LUT textures", error);
+                console.error("AtmosphereSystem: failed to refresh the LUT textures", error);
             })
-            .finally(finalize);
+            .finally(() => {
+                this.m_lutRefreshRunning = false;
+                if (this.m_lutRefreshPending) {
+                    this.m_lutRefreshPending = false;
+                    this.requestLutRefresh();
+                }
+                this.mapView.update();
+            });
     }
 
     private init2(): void {
@@ -472,12 +479,11 @@ export class AtmosphereSystem {
 
     /**
      * One-shot LUT bootstrap for the constructor-time context. The first
-     * context is created before the renderer exists, so `rebuildAtmosphere`'s
-     * initialize + refreshTextures sequence never ran for it: the tables stay
-     * empty and every fresh page load renders the atmosphere-dependent post
-     * chain black until an unrelated parameter change rebuilds the context.
-     * Called from `update()` — outside any frame render, the same context as
-     * `rebuildAtmosphere`'s `finalize`, where the compute is known to work.
+     * context is created before the renderer exists, so the initialize +
+     * refreshTextures sequence never ran for it: the tables stay empty and
+     * every fresh page load renders the atmosphere-dependent post chain black.
+     * Called from `update()` — outside any frame render, where the compute is
+     * known to work.
      */
     private ensureLutComputed(): void {
         if (this.m_lutBootstrapDone) return;
@@ -737,7 +743,8 @@ export class AtmosphereSystem {
             const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
             if (vrm != null) vrm.needsUpdate = true;
         }
-        let needsAtmosphereRebuild = false;
+        let needsAtmosphereParamApply = false;
+        let lutParamsChanged = false;
         const ap = options?.atmosphereParams;
         if (ap != null && typeof ap === "object") {
             if (
@@ -745,35 +752,39 @@ export class AtmosphereSystem {
                 ap.rayleighScale !== this.m_atmosphereOverrides.rayleighScale
             ) {
                 this.m_atmosphereOverrides.rayleighScale = ap.rayleighScale;
-                needsAtmosphereRebuild = true;
+                needsAtmosphereParamApply = true;
+                lutParamsChanged = true;
             }
             if (ap.mieScale != null && ap.mieScale !== this.m_atmosphereOverrides.mieScale) {
                 this.m_atmosphereOverrides.mieScale = ap.mieScale;
-                needsAtmosphereRebuild = true;
+                needsAtmosphereParamApply = true;
+                lutParamsChanged = true;
             }
             if (
                 ap.groundAlbedo != null &&
                 ap.groundAlbedo !== this.m_atmosphereOverrides.groundAlbedo
             ) {
                 this.m_atmosphereOverrides.groundAlbedo = ap.groundAlbedo;
-                needsAtmosphereRebuild = true;
+                needsAtmosphereParamApply = true;
+                lutParamsChanged = true;
             }
             if (
                 ap.miePhaseFunctionG != null &&
                 ap.miePhaseFunctionG !== this.m_atmosphereOverrides.miePhaseFunctionG
             ) {
                 this.m_atmosphereOverrides.miePhaseFunctionG = ap.miePhaseFunctionG;
-                needsAtmosphereRebuild = true;
+                needsAtmosphereParamApply = true;
+                lutParamsChanged = true;
             }
             if (
                 ap.luminanceScale != null &&
                 ap.luminanceScale !== this.m_atmosphereOverrides.luminanceScale
             ) {
                 this.m_atmosphereOverrides.luminanceScale = ap.luminanceScale;
-                needsAtmosphereRebuild = true;
+                needsAtmosphereParamApply = true;
             }
         }
-        if (needsAtmosphereRebuild) this.rebuildAtmosphere();
+        if (needsAtmosphereParamApply) this.applyAtmosphereParams(lutParamsChanged);
         this.applyAtmosphereEnabled();
     }
 

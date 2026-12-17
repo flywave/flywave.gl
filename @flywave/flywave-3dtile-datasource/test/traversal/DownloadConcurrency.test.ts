@@ -22,7 +22,7 @@ describe("3D Tiles download concurrency", () => {
 
         it("keeps the other queues at their dedicated caps", () => {
             const renderer = new TilesRendererBase(TILESET_URL);
-            expect(renderer.parseQueue.maxJobs).to.equal(1);
+            expect(renderer.parseQueue.maxJobs).to.equal(5);
             expect(renderer.processNodeQueue.maxJobs).to.equal(25);
         });
     });

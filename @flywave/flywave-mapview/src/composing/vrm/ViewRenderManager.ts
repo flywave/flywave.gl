@@ -96,7 +96,10 @@ import {
 } from "./effects/colorGrading";
 import { colorGradingLut, ColorGradingLutController } from "./effects/colorGradingLUT";
 import { localExposure, type LocalExposureNode } from "./effects/localExposure";
-import { DYNAMIC_RESOLUTION_DEFAULTS, DynamicResolutionHeuristic } from "./effects/fsr/DynamicResolution";
+import {
+    DYNAMIC_RESOLUTION_DEFAULTS,
+    DynamicResolutionHeuristic
+} from "./effects/fsr/DynamicResolution";
 import { fsrTemporalUpscale } from "./effects/fsr/FsrTemporalUpscaleNode";
 import {
     type IDecalUniforms,
@@ -778,9 +781,7 @@ export class ViewRenderManager implements IViewRenderManager {
      * at (1 = display resolution), for diagnostics. NaN while it is off.
      */
     get dynamicResolutionFraction(): number {
-        return this.fsrDynamicResolutionEnabled()
-            ? this.m_dynamicResolutionScale
-            : Number.NaN;
+        return this.fsrDynamicResolutionEnabled() ? this.m_dynamicResolutionScale : Number.NaN;
     }
 
     /**
@@ -1596,19 +1597,29 @@ export class ViewRenderManager implements IViewRenderManager {
         // in render(); the velocity MRT stays jitter-free because the velocity
         // uniforms are refreshed before the jitter lands (updateCameraVelocity
         // ordering).
+        // Height fog rides the temporal accumulator on the FSR path (inside the
+        // upscaler's pre-input RTT below): the later height-fog block must not
+        // add it a second time downstream of the upscaler.
+        let heightFogInsideUpscaler = false;
+
         if (fsrEnabled && !webglBackend) {
             const velocityNode = this.passNode.getTextureNode("velocity");
-            // Aerial perspective belongs INSIDE the temporal accumulation. UE
-            // applies it on opaque in the base pass
-            // (`r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque`), i.e.
-            // before the temporal upscaler. Downstream of FSR it reads a
-            // display pixel from the sub-display-resolution, jittered scene
-            // depth; at the horizon the depth jumps between "far surface" and
-            // "sky" across one pixel, the depth clip rejects the history
-            // there, and the haze flips every frame — the shimmering horizon.
-            // Evaluating it at the scene-pass resolution into an RTT that FSR
-            // consumes as its color input puts the haze in the accumulator.
+            // Aerial perspective and height fog belong INSIDE the temporal
+            // accumulation. UE applies the aerial LUT on opaque in the base
+            // pass (`r.SkyAtmosphere.AerialPerspectiveLUT.FastApplyOnOpaque`)
+            // and composites the exponential height fog into scene color
+            // before the post chain (`RenderFog`, DeferredShadingRenderer.cpp)
+            // — both ahead of the temporal upscaler. Downstream of FSR they
+            // read a display pixel from the sub-display-resolution, jittered
+            // scene depth; at grazing angles / silhouettes the depth jumps
+            // between "far surface" and "sky" across one pixel, the depth
+            // clip rejects the history there, and the haze flips every frame
+            // — the shimmering horizon. Evaluating both at the scene-pass
+            // resolution into the RTT that FSR consumes as its color input
+            // puts them in the accumulator.
             let fsrColorInput: any = outputNode;
+            let fsrInputSource: any = cloudsLeadAerial ? this.m_cloudNode! : outputNode;
+            let fsrNeedsInputRtt = false;
             if (aerialEnabled) {
                 let shadowLengthNode = null;
                 if (hasGodRays) {
@@ -1618,11 +1629,7 @@ export class ViewRenderManager implements IViewRenderManager {
                 // The cloud node leads the input chain (see above), so this
                 // frame's cloud shadow length (god rays) is ready when the
                 // pass samples it.
-                this.aerialNode = aerialPerspective(
-                    cloudsLeadAerial ? this.m_cloudNode! : outputNode,
-                    depthNode,
-                    shadowLengthNode
-                );
+                this.aerialNode = aerialPerspective(fsrInputSource, depthNode, shadowLengthNode);
                 this.aerialNode.setConfig(this.config.aerialPerspective);
                 // The cloud OVERLAY is not composited in this pass. The cloud
                 // node resolves it at display resolution, and inside the
@@ -1631,23 +1638,45 @@ export class ViewRenderManager implements IViewRenderManager {
                 // motion). It is composited after the upscaler, below, as on
                 // the graphs without an upscaler.
                 this.aerialNode.compositeCloudOverlay = false;
+                fsrInputSource = this.aerialNode;
+                fsrNeedsInputRtt = true;
+            }
+            // Height fog inside the temporal accumulator (see the comment
+            // above): the fog pass reads the scene-pass depth at the same
+            // resolution as the scene pass — the UE `RenderFog` placement.
+            // The cloud overlay composited after the upscaler stays unfogged
+            // on this path (it cannot ride the upscaler: its own motion is not
+            // in the camera-only velocity).
+            if (this.config.heightFog?.enabled) {
+                const fogShadows = this.config.heightFog.shadows !== false;
+                this.heightFogNode = heightFog(
+                    fsrInputSource,
+                    depthNode,
+                    webglBackend,
+                    fogShadows && hasCsmCascades ? this.csmShadowNode : null
+                );
+                fsrInputSource = this.heightFogNode;
+                heightFogInsideUpscaler = true;
+                fsrNeedsInputRtt = true;
+            }
+            if (fsrNeedsInputRtt) {
                 // `convertToTexture` is NOT usable here: the atmosphere node is
                 // a TSL proxy and answers `isTextureNode` truthy, so
                 // convertToTexture returns the node itself instead of wrapping
                 // it in an RTT (verified on device: the "RTT" had no
                 // renderTarget and kept a display-size value texture). `rtt()`
                 // always allocates one.
-                const aerialInput = rtt(this.aerialNode);
-                aerialInput.autoUpdate = false;
-                aerialInput.textureNeedsUpdate = true;
+                const preInput = rtt(fsrInputSource);
+                preInput.autoUpdate = false;
+                preInput.textureNeedsUpdate = true;
                 // Same scale as the scene pass: both derive the render target
-                // size as floor(drawingBufferSize * scale), so the haze pass
-                // shares the scene pass's pixel grid exactly.
+                // size as floor(drawingBufferSize * scale), so the pre-input
+                // pass shares the scene pass's pixel grid exactly.
                 // `updateDynamicResolution` keeps it in step with the
                 // heuristic's fraction.
-                aerialInput.setResolutionScale(this.m_scenePassScale);
-                this.m_aerialInputRtt = aerialInput;
-                fsrColorInput = aerialInput;
+                preInput.setResolutionScale(this.m_scenePassScale);
+                this.m_aerialInputRtt = preInput;
+                fsrColorInput = preInput;
             } else {
                 this.m_aerialInputRtt = undefined;
             }
@@ -1709,10 +1738,7 @@ export class ViewRenderManager implements IViewRenderManager {
                 this.m_cloudOverlayNode ??= texture(this.m_cloudNode!.overlayTexture);
                 this.m_cloudOverlayNode.value = this.m_cloudNode!.overlayTexture;
                 outputNode = vec4(
-                    overCloudOverlay(
-                        outputNode.rgb,
-                        this.m_cloudOverlayNode.sample(viewportUV)
-                    ),
+                    overCloudOverlay(outputNode.rgb, this.m_cloudOverlayNode.sample(viewportUV)),
                     outputNode.a
                 );
             }
@@ -1962,20 +1988,28 @@ export class ViewRenderManager implements IViewRenderManager {
 
         // Height fog sits after the far-field atmosphere (aerial perspective)
         // and before the camera artifacts (lens flare, bloom), so those see the
-        // fogged scene. Uniform-fed: toggling `enabled`/`shadows` is structural
-        // (the reconcilers force the rebuild); every visual parameter rides the
-        // atmosphere context uniforms. The shadow carve needs rendered cascade
-        // maps, so the CSM input only wires once `hasCsmCascades` (the same
-        // wait-and-rebuild the god-ray chain uses, extended below).
+        // fogged scene. On the FSR path it instead rides the upscaler's
+        // pre-input chain (`heightFogInsideUpscaler` above) — the temporal-
+        // accumulator placement UE's `RenderFog` has before AA. Uniform-fed:
+        // toggling `enabled`/`shadows` is structural (the reconcilers force the
+        // rebuild); every visual parameter rides the atmosphere context
+        // uniforms. The shadow carve needs rendered cascade maps, so the CSM
+        // input only wires once `hasCsmCascades` (the same wait-and-rebuild the
+        // god-ray chain uses, extended below).
         if (this.config.heightFog?.enabled) {
-            const fogShadows = this.config.heightFog.shadows !== false;
-            this.heightFogNode = heightFog(
-                outputNode,
-                depthNode,
-                webglBackend,
-                fogShadows && hasCsmCascades ? this.csmShadowNode : null
-            );
-            outputNode = this.heightFogNode;
+            // On the FSR path the fog node was already built inside the
+            // upscaler's pre-input chain (see `heightFogInsideUpscaler`
+            // above) — adding it here would fog the frame twice.
+            if (!heightFogInsideUpscaler) {
+                const fogShadows = this.config.heightFog.shadows !== false;
+                this.heightFogNode = heightFog(
+                    outputNode,
+                    depthNode,
+                    webglBackend,
+                    fogShadows && hasCsmCascades ? this.csmShadowNode : null
+                );
+                outputNode = this.heightFogNode;
+            }
         } else if (this.heightFogNode != null) {
             this.heightFogNode.dispose();
             this.heightFogNode = undefined;
