@@ -577,6 +577,9 @@ const intersectStructuredPlanes = Fn(
 /* -------------------------------------------------------------------------- */
 
 const SHADOW_MAX_ITERATIONS = 64; // Static upper bound for WGSL loop; dynamic break uses uniform
+// Largest finite half-float value. The shadow targets are rgba16float, so a
+// statistic beyond it would be stored as Inf.
+const SHADOW_HALF_FLOAT_MAX = 65504;
 
 export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number = 0) => {
     const sampleWeather = createSampleWeatherShadow(u);
@@ -721,11 +724,20 @@ export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number =
         const frontDepth = min(weightedDistanceSum.div(transmittanceSum.max(1e-7)), maxRayDistance);
         const meanExtinction = extinctionSum.div(sampleCount.max(1e-7));
 
+        // The targets are rgba16float: keep the statistics finite and
+        // representable. clamp() maps NaN to 0 (no cloud) and +/-Inf to the
+        // half-float maximum. An Inf that reaches the temporal history turns
+        // into NaN on the next resolve (vClip / maxUnit = Inf / Inf), which
+        // reads as a pitch-black receiver and spreads through the history.
+        const extinctionStats = vec3(meanExtinction, maxOpticalDepth, maxOpticalDepthTail)
+            .clamp(vec3(0), vec3(SHADOW_HALF_FLOAT_MAX))
+            .toConst();
+
         return vec4(
             noSamples.select(maxRayDistance, frontDepth),
-            noSamples.select(float(0), meanExtinction),
-            noSamples.select(float(0), maxOpticalDepth),
-            noSamples.select(float(0), maxOpticalDepthTail)
+            noSamples.select(float(0), extinctionStats.x),
+            noSamples.select(float(0), extinctionStats.y),
+            noSamples.select(float(0), extinctionStats.z)
         );
     });
 };

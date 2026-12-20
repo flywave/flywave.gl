@@ -522,6 +522,10 @@ export class AtmosphereLightNode extends AnalyticLightNode<AtmosphereLight> {
                 });
         });
 
-        return od.negate().exp();
+        // Contract above: exp(-opticalDepth) in [0, 1]. A non-finite optical
+        // depth would make the direct light non-finite and the receiver pitch
+        // black, so clamp the transmittance and treat NaN as unshadowed.
+        const transmittance = od.negate().exp().toConst();
+        return transmittance.notEqual(transmittance).select(float(1), transmittance.clamp(0, 1));
     }
 }

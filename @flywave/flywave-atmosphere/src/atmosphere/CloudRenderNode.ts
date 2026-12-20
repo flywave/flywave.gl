@@ -80,6 +80,7 @@ import { convertToTexture } from "../tsl/RenderTargetNode";
 import { stbn, stbnFrameUniform, stbnTexture } from "../tsl/STBNTextureNode";
 import { depthToViewZ } from "../tsl/transformations";
 import { getAtmosphereContext } from "./AtmosphereContext";
+import { HALF_FLOAT_MAX } from "./ShadowLengthNode/common";
 
 const SHADOW_CASCADE_COUNT = 3;
 const SHADOW_MAX_FAR = 100000;
@@ -1776,12 +1777,26 @@ export class CloudRenderNode extends TempNode {
                                 .and(prevUv.y.lessThanEqual(1));
 
                             If(inBounds, () => {
-                                const historyColor = texture(shadowHistoryTex, prevUv);
+                                const historyColor = texture(shadowHistoryTex, prevUv).toConst();
+                                // A non-finite history texel must not enter the clip box:
+                                // vClip / maxUnit evaluates Inf / Inf to NaN, and with 99%
+                                // history weight the NaN never leaves the buffer. The
+                                // bilinear history fetch then hands it to neighbouring texels
+                                // frame by frame, and receivers sampling it go pitch black.
+                                // Fall back to the current sample, which clears the texel.
+                                const historyFinite = historyColor
+                                    .abs()
+                                    .lessThan(vec4(HALF_FLOAT_MAX))
+                                    .all();
+                                const historySafe = historyFinite.select(
+                                    historyColor,
+                                    currentColor
+                                );
                                 const clipped = _varianceClippingResolve(
                                     shadowColorTex,
                                     coord,
                                     currentColor,
-                                    historyColor,
+                                    historySafe,
                                     _shadowVarianceGamma
                                 );
                                 result.assign(mix(clipped, currentColor, float(0.01)));
