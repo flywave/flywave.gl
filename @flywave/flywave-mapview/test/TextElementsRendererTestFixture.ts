@@ -72,7 +72,10 @@ const TILE_LEVEL = 5; // dummy tile level.
  * coordinates multiplied by WORLD_SCALE.
  * @returns Screen projector.
  */
-function createScreenProjector(): ScreenProjector {
+function createScreenProjector(): {
+    camera: THREE.OrthographicCamera;
+    screenProjector: ScreenProjector;
+} {
     const camera = new THREE.OrthographicCamera(
         -WORLD_SCALE,
         WORLD_SCALE,
@@ -86,7 +89,7 @@ function createScreenProjector(): ScreenProjector {
     camera.updateMatrixWorld();
     const screenProjector = new ScreenProjector(camera);
     screenProjector.update(camera, SCREEN_WIDTH, SCREEN_HEIGHT);
-    return screenProjector;
+    return { camera, screenProjector };
 }
 
 /**
@@ -101,10 +104,15 @@ export class TestFixture {
     private readonly m_addTextSpy: sinon.SinonSpy;
     private readonly m_addTextBufferObjSpy: sinon.SinonSpy;
     private readonly m_dataSource: FakeOmvDataSource = new FakeOmvDataSource({ name: "omv" });
+    private readonly m_camera: THREE.OrthographicCamera;
     private readonly m_screenProjector: ScreenProjector;
     private readonly m_theme: Theme = {};
     private readonly m_viewState: ViewState;
     private m_options: TextElementsRendererOptions = {};
+    private readonly m_deferFontCatalog: boolean;
+    private m_fontCatalogDeferred:
+        | { promise: Promise<FontCatalog>; resolve: (catalog: FontCatalog) => void }
+        | undefined;
     private m_screenCollisionTestStub: sinon.SinonStub | undefined;
     private m_textCanvasStub: TextCanvas | undefined;
     private m_textRenderer: TextElementsRenderer | undefined;
@@ -115,7 +123,8 @@ export class TestFixture {
     private m_allTiles: Tile[] = [];
     private readonly m_allTextElements: TextElement[][] = [];
 
-    constructor(readonly sandbox: sinon.SinonSandbox) {
+    constructor(readonly sandbox: sinon.SinonSandbox, deferFontCatalog: boolean = false) {
+        this.m_deferFontCatalog = deferFontCatalog;
         this.m_screenCollisions = new ScreenCollisions();
         this.m_screenCollisions.update(SCREEN_WIDTH, SCREEN_HEIGHT);
         this.m_viewState = createViewState(new THREE.Vector3(), sandbox);
@@ -124,7 +133,9 @@ export class TestFixture {
         this.m_addTextBufferObjSpy = sandbox.spy();
         this.m_poiRendererStub = stubPoiRenderer(this.sandbox, this.m_renderPoiSpy);
         this.m_elevationProviderStub = stubElevationProvider(this.sandbox);
-        this.m_screenProjector = createScreenProjector();
+        const projector = createScreenProjector();
+        this.m_camera = projector.camera;
+        this.m_screenProjector = projector.screenProjector;
     }
 
     /**
@@ -157,9 +168,20 @@ export class TestFixture {
             DEF_TEXT_WIDTH,
             DEF_TEXT_HEIGHT
         );
-        this.m_loadCatalogStub = this.sandbox
-            .stub(FontCatalog, "load")
-            .resolves(this.m_fontCatalog);
+        if (this.m_deferFontCatalog) {
+            let resolveCatalog!: (catalog: FontCatalog) => void;
+            const promise = new Promise<FontCatalog>(resolve => {
+                resolveCatalog = resolve;
+            });
+            this.m_fontCatalogDeferred = { promise, resolve: resolveCatalog };
+            this.m_loadCatalogStub = this.sandbox
+                .stub(FontCatalog, "load")
+                .callsFake(() => promise);
+        } else {
+            this.m_loadCatalogStub = this.sandbox
+                .stub(FontCatalog, "load")
+                .resolves(this.m_fontCatalog);
+        }
 
         this.m_textCanvasFactoryStub = stubTextCanvasFactory(this.sandbox, this.m_textCanvasStub);
         this.m_textRenderer = new TextElementsRenderer(
@@ -177,8 +199,10 @@ export class TestFixture {
         this.m_textRenderer.updateTextStyles(this.m_theme.textStyles);
         // The constructor kicked the default catalog load; waitLoaded() awaits
         // the real loader promise, which resolves through the stubbed
-        // FontCatalog.load above.
-        await this.m_textRenderer.waitLoaded();
+        // FontCatalog.load above. A deferred catalog is released explicitly by the test.
+        if (!this.m_deferFontCatalog) {
+            await this.m_textRenderer.waitLoaded();
+        }
     }
 
     /**
@@ -334,7 +358,7 @@ export class TestFixture {
                 .stub(this.m_screenCollisions, "intersectsDetails")
                 .returns(false) as unknown as sinon.SinonStub;
         }
-        if (this.textRenderer.loading) {
+        if (this.textRenderer.loading && !this.m_deferFontCatalog) {
             await this.textRenderer.waitLoaded();
         }
         this.m_viewState.renderedTilesChanged = false;
@@ -362,9 +386,67 @@ export class TestFixture {
         return this.m_loadCatalogStub!;
     }
 
+    get fontCatalogDeferred(): {
+        promise: Promise<FontCatalog>;
+        resolve: (catalog: FontCatalog) => void;
+    } {
+        assert(this.m_fontCatalogDeferred !== undefined);
+        return this.m_fontCatalogDeferred!;
+    }
+
     get fontCatalog(): FontCatalog {
         assert(this.m_fontCatalog !== undefined);
         return this.m_fontCatalog!;
+    }
+
+    get camera(): THREE.OrthographicCamera {
+        return this.m_camera;
+    }
+
+    get screenCollisions(): ScreenCollisions {
+        return this.m_screenCollisions;
+    }
+
+    get screenProjector(): ScreenProjector {
+        return this.m_screenProjector;
+    }
+
+    get viewState(): ViewState {
+        return this.m_viewState;
+    }
+
+    get textCanvasStub(): TextCanvas {
+        assert(this.m_textCanvasStub !== undefined);
+        return this.m_textCanvasStub!;
+    }
+
+    get addTextSpy(): sinon.SinonSpy {
+        return this.m_addTextSpy;
+    }
+
+    get addTextBufferObjSpy(): sinon.SinonSpy {
+        return this.m_addTextBufferObjSpy;
+    }
+
+    get poiRendererStub(): sinon.SinonStubbedInstance<PoiRenderer> {
+        return this.m_poiRendererStub;
+    }
+
+    /**
+     * Moves the camera in world space and refreshes the screen projector so that the next frame
+     * observes a different world-to-screen mapping.
+     */
+    moveCamera(deltaX: number = 1): void {
+        this.m_camera.position.x += deltaX;
+        this.m_camera.updateMatrixWorld();
+        this.m_screenProjector.update(this.m_camera, SCREEN_WIDTH, SCREEN_HEIGHT);
+    }
+
+    /**
+     * Changes the viewport size seen by the screen projector without replacing the camera.
+     */
+    setViewportSize(width: number, height: number = SCREEN_HEIGHT): void {
+        this.m_screenProjector.update(this.m_camera, width, height);
     }
 
     get textCanvasFactoryStub(): sinon.SinonStubbedInstance<TextCanvasFactory> {

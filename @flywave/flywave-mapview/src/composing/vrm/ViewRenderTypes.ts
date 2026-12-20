@@ -489,6 +489,13 @@ export interface IViewRenderManager {
      */
     buildPerPixelVelocityNode?(worldPos: unknown): unknown;
     /**
+     * Whether the scene pass currently carries the velocity MRT (FSR/TAA
+     * graph). Gate for the Nanite per-instance velocity (this manager is
+     * passed as the `NaniteVelocityProvider`). Optional: managers without a
+     * temporal consumer need not implement it.
+     */
+    readonly velocityMrtActive?: boolean;
+    /**
      * Counts a rendered frame for the dynamic resolution heuristic's GPU cost
      * probe. Called after every rendered frame; a no-op while the FSR
      * antialiasing or its dynamic resolution is off.

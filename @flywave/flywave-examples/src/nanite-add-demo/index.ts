@@ -147,8 +147,8 @@ async function main(): Promise<void> {
         lookAt: {
             target: { lat: ANCHOR.lat, lng: ANCHOR.lng, alt: 0 },
             distance: Number.parseFloat(params.get("dist") ?? "") || (ASSET_URLS.length > 1 ? 85 : 60),
-            tilt: 55,
-            heading: 135
+            tilt: Number.parseFloat(params.get("tilt") ?? "") || 55,
+            heading: Number.parseFloat(params.get("heading") ?? "") || 135
         }
     });
     logExampleInfo("nanite-add-demo", mapView);

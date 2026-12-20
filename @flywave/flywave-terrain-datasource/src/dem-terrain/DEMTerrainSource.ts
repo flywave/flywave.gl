@@ -1,10 +1,11 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
+import { normalizeTileMeshDetailLevel } from "@flywave/flywave-geometry";
+import { type GeoBox, type TileKey } from "@flywave/flywave-geoutils";
 import {
     type ElevationProvider as IElevationProvider,
     type ElevationRangeSource as IElevationRangeSource
 } from "@flywave/flywave-mapview";
-import { type GeoBox, type TileKey } from "@flywave/flywave-geoutils";
 import debounce, { type DebouncedFunc } from "lodash.debounce";
 
 import {
@@ -46,6 +47,19 @@ export type DemTerrainSourceOptions = Omit<
      * @default "mapbox"
      */
     encoding?: DEMEncoding;
+
+    /**
+     * Ground mesh density per tile, expressed as log2 of the core grid
+     * segment count: 3 = 9x9, 4 = 17x17, 5 = 33x33, 6 = 65x65,
+     * 7 = 129x129 vertices. Higher values follow the DEM texture more closely
+     * at the cost of more vertices per tile.
+     *
+     * Values are rounded and clamped to 3..7: 7 is the safe maximum before
+     * the skirt ring overflows the Uint16 index buffer.
+     *
+     * @default 6
+     */
+    tileMeshDetailLevel?: number;
 };
 
 /**
@@ -86,6 +100,9 @@ export class DEMTerrainSource extends TerrainSource<DemTileProvider> {
     /** Concrete range source reference, for cache invalidation on patch changes */
     private m_demElevationRangeSource?: ElevationRangeSource;
 
+    /** Effective ground-mesh detail level, normalized at construction time. */
+    private readonly m_tileMeshDetailLevel: number;
+
     /**
      * Replaced DEM resources awaiting disposal (ownership taken over at swap
      * time so live render states never sample a destroyed texture).
@@ -109,8 +126,13 @@ export class DEMTerrainSource extends TerrainSource<DemTileProvider> {
             dataProvider: new DemTileProvider(options),
             name: options.name || `dem_terrain_data_source`
         });
+        this.m_tileMeshDetailLevel = normalizeTileMeshDetailLevel(options.tileMeshDetailLevel);
         this.m_flushDemPatchRebake = debounce(() => this.flushDemPatchRebake(), 100);
         this.getDemPatchManager().addEventListener("change", this.handleDemPatchChange);
+    }
+
+    protected override getTileMeshDetailLevel(): number {
+        return this.m_tileMeshDetailLevel;
     }
 
     /**

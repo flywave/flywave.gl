@@ -1,7 +1,7 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 import { type Projection, GeoCoordinates } from "@flywave/flywave-geoutils";
-import { type MapView } from "@flywave/flywave-mapview";
+import { type MapView, MapViewUtils } from "@flywave/flywave-mapview";
 import { WindowEventHandler } from "@flywave/flywave-utils";
 import { type Event, EventDispatcher, Matrix4, Vector3, Vector4 } from "three/webgpu";
 
@@ -443,17 +443,16 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
      * user looks up from just above the ground).
      */
     private enforceMinCameraHeightAboveTerrain(): void {
-        const elevationProvider = this.mapView.elevationProvider;
-        if (elevationProvider === undefined) {
+        // Use ground elevation sampled at the terrain source's maximum detail:
+        // coarse progressive-loading fallback tiles can sit well above a
+        // legitimate low-altitude camera and would push it up permanently.
+        const terrainAltitude = MapViewUtils.getCameraGroundElevation(this.mapView);
+        if (terrainAltitude === undefined || !Number.isFinite(terrainAltitude)) {
             return;
         }
         const cameraPos = new Vector3();
         this.cameraTransform.getOrigin(cameraPos);
         const geoCoords = this.mapView.projection.unprojectPoint(cameraPos);
-        const terrainAltitude = elevationProvider.getHeight(geoCoords);
-        if (terrainAltitude === undefined || !Number.isFinite(terrainAltitude)) {
-            return;
-        }
         const clearance = geoCoords.altitude - terrainAltitude;
         if (!Number.isFinite(clearance)) {
             return;

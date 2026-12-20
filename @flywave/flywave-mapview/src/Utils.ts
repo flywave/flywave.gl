@@ -789,6 +789,30 @@ export namespace MapViewUtils {
     }
 
     /**
+     * Ground elevation at the camera position for camera clearance checks
+     * (altitude floor / burial recovery).
+     *
+     * Only elevation at the source's maximum detail level is trusted: while
+     * terrain loads progressively the elevation provider falls back to coarse
+     * ancestor tiles whose bilinear heights can be hundreds of meters off,
+     * which used to make a legitimate low-altitude camera look buried and get
+     * lifted permanently. Returns `undefined` when that detail has not loaded
+     * yet (or no elevation source is attached), leaving the constraints inert.
+     */
+    export function getCameraGroundElevation(mapView: MapView): number | undefined {
+        const elevationProvider = mapView.elevationProvider;
+        if (elevationProvider === undefined) {
+            return undefined;
+        }
+        const geoCoords = mapView.projection.unprojectPoint(mapView.camera.position);
+        if (elevationProvider.getDetailedHeight !== undefined) {
+            return elevationProvider.getDetailedHeight(geoCoords);
+        }
+        const elevation = elevationProvider.getHeight(geoCoords);
+        return elevation !== undefined && Number.isFinite(elevation) ? elevation : undefined;
+    }
+
+    /**
      * @internal
      * Computes the target using depth buffer information for more accurate results.
      * @param mapView - The MapView instance to access depth buffer.

@@ -51,6 +51,18 @@ export interface ElevationProvider {
     getTilingScheme(): TilingScheme | undefined;
 
     /**
+     * Ground elevation at a geo point sampled only from the source's maximum
+     * detail tiles (no coarse ancestor fallback), or `undefined` when that
+     * detail has not loaded yet.
+     *
+     * Camera clearance checks use this instead of {@link getHeight}: while
+     * terrain loads progressively the provider falls back to coarse ancestor
+     * tiles whose bilinear heights can be hundreds of meters off, which would
+     * make a legitimate low-altitude camera look buried and push it up.
+     */
+    getDetailedHeight?(geoPoint: GeoCoordinates): number | undefined;
+
+    /**
      * Clears the internal cache.
      */
     clearCache(): void;

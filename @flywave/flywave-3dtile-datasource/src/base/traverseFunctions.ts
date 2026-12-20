@@ -97,10 +97,10 @@ function recursivelyMarkUsed(
         markUsed(tile, renderer);
     }
 
-    const shouldTraverse = cacheOnly
-        ? !!tile.__unconditionallyRefine
-        : !tile.__hasRenderableContent;
-    if (shouldTraverse && areChildrenProcessed(tile)) {
+    // Matches 3DTilesRendererJS 0.5.x (`canUnconditionallyRefine`) and CesiumJS: only walk
+    // through tileset / implicit subtree / higher-error descendants. Conditional contentless
+    // containers that canTraverse already stopped at must not be resurrected down to content.
+    if (tile.__unconditionallyRefine && areChildrenProcessed(tile)) {
         const children = tile.children;
         for (let i = 0, l = children.length; i < l; i++) {
             recursivelyMarkUsed(children[i] as TileInternal, renderer, cacheOnly);
@@ -140,17 +140,14 @@ function markUsed(tile: ITile, renderer: TilesRendererBase): void {
 }
 
 function canTraverse(tile: TileInternal, renderer: TilesRendererBase): boolean {
-    // Tiles that only contain an external tileset or implicit subtree (and their descendants
-    // sharing the same geometric error) must keep refining even once the error target is met,
-    // otherwise the whole subtree would stop rendering.
-    // Tiles without any content are structural containers (e.g. a Cesium ion root that only
-    // points at an external tileset); they can never render anything themselves, so they must
-    // keep refining as well. Stopping there leaves the whole tileset blank.
+    // If we've met the error requirements then don't load further - if an external tileset or
+    // implicit subtree content is encountered, though, then continue to refine (matches
+    // CesiumJS canTraverse and 3DTilesRendererJS 0.5.x; contentless container tiles are not
+    // exempt: when their own error meets the target traversal stops and nothing is rendered).
     if (
         tile.__error !== undefined &&
         tile.__error <= renderer.errorTarget &&
-        !tile.__unconditionallyRefine &&
-        !!tile.__hasContent
+        !tile.__unconditionallyRefine
     ) {
         return false;
     }
@@ -295,13 +292,14 @@ export function markUsedSetLeaves(tile: TileInternal, renderer: TilesRendererBas
                 childrenWereVisible || !!c.__wasSetVisible || !!c.__childrenWereVisible;
 
             if (isUsedThisFrame(c, frameCount)) {
-                // Consider a child loaded when its own children are loaded, its content is
-                // ready, it is completely empty, or an external tileset failed to load.
+                // Matches 3DTilesRendererJS 0.5.x: a contentless conditional child is ready by
+                // definition (an out-of-frustum sibling kept for cache must not block its
+                // parent), unconditionally-refining external tilesets / implicit subtrees must
+                // have all descendants ready, and renderable content must be finished loading.
+                const childCanDisplay = !c.__unconditionallyRefine;
+                const childContentReady = !c.__hasContent || isDownloadFinished(c.__loadingState!);
                 const childLoaded =
-                    !!c.__allChildrenLoaded ||
-                    (!!c.__hasRenderableContent && isDownloadFinished(c.__loadingState!)) ||
-                    (!c.__hasContent && c.children.length === 0) ||
-                    (!!c.__hasUnrenderableContent && c.__loadingState === FAILED);
+                    !!c.__allChildrenLoaded || (childCanDisplay && childContentReady);
                 allChildrenLoaded = allChildrenLoaded && childLoaded;
             }
         }

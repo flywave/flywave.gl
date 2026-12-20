@@ -4818,14 +4818,6 @@ export class MapView extends EventDispatcher {
         }
         if (gpuTargetUsed) {
             final = true;
-            // The GPU fast-path skips the CPU branch's elevation lookup. Recover it here so
-            // the min-height constraint keeps recovering a genuinely buried camera
-            // (clearance < 0) instead of being skipped for as long as the fast path hits —
-            // with the depth slot active on every frame, a buried camera could never
-            // recover.
-            altitude = this.m_elevationProvider?.getHeight(
-                this.projection.unprojectPoint(this.camera.position)
-            );
         } else {
             // GPU miss (cold slot / sky / on-surface degeneracy — at global zoom the
             // center often faces the sky or the background sphere; pickId=0 clears the
@@ -4914,8 +4906,12 @@ export class MapView extends EventDispatcher {
             // gets rendered this frame.
             this.constrainCameraPositionToBounds();
         }
-        // Apply camera altitude constraints (floor / burial recovery / ceiling)
-        this.applyCameraAltitudeConstraints(altitude);
+        // Apply camera altitude constraints (floor / burial recovery / ceiling).
+        // Use ground elevation sampled at the terrain source's maximum detail:
+        // `altitude` above is a coarse terrain sample for ray-ground intersection,
+        // and coarse progressive-loading fallback tiles can sit well above a
+        // legitimate low-altitude camera (mistaken for "buried" and lifted up).
+        this.applyCameraAltitudeConstraints(MapViewUtils.getCameraGroundElevation(this));
 
         this.m_targetWorldPos.copy(target);
         this.m_targetGeoPos = this.projection.unprojectPoint(this.m_targetWorldPos);
@@ -5112,6 +5108,13 @@ export class MapView extends EventDispatcher {
             this.m_naniteSystem.attachBackend(new NaniteRenderer());
             // 主题（theme.nanite）可能在系统创建前就已加载：创建后立即落盘
             this.applyNaniteConfigToSystem();
+            // 阴影视图提供者自动接线（原先只有 nanite-test 台架有）：CSM 级联灯 → 合并
+            // 阴影视图剔除（UE 帧首一次建全部 FPackedView 的等价物）+ 静态帧跳过。
+            // 灯源从 AtmosphereSystem 现读：CSM 重建自动反映；shadowNode 非 CSM（如 VSM）
+            // 时为空 = 旧逐视图路径。
+            this.m_naniteSystem.setShadowViewsProvider(() =>
+                this.m_sceneEnvironment.atmosphere.csmShadowLights
+            );
         }
         // 隐藏的 Nanite 实例不参与渲染（three/UE `bVisible` 语义：自身或祖先
         // visible === false 的子树整体不绘制）。见 collectNaniteInstances。

@@ -3,7 +3,12 @@
 import { expect } from "chai";
 
 import { LOADED, UNLOADED } from "../../src/base/constants";
-import { markUsedSetLeaves, markUsedTiles, toggleTiles } from "../../src/base/traverseFunctions";
+import {
+    markUsedSetLeaves,
+    markUsedTiles,
+    markVisibleTiles,
+    toggleTiles
+} from "../../src/base/traverseFunctions";
 import { TILE_REFINEMENT } from "../../src/loader/types";
 
 interface MockTileOptions {
@@ -261,11 +266,13 @@ describe("traverseFunctions（帧状态更新）", function () {
 });
 
 describe("traverseFunctions（空容器瓦片）", function () {
-    it("无内容容器瓦片不因误差达标停止细化", function () {
+    it("无内容容器瓦片满足误差目标时停止细化（对齐 Cesium/上游）", function () {
         const contentTile = makeTile({ error: 0 });
         const root = makeTile({
             children: [contentTile],
             error: 0,
+            geometricError: 60,
+            refine: TILE_REFINEMENT.REPLACE,
             hasContent: false,
             hasRenderableContent: false
         });
@@ -274,6 +281,104 @@ describe("traverseFunctions（空容器瓦片）", function () {
         markUsedTiles(root, renderer);
 
         expect(root.__unconditionallyRefine).to.equal(false);
+        expect(contentTile.__used).to.equal(false);
+    });
+
+    it("无内容容器瓦片误差未达标时继续细化", function () {
+        const contentTile = makeTile({ error: 0 });
+        const root = makeTile({
+            children: [contentTile],
+            error: 100,
+            geometricError: 60,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false
+        });
+        const renderer = makeRenderer();
+
+        markUsedTiles(root, renderer);
+
         expect(contentTile.__used).to.equal(true);
+    });
+
+    it("REPLACE 父级递归标记不会穿过已停止细化（SSE 达标）的无内容子节点", function () {
+        // Mirrors the nested-tileset chain: REPLACE contentless parent at depth 2 -> contentless
+        // child at depth 3 (SSE <= target, traversal stops) -> b3dm content leaf at depth 11.
+        // The stopped container must not be walked back down to its content (matches 0.5.x
+        // canUnconditionallyRefine gating of recursivelyMarkUsed).
+        const b3dm = makeTile({
+            error: 1,
+            geometricError: 30,
+            refine: TILE_REFINEMENT.ADD
+        });
+        const stoppedContainer = makeTile({
+            children: [b3dm],
+            error: 50,
+            geometricError: 7680,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false
+        });
+        const parent = makeTile({
+            children: [stoppedContainer],
+            error: 200,
+            geometricError: 15360,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false
+        });
+        const renderer = makeRenderer({ errorTarget: 100 });
+
+        markUsedTiles(parent, renderer);
+
+        expect(stoppedContainer.__used).to.equal(true);
+        expect(b3dm.__used).to.equal(false);
+    });
+});
+
+describe("traverseFunctions（近距视锥外无内容兄弟节点）", function () {
+    it("REPLACE 父级的视锥外无内容兄弟节点不阻塞可见内容标记", function () {
+        // Close-range case: an out-of-frustum contentless sibling is marked used by the
+        // REPLACE parent's recursive marking; it has children but none are used. It must be
+        // treated as ready so the visible branch can still mark loaded content leaves visible.
+        const contentLeaf = makeTile({
+            error: 50,
+            geometricError: 30,
+            refine: TILE_REFINEMENT.ADD
+        });
+        const visibleBranch = makeTile({
+            children: [contentLeaf],
+            error: 150,
+            geometricError: 15360,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false
+        });
+        const offscreenChild = makeTile({
+            children: [makeTile({ error: 0, geometricError: 60, inView: false })],
+            error: 0,
+            geometricError: 15360,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false,
+            inView: false
+        });
+        const top = makeTile({
+            children: [visibleBranch, offscreenChild],
+            error: 200,
+            geometricError: 30720,
+            refine: TILE_REFINEMENT.REPLACE,
+            hasContent: false,
+            hasRenderableContent: false
+        });
+        const renderer = makeRenderer({ errorTarget: 100 });
+
+        markUsedTiles(top, renderer);
+        markUsedSetLeaves(top, renderer);
+        markVisibleTiles(top, renderer);
+
+        expect(top.__allChildrenLoaded).to.equal(true);
+        expect(contentLeaf.__active).to.equal(true);
+        expect(contentLeaf.__visible).to.equal(true);
     });
 });

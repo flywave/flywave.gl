@@ -62,6 +62,11 @@ mask、shading change、切断检测）+ RCAS 锐化，解析到全分辨率。
   在 dispatch 前显式渲染（图求值顺序不保证）。这样雾随场景色一起被时域累积，地平线轮廓的亚像素覆盖变化
   不再每帧直出。**不要用 `convertToTexture()`**：大气节点是 TSL proxy，`isTextureNode` 恒真，
   函数会原样返回节点、不建 RTT（表现为 `renderTarget` 空、纹理仍是显示尺寸、ratio 退化成 1）。
+- **高度雾 / 局部雾体同样在 FSR 之前（2026-12-18）**：`heightFog` 与 `localFogVolumes` 按 UE 的
+  `RenderFog` 顺序（fog → local volume）接进同一张 pre-input RTT，对场景 pass 深度按 pass 分辨率求值；
+  它们若留在 FSR 之后，会在显示分辨率下用 `scenePassLoad` 读低分辨率、逐帧 jitter 的深度，轮廓处
+  “表面↔天空”跳变使雾覆盖每帧翻转（高度雾曾修的正是这个地平线抖动）。FSR 路径上游已加进 pre-input
+  的节点，下游分支用 `heightFogInsideUpscaler` / `localFogVolumesInsideUpscaler` 跳过，避免叠两遍。
 - **云在这条路径上的走法（2026-12-13）**：云节点先于上面这张 aerial RTT 建立，并作为它的颜色输入
   （`attachCloudNode`，节点本身是 pass-through，只在 `updateBefore` 里渲染当帧的云目标）。three 在画一个
   pass 之前会先跑它输入链上的 `updateBefore`，所以云更新一定先于合成它的 pass——不把节点放进输入链时，

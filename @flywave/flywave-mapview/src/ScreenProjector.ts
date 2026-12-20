@@ -53,6 +53,14 @@ export class ScreenProjector {
     }
 
     /**
+     * Camera the screen is currently projected against (the camera passed to the last
+     * [[update]] call).
+     */
+    get camera(): THREE.Camera {
+        return this.m_camera;
+    }
+
+    /**
      * Apply current projectionViewMatrix of the camera to project the source vector into
      * screen coordinates.
      *

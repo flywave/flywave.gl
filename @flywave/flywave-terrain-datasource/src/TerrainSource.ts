@@ -58,6 +58,7 @@ const terrainCollisionObject = new Object3D();
 const viewProjectionMatrixScratch = new Matrix4();
 
 import {
+    DEFAULT_TILE_MESH_DETAIL_LEVEL,
     type TileGeometryBuilder,
     GeographicStandardTilingTileGeometryBuilder,
     WebMercatorTileGeometryBuilder
@@ -671,25 +672,42 @@ export abstract class TerrainSource<
 
     protected abstract getTerrainLevelRange(): [number, number] | undefined;
 
+    /**
+     * Effective ground-mesh detail level used by this source's tile geometry
+     * builder (log2 of the core grid segment count).
+     */
+    public get tileMeshDetailLevel(): number {
+        return this.getTileMeshDetailLevel();
+    }
+
+    /** Hook for sources that expose a configurable ground-mesh density. */
+    protected getTileMeshDetailLevel(): number {
+        return DEFAULT_TILE_MESH_DETAIL_LEVEL;
+    }
+
     public get tileBaseGeometryBuilder(): TileGeometryBuilder {
         if (
             !this.m_tileBaseGeometryBuilder ||
             this.m_tileBaseGeometryBuilder.sphereProjection !== this.projection
         ) {
+            const detailLevel = this.getTileMeshDetailLevel();
             if (this.projection.type === ProjectionType.Spherical) {
                 if (this.getTilingScheme() === webMercatorTerrainTilingScheme) {
                     this.m_tileBaseGeometryBuilder = new WebMercatorTileGeometryBuilder(
-                        this.projection as SphereProjection
+                        this.projection as SphereProjection,
+                        detailLevel
                     );
                 } else if (this.getTilingScheme() === geographicTerrainStandardTiling) {
                     this.m_tileBaseGeometryBuilder =
                         new GeographicStandardTilingTileGeometryBuilder(
-                            this.projection as SphereProjection
+                            this.projection as SphereProjection,
+                            detailLevel
                         );
                 }
             } else {
                 this.m_tileBaseGeometryBuilder = new WebMercatorTileGeometryBuilder(
-                    sphereProjection
+                    sphereProjection,
+                    detailLevel
                 );
             }
         }

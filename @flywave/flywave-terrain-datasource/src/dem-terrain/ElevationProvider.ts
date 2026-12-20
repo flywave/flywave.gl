@@ -181,6 +181,33 @@ class ElevationProvider implements InnerElevationProvider {
     }
 
     /**
+     * Ground elevation sampled only from tiles at the source's maximum detail
+     * level, or `undefined` when only coarser progressive-loading fallback
+     * tiles (or nothing) are loaded for the point.
+     *
+     * Camera clearance checks use this so coarse preview tiles — whose
+     * bilinear heights can be hundreds of meters off — cannot make a
+     * legitimate low-altitude camera look buried. The one-level slack covers
+     * sources whose tiles stop a level short of their declared max zoom.
+     */
+    getDetailedHeight(geoPoint: GeoCoordinates): number | undefined {
+        const maxZoom = this.dataSource?.dataProvider().getMaxZoom();
+        if (maxZoom === undefined || maxZoom <= 0) {
+            return undefined;
+        }
+        const { altitude, tileKey } = this.getHeightWithInTileKey(geoPoint, null, maxZoom);
+        if (altitude === null || altitude === undefined || tileKey === undefined) {
+            return undefined;
+        }
+        if (tileKey.level < maxZoom - 1) {
+            return undefined;
+        }
+        const manager = this.dataSource.getGroundModificationManager();
+        if (manager.getModifierCount() === 0) return altitude;
+        return manager.getModifiedElevation(altitude, geoPoint.longitude, geoPoint.latitude);
+    }
+
+    /**
      * Get elevation for a given geo point.
      *
      * @param geoPoint - Geographic position to query height for

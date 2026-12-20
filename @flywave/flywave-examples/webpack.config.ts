@@ -461,6 +461,20 @@ const additionalAssets: Array<{ from: string; to: string; toType?: "dir" | "file
         { from: path.join(__dirname, "codebrowser.html"), to: "codebrowser.html" }
     ];
 
+const benchmarkData = path.join(
+    process.env.HOME ?? "",
+    "data",
+    "植被",
+    "nanite-forest-benchmark"
+);
+if (fs.existsSync(benchmarkData)) {
+    additionalAssets.push({
+        from: benchmarkData,
+        to: "nanite-forest-benchmark",
+        toType: "dir"
+    });
+}
+
 // 更新flywaveConfig中的additionalAssets
 flywaveConfig.additionalAssets = additionalAssets;
 

@@ -58,22 +58,29 @@ export interface NaniteFrameState {
 }
 
 /**
- * 速度 MRT 的逐像素提供者（`ViewRenderManager` 结构上满足，见其
- * `buildPerPixelVelocityNode`）：把任意 RTE 世界点变成 NDC 速度
- * （current − previous，unjittered VP 对 + cameraDelta）。
+ * 速度 MRT 的提供者（`ViewRenderManager` 结构上满足）。
  *
  * 为什么需要它：Nanite 软光栅的 resolve 材质是全屏三角形，`positionNode` 是
  * 「相机射线上常数 NDC 深度 z0 平面上的点」。那是**着色**近似（fog/IBL 距离），
  * 拿去做速度会把平移项按平面深度放大——z0 被 `Math.max(0.02, …)` 钳到 25 m
  * （实测 near=0.5 的页面），108 m 树冠的平移项实测偏 4.1×、499 m 偏 19×。
- * resolve 早已为零延迟阴影算出了逐像素真实世界点（VisBuffer 深度/三角形插值），
- * 速度必须用同一个点。UE 同样逐像素从 SvPosition+Depth 重建
- * （NaniteVertexDeformation.ush:348、NaniteDepthExport.usf:185）。
+ *
+ * 现行机制（2026-12-18）：resolve/硬件段不再用世界点 + 相机项公式——那对移动模型
+ * 是瞎的（相机-only 速度把上一帧位置按 `p + ΔC` 重建，物体自身位移完全不在里面，
+ * 移动的车在 FSR 下拖鬼影）。改用实例表里的 UVP 对：`PrevUVP × 局部顶点` 与
+ * `UVP × 局部顶点` 的 NDC 差（UE NaniteDepthExport.usf:185 的 Current/Prev UVP 形状）。
+ * provider 因此只需要回答「场景 pass 现在是否带 velocity MRT」。
  */
 export interface NaniteVelocityProvider {
     /**
-     * 可选：未实现时 resolve 保持旧行为（不注入材质级 velocity 覆盖）。
-     * 返回 null = 当前没有时域消费者 ⇒ 调用方不装覆盖（否则无 MRT 的 pass 会丢颜色输出）。
+     * 可选：true = 场景 pass 当前带 velocity MRT（FSR/TAA 图）。resolve/硬件段据此
+     * 挂逐实例 velocity 覆盖；false/缺省 = 不注入（无 velocity MRT 的 pass 上，材质级
+     * velocity 条目会顶掉整个颜色输出）。
+     */
+    readonly velocityMrtActive?: boolean;
+    /**
+     * 可选：相机-only 的世界点速度（旧 resolve 公式；渲染路径已改走 UVP 对重建，
+     * 不再调用，保留作公共面）。
      */
     buildPerPixelVelocityNode?(worldPos: any): any;
 }
@@ -679,7 +686,7 @@ export class NaniteSystem {
             // tens of MB of f32 arena writes and GPU partial uploads; decode
             // at most ~pageBytesBudgetPerFrame (compressed) per frame.
             const page = asset.peekNextPage();
-            const size = page >= 0 ? (asset.meta.pages[page]?.bytes ?? 0) : 0;
+            const size = page >= 0 ? asset.meta.pages[page]?.bytes ?? 0 : 0;
             if (bytes > 0 && bytes + size > this.m_pageBytesBudgetPerFrame) {
                 break;
             }

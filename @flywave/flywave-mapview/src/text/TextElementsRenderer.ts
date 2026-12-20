@@ -1,11 +1,14 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
 import {
+    type Env,
     type FontCatalogConfig,
+    type GeometryKindSet,
     type LineMarkerTechnique,
+    type MapEnv,
     type TextStyleDefinition
 } from "@flywave/flywave-datasource-protocol";
-import { type TileKey, type Vector3Like } from "@flywave/flywave-geoutils";
+import { type Projection, type TileKey, type Vector3Like } from "@flywave/flywave-geoutils";
 import { type RendererCapabilities } from "@flywave/flywave-materials";
 import {
     type AdditionParameters,
@@ -30,6 +33,7 @@ import * as THREE from "three/webgpu";
 
 import { type DataSource } from "../DataSource";
 import { debugContext } from "../DebugContext";
+import { type ElevationProvider } from "../ElevationProvider";
 import { overlayTextElement } from "../geometry/overlayOnElevation";
 import { type MapViewImageCache } from "../image/MapViewImageCache";
 import { PickObjectType } from "../PickHandler";
@@ -150,6 +154,152 @@ const tmpBufferAdditionParams: TextBufferAdditionParameters = {};
 const cache = {
     vector2: [new THREE.Vector2()]
 };
+
+/**
+ * Snapshot of every view-dependent input of the placement pass. Two identical snapshots mean
+ * that a repeated placement sees the same world-to-screen mapping and the same view parameters.
+ * The matrices, hidden-kinds set and env entries are reused on every capture, so comparing a
+ * snapshot allocates no new matrices, sets or maps.
+ */
+class PlacementView {
+    readonly cameraMatrixWorldInverse = new THREE.Matrix4();
+    readonly projectionMatrix = new THREE.Matrix4();
+    private readonly m_hiddenKinds = new Set<unknown>();
+    private m_hasHiddenKinds = false;
+    /**
+     * Content of the view's MapEnv, excluding the reserved per-frame values. `$zoom` and
+     * `$pixelToMeters` are functions of the view (already keyed above), and styles driven by
+     * `$frameNumber` are deliberately not animated on static frames. User dynamic properties,
+     * however, are read by placement (worldOffset, icon offsets, POI preparation) and must force
+     * a new placement exactly as they did before reuse was introduced.
+     */
+    private readonly m_envEntries = new Map<string, unknown>();
+    width: number = 0;
+    height: number = 0;
+    zoomLevel: number = 0;
+    lookAtDistance: number = 0;
+    maxVisibilityDist: number = 0;
+    cameraIsMoving: boolean = false;
+    worldCenterX: number = 0;
+    worldCenterY: number = 0;
+    worldCenterZ: number = 0;
+    lookAtX: number = 0;
+    lookAtY: number = 0;
+    lookAtZ: number = 0;
+    env: Env | undefined;
+    projection: Projection | undefined;
+    elevationProvider: ElevationProvider | undefined;
+
+    private static envEntries(env: Env | undefined): Record<string, unknown> | undefined {
+        if (env === undefined) {
+            return undefined;
+        }
+        const entries = (env as MapEnv).entries;
+        return typeof entries === "object" && entries !== null ? entries : undefined;
+    }
+
+    capture(screenProjector: ScreenProjector, viewState: ViewState): void {
+        this.cameraMatrixWorldInverse.copy(screenProjector.camera.matrixWorldInverse);
+        this.projectionMatrix.copy(screenProjector.camera.projectionMatrix);
+        this.width = screenProjector.width;
+        this.height = screenProjector.height;
+        this.zoomLevel = viewState.zoomLevel;
+        this.lookAtDistance = viewState.lookAtDistance;
+        this.maxVisibilityDist = viewState.maxVisibilityDist;
+        this.cameraIsMoving = viewState.cameraIsMoving;
+        this.worldCenterX = viewState.worldCenter.x;
+        this.worldCenterY = viewState.worldCenter.y;
+        this.worldCenterZ = viewState.worldCenter.z;
+        this.lookAtX = viewState.lookAtVector.x;
+        this.lookAtY = viewState.lookAtVector.y;
+        this.lookAtZ = viewState.lookAtVector.z;
+        this.env = viewState.env;
+        this.projection = viewState.projection;
+        this.elevationProvider = viewState.elevationProvider;
+
+        // The view state may mutate its set in place, so keep our own copy of its content.
+        const hiddenKinds = viewState.hiddenGeometryKinds;
+        this.m_hasHiddenKinds = hiddenKinds !== undefined;
+        this.m_hiddenKinds.clear();
+        if (hiddenKinds !== undefined) {
+            for (const kind of hiddenKinds) {
+                this.m_hiddenKinds.add(kind);
+            }
+        }
+
+        this.m_envEntries.clear();
+        const entries = PlacementView.envEntries(this.env);
+        if (entries !== undefined) {
+            for (const name in entries) {
+                if (
+                    name !== "$frameNumber" &&
+                    Object.prototype.hasOwnProperty.call(entries, name)
+                ) {
+                    this.m_envEntries.set(name, entries[name]);
+                }
+            }
+        }
+    }
+
+    matches(screenProjector: ScreenProjector, viewState: ViewState): boolean {
+        return (
+            this.cameraMatrixWorldInverse.equals(screenProjector.camera.matrixWorldInverse) &&
+            this.projectionMatrix.equals(screenProjector.camera.projectionMatrix) &&
+            this.width === screenProjector.width &&
+            this.height === screenProjector.height &&
+            this.zoomLevel === viewState.zoomLevel &&
+            this.lookAtDistance === viewState.lookAtDistance &&
+            this.maxVisibilityDist === viewState.maxVisibilityDist &&
+            this.cameraIsMoving === viewState.cameraIsMoving &&
+            this.worldCenterX === viewState.worldCenter.x &&
+            this.worldCenterY === viewState.worldCenter.y &&
+            this.worldCenterZ === viewState.worldCenter.z &&
+            this.lookAtX === viewState.lookAtVector.x &&
+            this.lookAtY === viewState.lookAtVector.y &&
+            this.lookAtZ === viewState.lookAtVector.z &&
+            this.env === viewState.env &&
+            this.hasSameEnvEntries(viewState.env) &&
+            this.projection === viewState.projection &&
+            this.elevationProvider === viewState.elevationProvider &&
+            this.hasSameHiddenKinds(viewState.hiddenGeometryKinds)
+        );
+    }
+
+    private hasSameEnvEntries(env: Env | undefined): boolean {
+        const entries = PlacementView.envEntries(env);
+        if (entries === undefined) {
+            return this.m_envEntries.size === 0;
+        }
+        let count = 0;
+        for (const name in entries) {
+            if (name === "$frameNumber" || !Object.prototype.hasOwnProperty.call(entries, name)) {
+                continue;
+            }
+            if (this.m_envEntries.get(name) !== entries[name]) {
+                return false;
+            }
+            ++count;
+        }
+        return count === this.m_envEntries.size;
+    }
+
+    private hasSameHiddenKinds(hiddenKinds: GeometryKindSet | undefined): boolean {
+        if (
+            this.m_hasHiddenKinds !== (hiddenKinds !== undefined) ||
+            this.m_hiddenKinds.size !== (hiddenKinds?.size ?? 0)
+        ) {
+            return false;
+        }
+        if (hiddenKinds !== undefined) {
+            for (const kind of hiddenKinds) {
+                if (!this.m_hiddenKinds.has(kind)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+}
 
 class TileTextElements {
     constructor(readonly tile: Tile, readonly group: TextElementGroup) {}
@@ -286,10 +436,11 @@ function shouldRenderPointText(
     }
 
     const poiTextMaxDistance = getMaxViewDistance(viewState, options.maxDistanceRatioForPoiLabels!);
+    const viewDistance = labelState.viewDistance;
     const visibleAtDistance =
         label.ignoreDistance === true ||
-        labelState.viewDistance === undefined ||
-        (labelState.viewDistance < poiTextMaxDistance && labelState.viewDistance > 0);
+        viewDistance === undefined ||
+        (viewDistance < poiTextMaxDistance && viewDistance > 0);
     if (!visibleAtDistance) {
         return false;
     }
@@ -370,6 +521,11 @@ export class TextElementsRenderer {
      * indicates if the TextElementsRenderer is still updating, includes fading, elevations etc
      */
     private m_isUpdatePending: boolean = false;
+
+    private readonly m_placedView = new PlacementView();
+    private m_placedViewValid = false;
+    private m_stablePasses = 0;
+    private m_poiBatchesDirty: boolean = true;
 
     /**
      * Create the `TextElementsRenderer` which selects which labels should be placed on screen as
@@ -477,6 +633,7 @@ export class TextElementsRenderer {
                 textCanvas.fontCatalog.showReplacementGlyphs = value;
             }
         });
+        this.invalidatePlacementReuse();
     }
 
     restoreRenderers(renderer: Renderer) {
@@ -488,6 +645,7 @@ export class TextElementsRenderer {
             this.m_imageCaches
         );
         //TODO: restore TextCanvasRenderers
+        this.invalidatePlacementReuse();
     }
 
     /**
@@ -536,6 +694,7 @@ export class TextElementsRenderer {
             this.m_textCanvases.clear();
         }
         this.m_textStyleCache.updateTextCanvases(this.m_textCanvases);
+        this.invalidatePlacementReuse();
     }
 
     async updateTextStyles(
@@ -558,7 +717,10 @@ export class TextElementsRenderer {
         this.updateGlyphDebugMesh();
 
         let previousLayer: PoiLayer | undefined;
-        this.m_poiRenderer.update();
+        if (this.m_poiBatchesDirty) {
+            this.m_poiRenderer.update();
+            this.m_poiBatchesDirty = false;
+        }
         for (const poiLayer of this.m_poiRenderer.layers) {
             for (const [, textCanvas] of this.m_textCanvases) {
                 textCanvas?.render(this.m_camera, previousLayer?.id, poiLayer.id, undefined, false);
@@ -616,6 +778,9 @@ export class TextElementsRenderer {
         const textElementsAvailable =
             this.hasOverlayText() || tileTextElementsChanged || hasTextElements(dataSourceTileList);
 
+        // Fades and async loads (glyphs, elevation, icons) raise this flag while they are still in
+        // progress. Keep it for the reuse decision below before clearing it for this frame.
+        const wasUpdatePending = this.m_isUpdatePending;
         this.m_isUpdatePending = false;
 
         if (
@@ -643,6 +808,40 @@ export class TextElementsRenderer {
             this.m_viewState.zoomLevel
         );
 
+        // Nothing the placement depends on changed since the previous pass, and two consecutive
+        // complete passes saw the same view: keep the last output (collision tree, text
+        // geometry, POI batches) on screen instead of placing every label again.
+        //
+        // Every condition guards a distinct input of the placement pass:
+        // - updateTextElements: the state cache was invalidated (invalidateCache, rendered tiles
+        //   changed or tile text changed), so the cached states no longer match the tiles.
+        // - anyTextGroupEvicted: a group was dropped from the cache, freeing screen space in
+        //   which new labels can now be placed.
+        // - m_forceNewLabelsPass: an async glyph, elevation or icon-image load finished and
+        //   explicitly requested a new-label pass.
+        // - wasUpdatePending: the previous frame was still fading or waiting for async
+        //   resources; skipping now would freeze the fade-in/fade-out animation.
+        // - overlay text: it is re-placed from mutable user objects every frame, so its output
+        //   cannot be reused.
+        // - m_stablePasses > 0: at least two consecutive complete passes saw the same view, so
+        //   the current output is a fixed point of the placement.
+        // - hasPlacedViewChanged: camera matrices, viewport, world center and look-at vector,
+        //   zoom, distances, movement state, environment (excluding $frameNumber), elevation
+        //   provider, projection or hidden kinds changed; labels must be placed again.
+        //
+        // Any new input to the placement pass must be added to PlacementView.
+        if (
+            !updateTextElements &&
+            !anyTextGroupEvicted &&
+            !this.m_forceNewLabelsPass &&
+            !wasUpdatePending &&
+            !this.hasOverlayText() &&
+            this.m_stablePasses > 0 &&
+            !this.hasPlacedViewChanged()
+        ) {
+            return;
+        }
+
         // TODO: this seems extremly suboptimal.. review if an update is possible
         this.reset();
         if (this.m_addNewLabels) {
@@ -657,8 +856,14 @@ export class TextElementsRenderer {
         // after all groups in the new level were updated.
         const placeNewTextElements =
             (updateTextElements || anyTextGroupEvicted) && this.m_addNewLabels;
-        this.placeTextElements(time, placeNewTextElements);
+        const placementComplete = this.placeTextElements(time, placeNewTextElements);
         this.placeOverlayTextElements();
+
+        const sameView = this.m_placedViewValid && !this.hasPlacedViewChanged();
+        this.capturePlacedView();
+        // A pass counts as stable only if it ran to the end and saw the same view as the
+        // pass before, so the reused output is a fixed point of the placement.
+        this.m_stablePasses = placementComplete && sameView ? this.m_stablePasses + 1 : 0;
     }
 
     /**
@@ -683,6 +888,7 @@ export class TextElementsRenderer {
      */
     clearOverlayText(): void {
         this.m_overlayTextElements = [];
+        this.invalidatePlacementReuse();
     }
 
     /**
@@ -772,6 +978,7 @@ export class TextElementsRenderer {
      */
     clearRenderStates() {
         this.m_textElementStateCache.clear();
+        this.invalidatePlacementReuse();
     }
 
     /**
@@ -805,6 +1012,26 @@ export class TextElementsRenderer {
     }
 
     /**
+     * Drop the snapshot of the last placement so no following frame can reuse its output.
+     */
+    private invalidatePlacementReuse(): void {
+        this.m_placedViewValid = false;
+        this.m_stablePasses = 0;
+    }
+
+    private hasPlacedViewChanged(): boolean {
+        return (
+            !this.m_placedViewValid ||
+            !this.m_placedView.matches(this.m_screenProjector, this.m_viewState)
+        );
+    }
+
+    private capturePlacedView(): void {
+        this.m_placedView.capture(this.m_screenProjector, this.m_viewState);
+        this.m_placedViewValid = true;
+    }
+
+    /**
      * Reset internal state at the beginning of a frame.
      */
     private reset() {
@@ -814,6 +1041,7 @@ export class TextElementsRenderer {
             textCanvas?.clear();
         }
         this.m_poiRenderer.reset();
+        this.m_poiBatchesDirty = true;
     }
 
     /**
@@ -901,7 +1129,8 @@ export class TextElementsRenderer {
                 }
                 continue;
             }
-            if (textElementState.viewDistance === undefined || textElementState.viewDistance < 0) {
+            const viewDistance = textElementState.viewDistance;
+            if (viewDistance === undefined || viewDistance < 0) {
                 if (placementStats) {
                     ++placementStats.tooFar;
                 }
@@ -1157,6 +1386,10 @@ export class TextElementsRenderer {
                     ? newLoadPromise
                     : Promise.all([this.m_loadPromise, newLoadPromise]);
             await newLoadPromise;
+            // The catalog callback replaced the reserved placeholder with a loaded canvas, or
+            // the error callback dropped it. Whatever earlier passes drew was produced without
+            // it, so the next frame must place again instead of reusing that output.
+            this.invalidatePlacementReuse();
             return;
         }
     }
@@ -1462,7 +1695,7 @@ export class TextElementsRenderer {
         }
     }
 
-    private placeTextElements(time: number, placeNewTextElements: boolean) {
+    private placeTextElements(time: number, placeNewTextElements: boolean): boolean {
         const renderParams: RenderParams = {
             numRenderedTextElements: 0,
             fadeAnimationRunning: false,
@@ -1478,7 +1711,7 @@ export class TextElementsRenderer {
 
         if (this.m_textElementStateCache.size === 0) {
             logger.debug("Text element cache empty.");
-            return;
+            return true;
         }
 
         const placeNew = this.m_forceNewLabelsPass || placeNewTextElements;
@@ -1493,6 +1726,7 @@ export class TextElementsRenderer {
         const groupStates = this.m_textElementStateCache.sortedGroupStates;
         let currentPriority: number = groupStates[0].priority;
         let currentPriorityBegin: number = 0;
+        let placementComplete = true;
 
         for (let i = 0; i < groupStates.length; ++i) {
             const textElementGroupState = groupStates[i];
@@ -1506,6 +1740,7 @@ export class TextElementsRenderer {
                 // labels of this priority.
                 this.placeNewTextElements(currentPriorityBegin, i, renderParams);
                 if (isPlacementTimeExceeded(placeStartTime)) {
+                    placementComplete = false;
                     break;
                 }
                 currentPriority = newPriority;
@@ -1523,6 +1758,7 @@ export class TextElementsRenderer {
             }
 
             if (isPlacementTimeExceeded(placeStartTime)) {
+                placementComplete = false;
                 break;
             }
         }
@@ -1540,6 +1776,7 @@ export class TextElementsRenderer {
         if (renderParams.fadeAnimationRunning) {
             this.m_isUpdatePending = true;
         }
+        return placementComplete;
     }
 
     private placeNewTextElements(

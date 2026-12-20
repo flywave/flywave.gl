@@ -277,6 +277,17 @@ base pass.”——UE 后面有 base pass 用 `PrevLocalToWorld` 覆盖。flywav
 
 ## 构建链（`flywave-nanite-tools`）
 
+- **无 NORMAL 的 GLB 必须按面法线展开，不能用平滑法线**（2026-12-18 修）。glTF 允许省略
+  `NORMAL`；three 的 GLTFLoader 此时 `flatShading=true`（`GLTFLoader.js:3581/3640`），逐三角形
+  面法线着色。构建器 `glb_reader.cpp` 曾对缺法线图元调 `ComputeSmoothNormals` 生成平滑角点
+  法线 → 同一份无 NORMAL 的 GLB，Nanite 侧与 GLB 侧明暗不同（平滑侧出现高亮带/斜向渐变，
+  面法线侧均匀）。UE 的 Nanite builder 从不算法线：只消费上游 `Verts.TangentZ`
+  （`NaniteBuilder.cpp:200`），所以这条兜底是本工具链独有、须与消费端 three 对齐。修法 =
+  `glb_reader.cpp` 的 `ExpandFlatNormals`：无 NORMAL 时按三角形展开顶点、逐面赋几何法线
+  （positions/uvs/winds/indices/顶点数同步），保留 `RotateYUpToZUp`；`ComputeSmoothNormals`
+  及其 `pos_key.h` include 一并删除。有 NORMAL 的资产走原路径，新旧构建逐字节一致。
+  验收：8 顶点立方体（无 NORMAL）构建后 36 顶点、每 3 顶点同面法线，与手工面法线版渲染
+  逐像素一致；把法线换成 three 式对称平滑值仍错 → 锁定为着色模型差异而非法线数值。
 - `parseGlb` 的法线用余因子矩阵变换：`n'_i = Σ_j C[i][j] n_j`，余因子下标转置 = 法线
   被逆旋转。只有节点带旋转的资产中招（卡车 Ry 90°：位置正转、法线反转，竖直面法线
   全反，软/硬两条路径都暗）。判据：逐三角形 `dot(Σ顶点法线, 几何法线)` 的符号分布，
@@ -703,6 +714,36 @@ UE 每个阴影视图建自己的 `FPackedView`（`MaxPixelsPerEdge × 2^r.Shado
   全部回读（three 的 `getArrayBufferAsync` 调用时同步提交拷贝），否则读到不同级联的拼接。
 - **开销**：每级联各自完整跑一遍（单视图管线）；UE 是一个图集的全部视图合在一次多视图剔除里
   （`FMultiViewDim`）。无界面粗测：每帧中位 18ms → 30（软件）/37（硬件）。
+- **静态帧阴影跳过已删除（2026-12-18）**：曾有一套 UE 没有的跨帧复用——签名（灯/投影/实例/管线）
+  一致时跳过本帧全部阴影 compute，只重画缓存的深度写出三角（snap mesh）。症状：默认无影、
+  移动相机才出现、每次刷新影子都不同、移动时跳变。根因 = 跨帧阴影内容缓存 + 索引口径混用
+  （完整帧旧路径 `slot-1`、合并路径 `v`、skip 帧 `v`；`shadowSlotOf` 按 Map 插入顺序分配 slot，
+  与 CSM 级联的 v 不保证一致）+ 签名提交绑在末视图的加载竞态；skip 帧只在 `record.rastered`
+  时点亮 snap mesh，否则 three 每帧清空阴影图后该级联无影。UE 每帧完整重算阴影、只跨帧保留
+  `PrevAtlasHZB`（仅剔除效率），无此机制。修法 = **整体移除 skip**（`shadowSkipSignature`/
+  `renderShadowViewSkipped`/`pipelineUid` 及 5 个状态字段全部删除），每帧走完整阴影路径。
+  验收：两次连续刷新逐像素一致（mean diff 0.43，>30 差异像素 0，剩引擎抖色底噪），默认帧影子稳定。
+  同轮修复独立 bug：`m_shadowSnapMeshes` 稀疏数组，4 处循环只判 `!== null` 未判 `undefined`，
+  抛 `Cannot set properties of undefined (setting 'visible')`（renderShadowViewSlice）；已统一补
+  `!== undefined`。
+- **场站资产实测（2026-12-17，`nanite-yard-repro` 台架，2K 静止稳态）**：地形+complex+gate
+  （66 材质/源 40 万三角形）开 CSM 后整帧 p90 135ms（约每 6 帧一个尖峰 = 级联切片轮流买单），
+  `shadows=0` 后 p90 **17ms**；GLB 同场景同光照 p90 23.8ms 完全健康。**err 1/2.5/3px、
+  `shadowLodBias` 1/3/5、实例 `castShadow=false` 全部救不回来**（nocast 使 renderer.compute
+  16.6→5 次/帧但帧时间不降——固定机器成本仍在：每级联 prepare/HZB/两遍遮挡脚手架）。
+  0.0.11 npm 快照无 `runNaniteComputeBatch`（每 compute 一次完整 encoder+submit），比 HEAD
+  更糟。台架钩子 `window.__yardRepro`；探针坑（getHeight 0 兜底埋地、RTE 盒不可判摆位、
+  实例同步 wrap 拿不到异步 GPU 成本）见记忆 nanite-yard-shadow-cost。
+- **主视图软光栅掠射角成本定案（2026-12-17 终验追加，同台架）**：用户钉定贴地 77° 机位（dist≈260m）
+  关阴影，稳态 nanite p50≈64ms(~15fps) vs GLB≈27ms(~38fps)@2K；**GPU 真实计算仅 ~7ms/帧**
+  （xctrace：Compute 0.48 + Fragment 6.4 + Vertex 0.33），GPU 不忙、无 longtask。真机制 =
+  每帧 ~36 次 `renderer.render` 逐 pass 串行，4 个全屏 quad 后处理 pass（ViewRenderManager 主链/
+  SMAA/RenderTargetNode/PassNode）在 nanite 态每 pass 7.4–8.5ms（GLB 4.5–5.3），渲染相 JS 总量
+  32.5ms vs 20ms；rAF gap **严格 vsync 量子化**（66.7=4×16.67 vs 33.3=2×16.67），渲染相跨过整数
+  门槛后整档滑落。err/`hardwareRasterEdgePx`/拉远（成本对距离完全不敏感——屏幕空间误差设计使然）
+  全无效。**判读铁律：nanite 帧墙钟要按 vsync 档位读，不能线性内插**；排查顺序 = xctrace 逐
+  encoder（GPU 真算）→ 帧分相计时（renderer.render/compute JS 墙钟 + rAF gap）→ 重调用堆栈聚合。
+  探针 `/private/var/tmp/hlodwork/yard-*.mjs`。
 - **阴影视图两遍遮挡**（`renderShadowView` 内一气完成）：主遍（读本槽上一帧终态金字塔）→ 主遍光栅 →
   帧中 HZB（同址原地建）→ `dispatchPost` + `dispatchPostBinning` → 后遍光栅 + 后遍硬件段
   （`ensureShadowPostSegments`）→ 帧末 `dispatchHzb` 用最终深度（主遍 + 后遍）原地重建 = 下一帧的
@@ -1253,3 +1294,148 @@ UE 判定链（`NaniteCullingCommon.ush:594-661` + `NaniteHZBCull.ush`），`Gpu
 - **HZB mip 0 没按 UE 向上取到 2 的幂**：UE 是 `RoundUpToPowerOfTwo(ViewRect.Width())`
   （SceneTextureReductions.cpp:132-139），本仓逐级 ceil 减半——预先存在的布局偏差，刻意不动
   （改了会动遮挡结果）。
+
+## resolve 材质标签（2026-12-17：28 个全屏 pass 的丢弃判定降到 1 次 storage load）
+
+- **问题**：resolve = 每材质一个全屏三角形 pass（complex 28 材质 → 28 pass）。旧
+  `discardCheck` 在每个像素上重跑「可见簇记录 → `decodeTriangle` → `triangleMaterial`
+  8-run 展开查表」（≈15-20 次 storage 读）。裸台架实测 @720p 单 complex GPU 帧 9.9ms：
+  28 个 resolve pass ≈4.5-5ms（0.167ms/pass，随 pass 数线性）、软光栅 compute
+  ≈1.85-2.6ms、硬件段 ~0.3ms；同机位 GLB 参照 2.5-3.2ms。
+- **修法**：`NaniteVisibilityBuffer` 增加单缓冲 `tagAttribute`（u32/像素，无 parity 半区），
+  编码 `((pipelineId + 1) << 12) | (material + 1)`（0 = 未覆盖）。光栅载荷遍的深度胜出者
+  随 payload 一起写 tag（`emitRasterTriangle` 的 payload 分支，tag 由 `buildRasterKernel`
+  按 `group`= 材质号经 `resolveTagOf` 生成）；`flipAndClear` 的清屏内核顺手整张清 0。
+  resolve 材质在 `depthNode`（WGSL 片元入口第一个输出，Fn 内）先做 tag 比较
+  `Discard(tag != expected)`，之后才读可见性缓冲深度/解码/着色；colorNode 的
+  `discardCheck` 复用同一 `tagVar` 兜底，tag 路径不再把 `triangleMaterial` 展开进着色器。
+- **效果**：单 pass 0.167→0.037ms（@720p 同机位 28 pass 总价 ≈4.7→≈1.0ms，GPU 帧
+  9.9→6.1ms）；画面等价（台架截图像素 diff 均值 0.36/max 15，客户页 WGSL 确认
+  `if (tag != 4097u) discard;` 在片元入口）。客户页（1365×1074 关阴影，7 GLB + complex
+  nanite）旧 vendor p50 19.4ms≈52fps → 新 vendor p50 16.6/p90 17.9ms≈60fps（nanite 关
+  16.7ms）。
+- **边界**：融合路径（atomic-vec2u-min-max）原子写没有逐像素胜负判定点，
+  `tagWrite/tagRead = null`，resolve 回退旧的材质查表丢弃链（该设备行为不变；本机 Metal
+  无该特性，走两遍回退路径）。载荷遍 payload 与 tag 是两次独立 atomicStore，深度位完全
+  相同的平局像素理论上可能跨三角形配对（旧路径本身对平局也无确定性）；截图对比未见异常。
+- **验收提示**：ruoyi-ui Vite 的 `vite/plugins/vendorAssets.ts` 开发中间件把去品牌化后的
+  vendor 模块缓存在进程内 `textCache`，替换 `fastengine/vendor/flywave-gl/dist` 后必须重启
+  该 dev server 才会加载新产物；页面/标签页刷新无效。
+- **二次手术（同日）——空组派发 + 空材质 resolve 跳过**：
+  - `GpuCutPipeline.m_binGeneration`（`dispatchBinning`/`dispatchPostBinning` 递增）+
+    `NaniteSoftwareRaster.updateGroupMasks`：分箱代数连续两帧不变（割缓存命中）时用
+    `renderer.getArrayBufferAsync` 异步回读 `binMetaAttr` / `binMetaPostAttr`
+    （`[ClusterOffset, SWCount, HWCount]`）生成主/后遍组掩码；代数变化立即视为掩码失效
+    （保守全量派发），回读在途时代数又变则丢弃重试。派发时跳过 SWCount=0 的组内核
+    （空组 0-workgroup 间接派发仍要切管线/绑组：complex 30 组×2 遍 + 后遍 60 个空派发实测
+    ≈1.8ms GPU），后遍全空时整批 `dispatchPost` 直接返回。
+  - `applyResolveMask()`（`NaniteRenderer.update` 点亮 resolve 网格后调用）：按掩码隐藏
+    主/后遍 SWCount 全 0 的材质 resolve 网格（complex 28→6 个可见；被隐藏材质不可能有可见性
+    缓冲像素，硬件路由段直接绘制不经 resolve）。运动帧掩码失效保持全可见。
+  - 效果（@720p 裸台架单 complex）：GPU 帧 6.1→**3.1ms**（p90 2.7；同机位 GLB 3.2ms /
+    p90 2.5ms → GPU 持平）；compute 批量 CPU 0.22→0.13ms、后遍批整批省掉；客户页
+    1365×1074 关阴影 ON/OFF rAF p50 均 16.7ms（外层 CPU 5.39 vs 4.40ms、scene self
+    3.78 vs 3.00ms、draw +6、GPU p90 17.5-18 vs 17.6ms）。
+- **三次手术（同日）——相机运动掉帧（掩码失效回退）**：
+  - 现象：连续移动相机时 `binGeneration` 每帧递增，CPU 组/材质掩码失效 → 28 个 resolve 全屏
+    pass + 121 个 compute 派发全部恢复 + 割管线每帧重跑：客户页 rAF p50 17.7 / p80 19.5 /
+    p90 21.4 / p99 42.1ms（均 54fps），静止 16.6ms。
+  - `NaniteSoftwareRaster` 合并光栅内核：普通组（OPAQUE 双面非 MASK、非 BLEND）逐组内核
+    代码同构，仅组号不同（binMeta 偏移 / resolve tag）。`m_plainKernelEnabled` 时主/后遍
+    各只保留一个合并内核（`buildRasterKernel(pass, post, merged=true)`）：帧头 1 线程前缀
+    内核把普通组 SWCount 写进排他前缀表与合并间接派发参数（主/后遍各一套，经
+    `createIndirectStorageAttribute` 声明用途），合并内核按 workgroup id 二分前缀表得到组号
+    与组内条目号；resolveTag 运行时按组号计算。BLEND 组不再建内核；MASK/单面组保留逐组内核；
+    CPU 掩码只再用于这些例外组与静态 resolve 隐藏。
+  - resolve GPU 早退：resolve 材质 `vertexNode` 读取 `binMeta/binMetaPost` 的 SWCount，主+后遍
+    全 0 时把全屏三角形塌缩成零面积退化三角形（`select(active, vec4(ndc,1), vec4(0,0,0,1))`），
+    光栅阶段直接丢弃、无 fragment；计数是本帧分箱刚写的 GPU 常驻数据 → 零 CPU 回读延迟，
+    相机运动中同样有效，无需陈旧掩码。
+  - 效果（客户页 1365×1074 关阴影）：移动中 rAF **p50 16.7 / p80 17.3 / p90 18.1 / p99 25.4ms
+    （60fps 均值）**，静止 16.6/p90 17.1；移动 CPU compute 0.67→0.32ms/帧（dispatch 数
+    121→≈6），GPU p50 19.7→17.4ms；裸台架 raster diag 计数逐位相同、截图 3D 区 diff 均值 0.36。
+- **运行时新增 nanite 的首帧编译与预热上下文（2026-12-18，客户系统 + 2K 台架核对）**：
+  - 运行时加一个 complex.nanite 首帧实际编译 88 份独立克隆材质（28 resolve + 主/后遍硬件段各
+    30），首帧 `manager.render` ≈860ms（`updateNaniteInstances` 另有 107–128ms 长任务）。现有预热
+    盖不住：boot 预热首帧后不重启、`NaniteRenderer.prewarm` 只走 HLOD、增量预热在首帧之后。
+  - 裸 `renderer.compileAsync(scene, camera)` 以画布上下文（context id 0）建渲染对象：与真实
+    scene pass 的 RenderTarget/MRT 缓存键不一致（编不到真管线）；速度 MRT 开启（`aa=fsr`/`taa`）
+    时，resolve 材质的材质级 `mrt({velocity})` 在非 MRT 目标上整个取代输出（three r187
+    `NodeMaterial.setup`：有 renderer MRT 才 `mrt.merge`），片元零颜色输出 → 每个 resolve 材质一条
+    `Async render pipeline creation failed`（2K 台架 64 条；`smaa`/`none` 为 0；标签里的数字是
+    `material.id`）。画面不受影响（真实 MRT 上下文管线正常）。正确入口 = `PassNode.compileAsync`；
+    原型把首帧 860→193ms，但 async 编译墙钟 1.5–3.4s（`NodeBuilder.buildAsync` 逐 stage 等
+    rAF），未合入；副本在 `/tmp/nanite-prewarm-experiment/`。
+  - 稳态现状（三次手术后 vendor，客户页关阴影）：nanite 开/关 外层 CPU 5.39 vs 4.40ms、GPU 持平
+    → 每帧净成本 ≈1ms CPU；减材质的稳态收益上限即此量级，大头收益在首帧编译。
+  - 成本测量口径坑：被遮挡的 IAB 标签页 rAF=0（截图只能唤出一段冷帧）、`renderSync()` 帧不含
+    瓦片/锚点对象（整帧 3 个渲染对象、nanite 0 draw），都不能当稳态口径；须页面可见且
+    `compileStatus.phase === 'done'` 之后量。
+- **四次手术（2026-12-18）——resolve 共享图（编译墙）**：
+  - 机制（三段源码 + 页面实测钉死）：three r187 `Node.customCacheKey()` 返回节点实例
+    id（Node.js:741）并经 `NodeMaterial.customProgramCacheKey()`（:428）递归进材质缓存键
+    （RenderObject.js:807 逐属性走查 + 图 hash）。resolve 旧版逐材质新建整张图 → 64 份
+    材质互异键 × 26 渲染上下文 = **1664 个 builder 状态 / 128 份唯一 WGSL**，每份各跑
+    一次 3~4 万字符 WGSL 生成（首帧 +860ms 主体）。**常数→uniform 无效**（键里有
+    id，跟值无关）；共享绑定从首成员克隆（NodeBuilderState.createBindings）→ 强行改键
+    而数值不走材质通道会绑错材质。
+  - 改法（`buildResolveMeshes` 类共享重构）：材质按特征签名（alphaMode/map 有无/
+    normalMap+format/doubleSided/金属度等四槽位贴图有无）分**特征类**，每类只建一份
+    节点图，成员槽位共享同批实例；逐材质数据全走 `materialReference` 属性通道——tag
+    （`naniteResolveTag`，组号从 tag 低 12 位解出，避免 0 值属性把组 0 拆类）、texel
+    尺寸（`naniteTexelSize[槽位名]`，raster() 每帧按贴图加载刷新）、alphaCutoff、opacity
+    （屏幕门）。贴图通道：`materialReference(prop,"texture",stub)` 借 stub 过
+    `setNodeType` 的引用判空（此时内部即 TextureNode，可 `.level(mip)` 显式采样），随后
+    `material=null` 还原按渲染对象取值（updateType=OBJECT，updateForRender 每渲染对象
+    用其材质刷新——GLB 66 材质共享 10 份 WGSL 即此通道）。再钉
+    `customProgramCacheKey = () => 类签名`：没有它，属性走查的数值 0/非 0 归并
+    （metalness=0 vs 1 等）仍把同类成员拆成异键、对同一份 WGSL 各自重跑生成。
+  - velocity MRT（每类一份 mrtNode，`ensureResolveVelocityMrt`）/ 屏幕门 dither（每类
+    一份、底透明度走 materialReference("opacity")，`screenDoorFade` 接受 Node 底值）同步
+    类化；工厂遗留节点槽位在成员创建时清除（不同工厂实例会碎键）。
+  - 效果（2K 台架 complex+gate，aa=fsr，同机位同口径）：resolve builder 状态
+    1664→**240**（=6 类 × 渲染上下文，−85%）、唯一 WGSL 128→**6**（连跨资产共享）；
+    boot 预热画布上下文的非法管线 64→3（同根因搭车收敛）。画面等价：同机位像素 diff
+    楼体 mean 2.23 / 现场馆 2.44 ≈ 地形噪声地板 2.0（两次启动地形流式成熟度 + FSR 动
+    分辨率档位差的量级）。
+  - 残余/待验：MASK 叶片 alphaTest、HLOD 屏幕门、WPO 风摆、velocity MRT 运动期在台架
+    机位未直接覆盖（代码路径结构不变，数值通道已验证）——快照
+    `/tmp/nanite-prewarm-snapshots/*.before-taguniform-20261218` + WIP 保留。
+  - **终局（2026-12-18）：两种通道版本均出现回归，用户裁定路线不通，整体回退**。
+    ① materialReference 通道版：用户树例子中景树干闪烁/消失、树冠变稀；
+    ② 地形 onObjectUpdate 通道版（照抄 DEMTileMeshMaterial.ts:50-109 单例模式，
+    值挂 mesh）：近景正常，**中远距离整树消失（树干树枝全没了，只剩零星叶片）**。
+    二分定位：禁用共享图顶点早退塌缩（`groupIdxRef` 从共享 tag uniform 解出的
+    binMeta 元素索引）后树完整无缺——病灶=顶点阶段经共享 onObjectUpdate uniform
+    通道读 tag 在远距离误判 materialActive（一行之差，但用户已裁定路线关闭）。
+    旧代码同位置用的是逐材质常数（uint(m*STRIDE+1)），无此问题——共享图里"顶点
+    阶段读逐对象 uniform 做 expand/collapse"是该路线的固有风险点。
+    源码三文件已逐字节恢复快照（课题③ 四项优化全在），dist 重编译 md5=28c0612d…
+    （与术前 vendor 逐字节一致），客户 vendor 已回滚。共享机制知识仍有效
+    （id 进缓存键/referenceNode 纹理内部即 TextureNode/地形 onObjectUpdate 通道
+    本身经过几千瓦片验证），**材质共享/合并路线重新立项必须用户明确授权**。
+    坑：IAB 遮挡下相机阻尼只在截图唤醒时推进；demo 运行时 lookAt 的 target 误用
+    mv.geoCenter（相机自身位置）会导致取景乱飞产生假"结构缺失"——用 group 的
+    anchor 坐标。红屏 "Uncaught runtime errors" 截图是探针自身 bug 打崩页面。
+
+## VSM 与 nanite 阴影不兼容（2026-12-18 yard 实测判定）
+
+`?vsm=1` 切到 Virtual Shadow Maps 后**影子全无**（接线全生效、零报错）。根因 = nanite
+投射物根本没进 VSM 页池，三层互锁：
+
+1. nanite 阴影入口只认 three 旧 shadow pass 钩子——`NaniteRenderer.onSceneBeforeRender`
+   要求 `scene.overrideMaterial.isShadowPassMaterial === true`（只有 CSM 每级联一次
+   `renderer.render(scene, shadow.camera)` 满足）；VSM 页深度 pass 逐 caster 换派生
+   深度材质 + band 相机（`layers.mask=1`）直接渲染，从不触发该钩子。
+2. nanite 阴影段只在钩内 `showSegments` 点亮、静止恒 invisible → VSM 的
+   `collectShadowCasters`（traverseVisible + `castShadow===true`）收到 0 个 nanite
+   投射物（主视图段 `castShadow=false`）。
+3. 段在 layer 13（`SHADOW_LAYER_BIT`）、页 pass 相机只 layer 0——双保险锁死。
+
+定性：这不是 nanite 阴影 bug（CSM 下形状/位置正常），而是 UE per-object 阴影三套
+机制里缓移植的第三套 **"Nanite 路径"** 未移植——UE 里 Nanite 软光栅直接以页池为深度
+目标（`ExternalDepthBuffer = PhysicalPagePoolRDG`，ShadowDepthRendering.cpp:4243-4253；
+像素阶段查页表散射物理页，NaniteRasterizationCommon.ush:636-699）。flywave 两侧能力
+均已具备（nanite 光栅可往任意深度目标栅格化；VSM 页池已实测验收），缺的只是接线。
+**VSM 升级为 nanite 场景正式阴影路径的前置 = Nanite→VSM 集成立项（须用户拍板）；
+短期 nanite 场景阴影仍走 CSM。** 台架 `?vsm=1` 开关保留为集成工作的测试口。

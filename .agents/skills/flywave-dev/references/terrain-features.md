@@ -20,6 +20,15 @@
 | 影像叠加 addWebTileDataSource | ✅ | ✅（最多 5 张 + uv transform） | ✅ |
 | CSG 裁剪 clipTerrainMesh | 独立工具函数，任意 BufferGeometry | 同左 | 用 StratumClipRegion 替代 |
 
+## DEM 网格密度
+
+`new DEMTerrainSource({ source, tileMeshDetailLevel })`：每瓦片核心网格为
+`(2^d + 1)^2` 顶点（含裙边后再加一圈），`d` 取 3..7，默认 6（65×65）。
+值越大越贴合 DEM 纹理，顶点/索引开销按 4 倍增长；7 是 Uint16 索引上限下的
+安全最大值，传入其它值会四舍五入并夹到 3..7。实现锚点是
+`TileGeometryBuilder.tileMeshDetailLevel` 与 `TerrainSource.getTileMeshDetailLevel()`，
+`DEMTerrainSource` 覆写后者把构造选项接到 geometry builder。
+
 ## DEM 修正层：DemPatchManager（多套 raster-dem 数据按优先级覆盖）
 
 与 HeightMapModifier（笔刷、叠加/混合语义）**不同的独立子系统**：数据集级的
@@ -100,13 +109,14 @@ ElevationRangeSource 走 manager）——**不会出现"看得见挖坑但拾取
 
 ```typescript
 const pm = terrainSource.getProjectorOverlayManager();
+
 const id = pm.addLayer({ texture, geoBox, opacity: 1, blendMode: "normal" });
 pm.updateLayer(id, { geoBox, texture, opacity });   // 改 geoBox 重算投影矩阵
 pm.removeLayer(id); pm.clear();
 ```
 - 原理：geoBox → 沿地表法线的正交相机投影矩阵，TSL 在 DEM 网格上采样
   （RTE 修正）。图片/canvas/视频纹理皆可。
-- **上限 8 层**（TSL 编译期展开）；blendMode 声明了 multiply/add 但
+- 上限 8 层（TSL 编译期展开）；blendMode 声明了 multiply/add 但
   **着色器目前只实现 normal**；只支持矩形 GeoBox。
 - **仅 DEMTerrainSource 可用**。
 
@@ -119,8 +129,8 @@ mapView.setElevationSource(stratum);
 - 数据：TileJSON 风格 layer.json + `.stratum` 二进制瓦片
   （`format: "stratum-mesh-1.0"`，extensions: materials/fault/borehole/
   collapse/section）。
-- 要素：地层体（StratumLayer）、钻孔（Borehole）、剖面
-  （StratumCrossSections）、断层、塌陷柱、体素；`StratumClipRegion
+- 要素：地层体 `StratumLayer`、钻孔 `Borehole`、剖面 `StratumCrossSections`、断层、
+  塌陷柱、体素；`StratumClipRegion
   { boundary: GeoCoordinates[] }` 多边形窗口裁剪（挖开地层看剖面）。
 - 自带第二套笔刷类型（`StratumBrushType`：raise/lower/smooth/flatten/
   noise/erode），独立于 HeightMapModifier。
@@ -149,7 +159,7 @@ bottomAltitude }` 挤成垂直棱柱做布尔减——从地形网格凿洞/挖�
 | 示例 | 演示 |
 |---|---|
 | `examples/src/real-world-pumped-storage/` | 投影贴图全流程：`getProjectorOverlayManager().addLayer` 校准贴图 + 柱体放置；地形用 DEM/quantized 二选一 |
-| `examples/src/heightmap-overlay/` | 最短的手写 ImageData 高度图示例（`encodeMapboxHeight` + `addModifier`，quantized 地形也能用地面修改的证明） |
+| `examples/src/heightmap-overlay/` | 最短的手写 ImageData 高度图示例（`encodeMapboxHeight` + `addModifier`，quantized 地形也能用的证明） |
 | `examples/src/getting-started-dem-terrain/` | 最小 DEM + 影像叠加 |
 | `examples/src/terrain-brush-modification/` | ⚠️ 只剩 `index.d.ts`/`config.d.ts` 残骸（无源码），**不要引用** |
 

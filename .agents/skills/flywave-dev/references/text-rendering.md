@@ -23,6 +23,40 @@ PoiTableManager、PoiRenderer）；字体：`@flywave/flywave-text-canvas`。
 - 过载保护：可见 label > 20000 时进入限时模式（每帧放置 10ms / 新增 ≤100），
   移动相机期间文字变少是此机制，静止后补全。
 
+### 静止帧复用（placement reuse）
+
+- 默认开启、无开关：`placeText()` 在静止帧整段跳过，复用上一次 pass 的产物
+  （`ScreenCollisions` 碰撞树、`TextCanvas` glyph 顶点缓冲、POI batches）；
+  `renderText()` 只是再画一遍，不重传 glyph/POI buffer（`m_poiBatchesDirty`
+  只在 pass 实际跑过后置位）。
+- 复用需**全部**满足（缺一即完整重放）：
+  ① `updateTextElements=false`（`invalidateCache()` 未调用、渲染瓦片集合未变、
+  瓦片文本未变）；② 本帧无 text element group 被驱逐（`anyTextGroupEvicted`）；
+  ③ 无强制新 label pass（`m_forceNewLabelsPass`，glyph charset / elevation /
+  icon image 异步加载完成会置位）；④ 上一帧非 update-pending
+  （`wasUpdatePending`——fade 进行中或异步加载在途时继续放置，淡入淡出不受影响）；
+  ⑤ 无 overlay text（`addOverlayText` 每帧重放，`clearOverlayText()` 强制下一帧
+  完整重放）；⑥ `m_stablePasses > 0`（连续两次完整 pass 见到相同 view，被
+  overload 限时截断的 pass 不算）；⑦ `hasPlacedViewChanged()=false`。
+- `PlacementView` 快照键：`ScreenProjector.camera.matrixWorldInverse` +
+  `projectionMatrix`、投影器 width/height、`zoomLevel`、`lookAtDistance`、
+  `maxVisibilityDist`、`cameraIsMoving`、`worldCenter`、`lookAtVector`、
+  `env` 身份 + 自有 entries 内容（除 `$frameNumber`）、`projection` 身份、
+  `elevationProvider` 身份、`hiddenGeometryKinds` 内容；entries 的值按引用
+  （`!==`）比较——原地改对象/数组型动态属性不会被发现，需显式
+  `invalidateCache()`。
+- `clearRenderStates()` / `restoreRenderers()` / `updateFontCatalogs()` /
+  `clearOverlayText()` / `showReplacementGlyphs` setter 均丢弃快照；
+  `addTextCanvas()` 在 `await newLoadPromise` 后（catalog 加载成功或失败）也丢弃，
+  让视图已稳定后才到的默认字体目录能重新放置出 label。
+- **维护规则**：放置 pass 的任何新输入必须加入 `PlacementView` 或上述门控，
+  否则静止帧不会因它重算。
+- 回归护栏：`@flywave/flywave-mapview/test/TextElementsRendererTest.ts` 的
+  `describe("placement reuse")`（15 例）覆盖复用门控、快照键与快照丢弃点。
+- 诊断：`enableStatistics` 下静止帧 `render.textPlacementTime` 降到接近 0
+  （见 `performance-tuning.md`）；加了新输入后 label 若"冻住"，就是它没进
+  `PlacementView` / 门控。
+
 ## Theme 结构
 
 ```typescript
@@ -89,6 +123,13 @@ mapView.textElementsRenderer               // @hidden 全量入口（pickTextEle
 （需拿到 tile）。文字拾取：`intersectMapObjects` 结果的
 `PickObjectType.Text/Icon`。
 
+- **静止帧复用的副作用**：view 静止时原地改 `TextElement` 或其
+  `TextRenderStyle` 不会自行生效——改完要调
+  `mapView.textElementsRenderer.invalidateCache()`（该 getter 是 `@hidden`
+  全量入口；MapView 没有独立的 `invalidateTextCache()`，`setCacheSize()` 内部
+  也走这条）强制下一帧重放。刻意限制：`$frameNumber` 驱动的样式在静止帧
+  不再重算。
+
 ## 排障清单：「文字为什么不显示」（按管线顺序）
 
 1. `pointOfView` 外部相机模式 → label 全跳过。
@@ -106,11 +147,13 @@ mapView.textElementsRenderer               // @hidden 全量入口（pickTextEle
 10. `delayLabelsUntilMovementFinished` 开着 → 移动中不新增 label。
 11. 调试：`collisionDebugCanvas`（画碰撞框）、
     `textElementsRenderer.loading / waitLoaded()`（字体是否就绪）。
+12. 相机静止后样式/位置改了却不刷新 → 见静止帧复用，调
+    `mapView.textElementsRenderer.invalidateCache()` 强制重放。
 
 ## 黄金示例
 
 | 示例 | 演示 |
 |---|---|
-| `examples/src/features-text-icons/` | 最完整的地图文本+图标（labeled-icon/text technique、FeaturesDataSource + styleSetName 对应） |
-| `examples/src/text-styling-dynamic/` | TextCanvas/FontCatalog 底层直用（不经 MapView），GUI 动态改字体样式 |
+| `@flywave/flywave-examples/src/styling-text-labels/` | text technique + FontCatalog + 双语 `languages` + `maxNumVisibleLabels`/priority 的文字标签（14 个 POI） |
+| `@flywave/flywave-examples/src/data-features-layer/` | FeaturesDataSource 的 labeled-icon / solid-line + text technique，GUI 运行时 add/remove feature |
 | `@flywave/flywave-map-theme/resources/` | tilezen_base.json（textStyles/fontCatalogs 写法）、poi_table_maki.json、maki_icons atlas |

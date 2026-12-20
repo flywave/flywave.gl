@@ -505,14 +505,14 @@ export const NANITE_MIN_PIXELS_PER_EDGE_HW = 32;
  *                  UE 是行向量约定，它的 LocalToWorld[0]（局部 X 轴的世界像）乘 WorldToClip 得到的 float4
  *                  正是这里的 col0 —— UE 说的『第 r 行』= three 的『第 r 列』
  */
-const INSTANCE_STRIDE = 62;
+export const INSTANCE_STRIDE = 62;
 const INSTANCE_K = 0;
 const INSTANCE_TARGET = 1;
 const INSTANCE_LOADED_PAGES = 2;
 const INSTANCE_MAXSCALE = 3;
 const INSTANCE_MINSCALE = 4;
 const INSTANCE_MODEL = 5;
-const INSTANCE_UVP = 21;
+export const INSTANCE_UVP = 21;
 /**
  * WPO（NaniteWorldPositionOffset.ts）：局部空间逐轴外扩量 |MaxWPOExtent / 各轴缩放|、实例包围盒中心到
  * 剔除视图原点的距离²、距离关闭上限²（−1 = 图元不求值；+∞ = 不按距离关闭）。
@@ -525,7 +525,7 @@ const INSTANCE_WPO_LIMIT_SQ = 41;
  * 判定把包围盒投到上一帧的屏幕上（"HZB occlusion test against previous frame"，NaniteCullingCommon.ush:625-644）。
  * 割管线按槽记住每个实例上一次运行时的 uvp；没有历史的实例取本帧的。
  */
-const INSTANCE_PREV_UVP = 45;
+export const INSTANCE_PREV_UVP = 45;
 /**
  * 行所属视图在 views 表（GetNaniteView）里的下标（float 存整数值）。UE 多视图剔除里 ViewId
  * 贯穿候选队列与可见簇记录（NaniteInstanceCulling.usf:322-327 视图循环、FVisibleCluster.ViewId）；
@@ -1813,6 +1813,9 @@ interface BinningTargets {
 }
 
 export class GpuCutPipeline {
+    /** 剔除视矩阵的复合缩放（恒 1）：与 three Camera 视矩阵约定一致，见 prepareViews 内注释 */
+    private static readonly UNIT_SCALE = new Vector3(1, 1, 1);
+
     readonly data: GpuCutData;
 
     /**
@@ -1827,7 +1830,17 @@ export class GpuCutPipeline {
      * 上界 = 实例上限 × 全部 run 数，不会溢出。
      */
     readonly binDataAttr: StorageBufferAttribute;
+    /**
+     * 分箱结果代数：dispatchBinning / dispatchPostBinning 每次重写分箱缓冲时 +1。
+     * 软光栅器据此判断异步回读的主/后遍组派发掩码是否仍对应当前分箱结果（代数一致才可跳过空组）。
+     */
+    private m_binGeneration = 0;
     readonly maxClusterIndirections: number;
+
+    /** 分箱结果代数（只增不减，见 m_binGeneration） */
+    get binGeneration(): number {
+        return this.m_binGeneration;
+    }
     /** UE RasterGroupArgsSWHW：每组 NANITE_RASTERIZER_ARG_COUNT(8) 个 u32（SCATTER 期间作各组的分配计数器） */
     private readonly m_rasterArgsAttr: StorageBufferAttribute;
     /** UE ClusterClassifyArgs：COUNT / SCATTER 的间接派发参数 ((SW+HW) + 63) / 64 */
@@ -3830,6 +3843,14 @@ export class GpuCutPipeline {
         };
     }
 
+    /** Per-instance reset thread floor; must stay in sync with the reset kernel's perNode basis. */
+    private resetNodeFloor(materialCount: number): number {
+        return Math.max(
+            materialCount + GpuCutPipeline.COUNTER_HEAD,
+            this.binGroupCount * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT)
+        );
+    }
+
     /**
      * 视图变化帧清零：计数头部、每簇状态、光栅组元数据（UE RasterGroupInit：ClusterOffset / SWCount /
      * HWCount = 0，NaniteRasterBinning.usf:65-70, 137-146）、各组参数、共享诊断。
@@ -3838,10 +3859,7 @@ export class GpuCutPipeline {
         const M = this.m_materialCount;
         const head = M + GpuCutPipeline.COUNTER_HEAD;
         // 每实例清零槽数 = max(簇数, 与资产无关的下限)；簇数随资产，内核从 uniform 读（perNode）
-        const perFloor = Math.max(
-            head,
-            this.binGroupCount * Math.max(BIN_META_STRIDE, RASTERIZER_ARG_COUNT)
-        );
+        const perFloor = this.resetNodeFloor(M);
         const layout = this.layout;
         const perNode = max(layout.clusterCount, uint(perFloor));
         const counter = this.m_counter;
@@ -4572,8 +4590,13 @@ export class GpuCutPipeline {
             const input = inputs[v];
             const count = Math.min(input.models.length, this.maxInstances);
             const camera = input.camera;
+            // 视矩阵 = position/quaternion 复合（缩放强制 1）——与 three Camera.updateMatrixWorld
+            // 的视矩阵约定逐位一致（"exclude scale from view matrix to be glTF conform"：相机带
+            // 缩放时 matrixWorldInverse 剔除缩放）。软光栅/硬件段的顶点投影用的是同一约定
+            // （onScenePass 的 proj × matrixWorldInverse），割剔除必须与它们同矩阵——带缩放的相机
+            // 会让剔除与光栅分叉（簇被错剔/错留）。
             const view = new Matrix4()
-                .compose(camera.position, camera.quaternion, camera.scale)
+                .compose(camera.position, camera.quaternion, GpuCutPipeline.UNIT_SCALE)
                 .invert();
             // UE FPackedView::UpdateLODScales（NaniteShared.cpp:195-202）：
             //   ViewToPixels = 0.5 · ViewToClip[1][1] · ViewSize.Y
@@ -4689,7 +4712,8 @@ export class GpuCutPipeline {
         // 单维 ≤65535，超出折 y 维，instanceIndex 线性展开等价平铺）
         // 本阶段只派发 reset（清计数/mask/共享队列计数）；main 留给 dispatchMain
         // ——共享 HZB 归约必须插在两者之间（main 读 HZB）
-        const per = Math.max(n, M + GpuCutPipeline.COUNTER_HEAD);
+        // Must match the reset kernel's perFloor basis, else only the first instance is cleared.
+        const per = Math.max(n, this.resetNodeFloor(M));
         const wg = Math.ceil((rowCount * per) / 64);
         const gx = Math.min(wg, 65535);
         const gy = Math.ceil(wg / 65535);
@@ -4752,6 +4776,7 @@ export class GpuCutPipeline {
      * 的光栅派发参数）。后遍剔除之后调用。只给后遍新发射的记录分箱，写进第二套分箱缓冲。
      */
     dispatchPostBinning(renderer: ComputeRenderer): void {
+        this.m_binGeneration = (this.m_binGeneration + 1) >>> 0;
         // 多视图：钩 v 的 reserve 从 0 重新分配（各视图的组区间独立；单视图幂等）。
         // 软光栅派发参数只写本视图（uPostView 选定）：此前后遍分箱把全部视图的内核各跑一遍，
         // 4 级联时每次钩多提交 3 个无用 kernel（且用别的视图还没 finalize 的旧 binMeta）。
@@ -4868,6 +4893,7 @@ export class GpuCutPipeline {
      * → RasterGroupFinalize → RasterBinBuild SCATTER）。prepare=true 且 dispatchMain 之后调用。
      */
     dispatchBinning(renderer: ComputeRenderer): void {
+        this.m_binGeneration = (this.m_binGeneration + 1) >>> 0;
         const dispatches: NaniteComputeDispatch[] = [
             { node: this.m_safeArgsKernel },
             { node: this.m_binCountKernel, dispatchSize: this.classifyArgsAttr },
@@ -5189,6 +5215,18 @@ export class GpuCutPipeline {
     /** 每实例 RTE 世界矩阵的 CPU 源数组（float × 16/实例，列主序）——软光栅 CPU 预算 MVP 用 */
     get modelsData(): Float32Array {
         return this.m_modelsData;
+    }
+    /** 本帧行表的 UVP（float × 16/行，行号与 modelsData 对齐）；软光栅帧带给 resolve 重建逐实例速度用 */
+    get lastUvpRows(): Float32Array | null {
+        return this.m_lastUvpRows;
+    }
+    /** 本帧行表的上一帧 UVP（同上；无历史的行 = 本帧 UVP ⇒ 速度退化为相机项） */
+    get lastPrevUvpRows(): Float32Array | null {
+        return this.m_lastPrevUvpRows;
+    }
+    /** 实例表 storage 节点（每行 {@link INSTANCE_STRIDE} floats）：硬件段速度读 UVP 对用 */
+    get instanceTableNode(): StorageNode {
+        return this.m_instanceTable;
     }
     get materialCountValue(): number {
         return this.m_materialCount;

@@ -31,10 +31,12 @@
  * its own `MapView` (instead of `createExampleMap`) because the label
  * options live on `MapViewOptions` and need to be set at construction.
  *
- * Note on cost: label placement runs every rendered frame over all visible
- * tiles, and each placed label keeps a "dirty region" that must repaint
- * when it fades or moves — dense scenes pay in placement time and repaints,
- * which is exactly what `priority` and `maxNumVisibleLabels` exist to cap.
+ * Note on cost: label placement runs every frame while the camera moves or
+ * labels change, and is skipped (the previous pass's output is reused) while
+ * the view is static. Each placed label keeps a "dirty region" that must
+ * repaint when it fades or moves — dense scenes pay in placement time and
+ * repaints, which is exactly what `priority` and `maxNumVisibleLabels` exist
+ * to cap.
  */
 
 import {

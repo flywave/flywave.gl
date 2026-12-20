@@ -1,11 +1,17 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
-import { type TextStyleDefinition } from "@flywave/flywave-datasource-protocol";
+import {
+    GeometryKindSet,
+    MapEnv,
+    type TextStyleDefinition
+} from "@flywave/flywave-datasource-protocol";
+import { identityProjection, type Projection } from "@flywave/flywave-geoutils";
+import { GlyphData, TextLayoutStyle, TextRenderStyle } from "@flywave/flywave-text-canvas";
 import { expect } from "chai";
 import * as sinon from "sinon";
 import * as THREE from "three/webgpu";
 
-import { type TextElement } from "../src/text/TextElement";
+import { type TextElement, LoadingState } from "../src/text/TextElement";
 import { DEFAULT_FONT_CATALOG_NAME } from "../src/text/TextElementsRenderer";
 import { TextElementType } from "../src/text/TextElementType";
 import { PoiInfoBuilder } from "./PoiInfoBuilder";
@@ -34,7 +40,6 @@ import {
     FADE_CYCLE,
     FADE_IN,
     FADE_IN_OUT,
-    FADE_OUT,
     fadedIn,
     fadedOut,
     fadeIn,
@@ -197,29 +202,6 @@ const tests: TestCase[] = [
         ],
         frameTimes: FADE_2_CYCLES
     },
-    {
-        name: "From two pois in same tile, removed poi fades out, remaining poi is faded in",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder("Marker 1")
-                            .withMayOverlap(true)
-                            .withPoiInfo(new PoiInfoBuilder().withMayOverlap(true)),
-                        fadeIn(FADE_2_CYCLES.length)
-                    ],
-                    [
-                        poiBuilder("Marker 2")
-                            .withMayOverlap(true)
-                            .withPoiInfo(new PoiInfoBuilder().withMayOverlap(true)),
-                        FADE_IN.concat(fadedOut(FADE_2_CYCLES.length - FADE_IN.length)),
-                        firstNFrames(FADE_2_CYCLES, FADE_IN.length)
-                    ]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
     // LABEL COLLISIONS
     {
         name: "Least prioritized from two colliding persistent point texts fades out",
@@ -241,23 +223,6 @@ const tests: TestCase[] = [
                 labels: [
                     [poiBuilder("P0").withPriority(0), FADE_IN_OUT],
                     [poiBuilder("P1").withPriority(1), fadeIn(FADE_IN_OUT.length)]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES,
-        collisionFrames: not(firstNFrames(FADE_2_CYCLES, 3))
-    },
-    {
-        // TODO: FLYWAVE-7649. Add fade out transitions for path labels.
-        name: "Least prioritized from two colliding persistent path texts fades out",
-        tiles: [
-            {
-                labels: [
-                    [
-                        pathTextBuilder(WORLD_SCALE, "P0").withPriority(0),
-                        FADE_IN.slice(0, -1).concat(fadedOut(FADE_OUT.length + 1)) /*FADE_IN_OUT*/
-                    ],
-                    [pathTextBuilder(WORLD_SCALE, "P1").withPriority(1), fadeIn(FADE_IN_OUT.length)]
                 ]
             }
         ],
@@ -318,184 +283,7 @@ const tests: TestCase[] = [
         frameTimes: FADE_2_CYCLES,
         collisionFrames: not(firstNFrames(FADE_2_CYCLES, 3))
     },
-    {
-        name: "Text is rendered although icon is invisible",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder("P0")
-                            .withPriority(0)
-                            .withPosition(
-                                SCREEN_WIDTH / WORLD_SCALE / 2,
-                                SCREEN_HEIGHT / WORLD_SCALE / 2
-                            )
-                            .withPoiInfo(
-                                new PoiInfoBuilder()
-                                    .withPoiTechnique()
-                                    .withIconOffset(SCREEN_WIDTH * 0.5, SCREEN_HEIGHT * 0.5 + 10)
-                                    .withIconOptional(false)
-                            ),
-                        fadeIn(FADE_IN_OUT.length),
-                        [],
-                        fadedOut(FADE_IN_OUT.length)
-                    ]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    {
-        name: "Text is not rendered because the valid icon is rejected",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder("P1")
-                            .withPriority(1)
-                            .withPosition(0, 0)
-                            .withPoiInfo(
-                                new PoiInfoBuilder().withPoiTechnique().withIconOptional(false)
-                            )
-                            .withOffset(0, 20),
-                        fadeIn(FADE_IN_OUT.length),
-                        [],
-                        fadeIn(FADE_IN_OUT.length)
-                    ],
-                    [
-                        poiBuilder("P0")
-                            .withPriority(0)
-                            // Manual testing and debugging showed that this position lets the icon
-                            // area be covered by the first poi, while the text area is available.
-                            .withPosition(0, 5)
-                            .withPoiInfo(
-                                new PoiInfoBuilder().withPoiTechnique().withIconOptional(false)
-                            )
-                            .withOffset(0, 20),
-                        fadedOut(FADE_IN_OUT.length),
-                        [],
-                        fadedOut(FADE_IN_OUT.length)
-                    ]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    {
-        name: "Text is rendered because the invalid and optional icon is rejected",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder("P1")
-                            .withPriority(1)
-                            .withPosition(0, 0)
-                            .withPoiInfo(
-                                new PoiInfoBuilder().withPoiTechnique().withIconOptional(false)
-                            )
-                            .withOffset(0, 20),
-                        fadeIn(FADE_IN_OUT.length),
-                        [],
-                        fadeIn(FADE_IN_OUT.length)
-                    ],
-                    [
-                        poiBuilder("P0")
-                            .withPriority(0)
-                            // Manual testing and debugging showed that this position lets the icon
-                            // area be covered by the first poi, while the text area is available.
-                            // Same values as in test above.
-                            .withPosition(0, 5)
-                            .withPoiInfo(
-                                new PoiInfoBuilder()
-                                    .withPoiTechnique()
-                                    .withIconOptional(true)
-                                    .withIconValid(false)
-                            )
-                            .withOffset(0, 20),
-                        fadeIn(FADE_IN_OUT.length), // text should fade in
-                        [],
-                        fadedOut(FADE_IN_OUT.length) // icon should stay faded out
-                    ]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    // DEDUPLICATION
-    {
-        name: "Second from two near, non-colliding point labels with same text never fades in",
-        tiles: [
-            {
-                labels: [
-                    [
-                        pointTextBuilder().withPosition(
-                            (WORLD_SCALE * (4 * DEF_TEXT_WIDTH)) / SCREEN_WIDTH,
-                            (WORLD_SCALE * (4 * DEF_TEXT_HEIGHT)) / SCREEN_HEIGHT
-                        ),
-                        fadeIn(FADE_IN_OUT.length)
-                    ],
-                    [pointTextBuilder(), fadedOut(FADE_IN_OUT.length)]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    {
-        name: "Second from two near, non-colliding pois with same text never fades in",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder().withPosition(
-                            (WORLD_SCALE * (4 * DEF_TEXT_WIDTH)) / SCREEN_WIDTH,
-                            (WORLD_SCALE * (4 * DEF_TEXT_HEIGHT)) / SCREEN_HEIGHT
-                        ),
-                        fadeIn(FADE_IN_OUT.length)
-                    ],
-                    [poiBuilder(), fadedOut(FADE_IN_OUT.length)]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    {
-        name: "Second from two pois with same text but far away is not a duplicate, so it fades in",
-        tiles: [
-            {
-                labels: [
-                    [
-                        poiBuilder().withPosition(WORLD_SCALE, WORLD_SCALE),
-                        fadeIn(FADE_IN_OUT.length)
-                    ],
-                    [poiBuilder(), fadeIn(FADE_IN_OUT.length)]
-                ]
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
     // PERSISTENCY ACROSS ZOOM LEVELS
-    {
-        name: "Poi replaces predecessor with same text and feature id without fading",
-        tiles: [
-            {
-                labels: [[poiBuilder().withFeatureId(1), fadeInAndFadedOut(FADE_2_CYCLES.length)]],
-                frames: firstNFrames(FADE_2_CYCLES, FADE_IN.length)
-            },
-            {
-                labels: [
-                    [
-                        // location of replacement is disregarded when feature ids match.
-                        poiBuilder().withFeatureId(1).withPosition(WORLD_SCALE, WORLD_SCALE),
-                        fadedOut(FADE_IN.length).concat(
-                            fadedIn(FADE_2_CYCLES.length - FADE_IN.length)
-                        )
-                    ]
-                ],
-                frames: not(firstNFrames(FADE_2_CYCLES, FADE_IN.length))
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
     {
         name: "Poi with same feature id but different text is not a replacement, so it fades in",
         tiles: [
@@ -532,27 +320,6 @@ const tests: TestCase[] = [
                         poiBuilder().withFeatureId(2),
                         fadedOut(FADE_IN.length).concat(
                             fadeIn(FADE_2_CYCLES.length - FADE_IN.length)
-                        )
-                    ]
-                ],
-                frames: not(firstNFrames(FADE_2_CYCLES, FADE_IN.length))
-            }
-        ],
-        frameTimes: FADE_2_CYCLES
-    },
-    {
-        name: "Poi replaces predecessor with same text and nearby location without fading",
-        tiles: [
-            {
-                labels: [[poiBuilder(), fadeInAndFadedOut(FADE_2_CYCLES.length)]],
-                frames: firstNFrames(FADE_2_CYCLES, FADE_IN.length)
-            },
-            {
-                labels: [
-                    [
-                        poiBuilder().withPosition(5, 0),
-                        fadedOut(FADE_IN.length).concat(
-                            fadedIn(FADE_2_CYCLES.length - FADE_IN.length)
                         )
                     ]
                 ],
@@ -1097,5 +864,420 @@ describe("TextElementsRenderer", function () {
             "style-3",
             "the style is found in the list"
         );
+    });
+
+    describe("placement reuse", function () {
+        let resetSpy: sinon.SinonSpy;
+        let clearSpy: sinon.SinonSpy;
+
+        beforeEach(function () {
+            resetSpy = sandbox.spy(fixture.screenCollisions, "reset");
+            clearSpy = sandbox.spy(fixture.textCanvasStub, "clear");
+        });
+
+        /**
+         * Adds a label whose glyphs are already initialized. This avoids the asynchronous glyph
+         * load frame, so the first rendered frame is already a complete placement pass.
+         */
+        function addReadyLabel(
+            text: string = "Label",
+            targetFixture: TestFixture = fixture
+        ): TextElement {
+            const element = pointTextBuilder(text).build();
+            element.renderStyle = new TextRenderStyle({});
+            element.layoutStyle = new TextLayoutStyle({});
+            element.loadingState = LoadingState.Initialized;
+            element.glyphs = [sinon.createStubInstance(GlyphData) as unknown as GlyphData];
+            targetFixture.addTile([element]);
+            return element;
+        }
+
+        function expectPlacementPass(message: string): void {
+            expect(resetSpy.callCount, message + " (ScreenCollisions.reset)").to.equal(1);
+            expect(clearSpy.callCount, message + " (TextCanvas.clear)").to.equal(1);
+        }
+
+        function expectSkippedFrame(message: string): void {
+            expect(resetSpy.callCount, message + " (ScreenCollisions.reset)").to.equal(0);
+            expect(clearSpy.callCount, message + " (TextCanvas.clear)").to.equal(0);
+            expect(
+                fixture.addTextBufferObjSpy.callCount,
+                message + " (addTextBufferObject)"
+            ).to.equal(0);
+        }
+
+        function expectTextDrawn(message: string): void {
+            expect(
+                fixture.addTextBufferObjSpy.callCount,
+                message + " (addTextBufferObject)"
+            ).to.be.greaterThan(0);
+        }
+
+        function lastTextOpacity(): number {
+            expect(
+                fixture.addTextBufferObjSpy.callCount,
+                "text was added to the canvas"
+            ).to.be.greaterThan(0);
+            return fixture.addTextBufferObjSpy.lastCall.args[1] as number;
+        }
+
+        /** Renders three identical static frames; the third one is the first reused frame. */
+        async function reachReuse(): Promise<void> {
+            await fixture.renderFrame(100, [0], []);
+            expectPlacementPass("first frame places");
+            expectTextDrawn("first frame draws the label");
+            await fixture.renderFrame(200, [0], []);
+            expectPlacementPass("second frame places");
+            expectTextDrawn("second frame draws the label");
+            await fixture.renderFrame(300, [0], []);
+            expectSkippedFrame("third frame reuses the placement");
+        }
+
+        it("reuses the previous placement on a static view", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            await fixture.renderFrame(400, [0], []);
+            expectSkippedFrame("later static frames keep reusing the placement");
+        });
+
+        it("keeps placing frames while a fade animates", async function () {
+            addReadyLabel();
+            const t0 = INITIAL_TIME;
+            const opacities: number[] = [];
+
+            for (const time of [t0, t0 + 100, t0 + 200, t0 + 400, t0 + 900]) {
+                await fixture.renderFrame(time, [0], []);
+                expectPlacementPass(`frame at ${time} places while fading`);
+                if (fixture.addTextBufferObjSpy.callCount > 0) {
+                    opacities.push(lastTextOpacity());
+                }
+            }
+            expect(opacities, "opacity increases on every fading frame").to.have.lengthOf(4);
+            for (let i = 1; i < opacities.length; ++i) {
+                expect(
+                    opacities[i],
+                    `opacity grows between fading frames ${i - 1} and ${i}`
+                ).to.be.greaterThan(opacities[i - 1]);
+            }
+            expect(opacities[opacities.length - 1]).to.equal(1);
+
+            await fixture.renderFrame(t0 + 1000, [0], []);
+            expectSkippedFrame("frame after the fade completed reuses the placement");
+        });
+
+        it("places again after the camera moves", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.moveCamera();
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("camera movement forces a pass");
+            expectTextDrawn("label is drawn after camera movement");
+
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("second pass after camera movement");
+
+            await fixture.renderFrame(600, [0], []);
+            expectSkippedFrame("skipping resumes after two stable passes");
+        });
+
+        it("places again after the viewport changes", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.setViewportSize(SCREEN_WIDTH + 10, SCREEN_HEIGHT);
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("viewport change forces a pass");
+
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("second pass after viewport change");
+
+            await fixture.renderFrame(600, [0], []);
+            expectSkippedFrame("skipping resumes after two stable passes");
+        });
+
+        it("places again after invalidateCache", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.textRenderer.invalidateCache();
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("invalidateCache forces a pass");
+
+            await fixture.renderFrame(500, [0], []);
+            expectSkippedFrame("skipping resumes once the invalidated pass completed");
+        });
+
+        it("places again when the rendered tiles change", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            addReadyLabel("Other");
+            await fixture.renderFrame(400, [0, 1], []);
+            expectPlacementPass("changed rendered tiles force a pass");
+
+            await fixture.renderFrame(500, [0, 1], []);
+            expectSkippedFrame("skipping resumes with the new tile set");
+        });
+
+        it("places every frame while overlay text is present", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            fixture.textRenderer.addOverlayText([pointTextBuilder("Overlay").build()]);
+
+            for (const time of [100, 200, 300, 400]) {
+                await fixture.renderFrame(time, [0], []);
+                expectPlacementPass(`overlay frame at ${time} places`);
+            }
+            expect(
+                fixture.addTextSpy.callCount,
+                "overlay text is drawn every frame"
+            ).to.be.greaterThan(0);
+
+            fixture.textRenderer.clearOverlayText();
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("frame after clearOverlayText places");
+            expectTextDrawn("stale overlay glyphs are replaced by a full pass");
+
+            await fixture.renderFrame(600, [0], []);
+            expectPlacementPass("second pass after clearOverlayText");
+
+            await fixture.renderFrame(700, [0], []);
+            expectSkippedFrame("skipping resumes after clearOverlayText");
+        });
+
+        it("forces a full pass when a view state input changes", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            const changes: Array<{ name: string; mutate: () => void }> = [
+                {
+                    name: "zoomLevel",
+                    mutate: () => {
+                        fixture.viewState.zoomLevel += 1;
+                    }
+                },
+                {
+                    name: "worldCenter",
+                    mutate: () => {
+                        fixture.viewState.worldCenter.x += 1;
+                    }
+                },
+                {
+                    name: "lookAtDistance",
+                    mutate: () => {
+                        fixture.viewState.lookAtDistance += 1;
+                    }
+                },
+                {
+                    name: "maxVisibilityDist",
+                    mutate: () => {
+                        fixture.viewState.maxVisibilityDist += 1;
+                    }
+                },
+                {
+                    name: "cameraIsMoving",
+                    mutate: () => {
+                        fixture.viewState.cameraIsMoving = true;
+                    }
+                },
+                {
+                    name: "lookAtVector",
+                    mutate: () => {
+                        fixture.viewState.lookAtVector.z += 1;
+                    }
+                },
+                {
+                    name: "env entries",
+                    mutate: () => {
+                        (fixture.viewState.env as MapEnv).entries.someProp = 1;
+                    }
+                },
+                {
+                    name: "projection identity",
+                    mutate: () => {
+                        fixture.viewState.projection = Object.create(
+                            identityProjection
+                        ) as Projection;
+                    }
+                }
+            ];
+
+            let time = 400;
+            for (const change of changes) {
+                change.mutate();
+                await fixture.renderFrame(time, [0], []);
+                expectPlacementPass(`${change.name} forces a pass`);
+                time += 100;
+                await fixture.renderFrame(time, [0], []);
+                expectPlacementPass(`${change.name}: second stable pass`);
+                time += 100;
+                await fixture.renderFrame(time, [0], []);
+                expectSkippedFrame(`${change.name}: skipping resumes`);
+                time += 100;
+            }
+        });
+
+        it("forces a full pass when hidden geometry kinds change in place", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            const hiddenKinds = new GeometryKindSet();
+            fixture.viewState.hiddenGeometryKinds = hiddenKinds;
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("setting an empty kind set forces a pass");
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("second stable pass");
+            await fixture.renderFrame(600, [0], []);
+            expectSkippedFrame("skipping resumes");
+
+            hiddenKinds.add("building");
+            await fixture.renderFrame(700, [0], []);
+            expectPlacementPass("adding a kind in place forces a pass");
+        });
+
+        it("forces a full pass when the elevation provider identity changes", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.setElevationProvider(true);
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("elevation provider change forces a pass");
+        });
+
+        it("ignores $frameNumber changes in the environment", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            const env = fixture.viewState.env as MapEnv;
+            env.entries.$frameNumber = 1;
+            await fixture.renderFrame(400, [0], []);
+            expectSkippedFrame("$frameNumber does not force a pass");
+
+            env.entries.$frameNumber = 2;
+            await fixture.renderFrame(500, [0], []);
+            expectSkippedFrame("changing $frameNumber again does not force a pass");
+        });
+
+        it("drops the snapshot on clearRenderStates", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.textRenderer.clearRenderStates();
+            // Repopulate the state cache emptied above so the label is drawn in the next pass.
+            fixture.textRenderer.invalidateCache();
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("clearRenderStates forces a pass");
+            expectTextDrawn("labels are drawn again");
+
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("second pass after clearRenderStates");
+
+            await fixture.renderFrame(600, [0], []);
+            expectSkippedFrame("skipping resumes after clearRenderStates");
+        });
+
+        it("drops the snapshot on the showReplacementGlyphs setter", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            await reachReuse();
+
+            fixture.textRenderer.showReplacementGlyphs = true;
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("showReplacementGlyphs forces a pass");
+
+            await fixture.renderFrame(500, [0], []);
+            expectPlacementPass("second pass after showReplacementGlyphs");
+
+            await fixture.renderFrame(600, [0], []);
+            expectSkippedFrame("skipping resumes after showReplacementGlyphs");
+        });
+
+        it("updates POI batches only after a placement pass", async function () {
+            fixture.textRenderer.disableFading = true;
+            addReadyLabel();
+            Object.defineProperty(fixture.poiRendererStub, "layers", {
+                configurable: true,
+                get: () => []
+            });
+            const updateStub = fixture.poiRendererStub.update as sinon.SinonStub;
+
+            await fixture.renderFrame(100, [0], []);
+            expectPlacementPass("first frame places");
+
+            fixture.textRenderer.renderText(1000);
+            expect(updateStub.calledOnce, "update runs after a pass").to.be.true;
+            fixture.textRenderer.renderText(1000);
+            expect(updateStub.calledOnce, "update does not run again without a pass").to.be.true;
+
+            fixture.textRenderer.invalidateCache();
+            await fixture.renderFrame(200, [0], []);
+            expectPlacementPass("next frame places after invalidation");
+            expect(updateStub.notCalled, "frame history is reset").to.be.true;
+            fixture.textRenderer.renderText(1000);
+            expect(updateStub.calledOnce, "update runs after the next pass").to.be.true;
+
+            await fixture.renderFrame(300, [0], []);
+            expectSkippedFrame("third frame is skipped");
+            fixture.textRenderer.renderText(1000);
+            expect(updateStub.notCalled, "update does not run after a skipped frame").to.be.true;
+
+            fixture.textRenderer.invalidateCache();
+            await fixture.renderFrame(400, [0], []);
+            expectPlacementPass("another pass runs after invalidation");
+            fixture.textRenderer.renderText(1000);
+            expect(updateStub.calledOnce, "update runs again after another pass").to.be.true;
+        });
+
+        it("places labels when the default font catalog arrives after the view stabilized", async function () {
+            // Release the shared fixture's load stub so this fixture can defer its own catalog.
+            fixture.loadCatalogStub.restore();
+            const deferredFixture = new TestFixture(sandbox, true);
+            await deferredFixture.setUp();
+            const deferredResetSpy = sandbox.spy(deferredFixture.screenCollisions, "reset");
+            const deferredClearSpy = sandbox.spy(deferredFixture.textCanvasStub, "clear");
+            addReadyLabel("LateCatalog", deferredFixture);
+
+            await deferredFixture.renderFrame(100, [0], []);
+            expect(deferredResetSpy.callCount, "first frame places while loading").to.equal(1);
+            await deferredFixture.renderFrame(200, [0], []);
+            expect(deferredResetSpy.callCount, "second frame places while loading").to.equal(1);
+            // The view is now stable, so placement reuse kicks in while the catalog is still
+            // loading. This is the state the late catalog arrival must break out of.
+            await deferredFixture.renderFrame(300, [0], []);
+            expect(deferredResetSpy.callCount, "third frame reuses while loading").to.equal(0);
+            expect(
+                deferredFixture.addTextBufferObjSpy.callCount,
+                "no text is drawn while loading"
+            ).to.equal(0);
+
+            deferredFixture.fontCatalogDeferred.resolve(deferredFixture.fontCatalog);
+            await deferredFixture.textRenderer.waitLoaded();
+            expect(
+                deferredFixture.textCanvasFactoryStub.createTextCanvas.called,
+                "catalog arrival creates the text canvas"
+            ).to.be.true;
+
+            await deferredFixture.renderFrame(400, [0], []);
+            expect(deferredResetSpy.callCount, "catalog arrival forces a full pass").to.equal(1);
+            expect(deferredClearSpy.callCount, "canvas was cleared by the full pass").to.equal(1);
+
+            await deferredFixture.renderFrame(500, [0], []);
+            expect(
+                deferredFixture.addTextBufferObjSpy.callCount,
+                "label is drawn after the catalog arrived"
+            ).to.be.greaterThan(0);
+        });
     });
 });

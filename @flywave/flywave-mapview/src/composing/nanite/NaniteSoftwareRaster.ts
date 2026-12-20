@@ -118,6 +118,9 @@ import {
     BIN_DATA_STRIDE,
     BIN_META_STRIDE,
     getResolveViz,
+    INSTANCE_PREV_UVP,
+    INSTANCE_STRIDE,
+    INSTANCE_UVP,
     type GpuCutPipeline
 } from "./NaniteCutPipeline";
 import type { NaniteVelocityProvider } from "./NaniteSystem";
@@ -397,6 +400,11 @@ function rasterClearDispatch(width: number, height: number, tiled: boolean): num
     return [Math.ceil(width / groupPixels), Math.ceil(height / groupPixels), 1];
 }
 
+/** 深度快照整块拷贝的派发组数（8×8 工作组逐像素搬，与清屏内核同款——1D 组数会超 65535 上限） */
+export function depthSnapshotCopyDispatch(width: number, height: number): number[] {
+    return [Math.ceil(width / 8), Math.ceil(height / 8), 1];
+}
+
 /**
  * 可见性缓冲（8B/像素：depth u32 + payload u32）。写入路径三态，布局不变。
  *
@@ -424,6 +432,17 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
     readonly depthAttribute: StorageBufferAttribute;
     readonly payloadAttribute: StorageBufferAttribute;
     /**
+     * 逐像素 resolve 材质标签（单缓冲，无乒乓半区）：编码 = ((pipelineId + 1) << 12) | (材质号 + 1)，
+     * 0 = 未覆盖。光栅载荷遍的深度胜出者写入（emitRasterTriangle）；resolve 片元入口用它做
+     * 1 次 load + 比较的丢弃判定——旧版每个材质全屏 pass 的每个像素都要重跑可见簇记录 /
+     * 三角形 / 材质 run 查表链（≈15-20 次 storage 读），28 个材质 = 28× 全屏查表。
+     * 每帧 flipAndClear 清屏时整张清 0；缓存命中帧不清，与可见性缓冲半区一致地沿用上一填充帧。
+     * 融合（atomic-vec2u）路径原子写没有逐像素胜负判定点，不启用（null → resolve 回退旧查表链）。
+     */
+    readonly tagAttribute: StorageBufferAttribute;
+    readonly tagWrite: StorageNode | null = null;
+    readonly tagRead: StorageNode | null = null;
+    /**
      * 融合模式：每像素 [payload, depthBits] 交错的 u32 缓冲（4N 长度 = 前/后半区各
      * N 像素 × 2 槽，半区由 parity 选择，布局规则与非融合的 depth/payload 相同）
      */
@@ -436,6 +455,7 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
     private readonly m_clearVec: StorageNode | null = null;
     private readonly m_clearDepth: StorageNode | null = null;
     private readonly m_clearPayload: StorageNode | null = null;
+    private readonly m_clearTag: StorageNode | null = null;
     /**
      * UE r.Nanite.FastVisBufferClear（NaniteCullRaster.cpp:192-195，默认 1）：1 = FRasterClearCS
      * 默认置换（8×8 线程组，一线程一像素）；2 = RASTER_CLEAR_TILED（一线程 4×4 像素）。
@@ -489,10 +509,16 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
             ).toAtomic();
             this.packedPlain = storage(this.packedAttribute, "uint", this.pixelCount * 4);
             this.m_clearVec = storage(this.packedAttribute, "uvec2", this.pixelCount * 2);
+            this.tagAttribute = depthAttr; // 占位（融合路径不启用材质标签）
         } else {
             this.packedAttribute = depthAttr; // 占位（融合路径不使用）
             this.packedAtomic = this.depth;
             this.packedPlain = this.depthRead;
+            const tagAttr = new StorageBufferAttribute(this.pixelCount, 1, Uint32Array);
+            this.tagAttribute = tagAttr;
+            this.tagWrite = storage(tagAttr, "uint", this.pixelCount).toAtomic();
+            this.tagRead = storage(tagAttr, "uint", this.pixelCount).toReadOnly();
+            this.m_clearTag = storage(tagAttr, "uint", this.pixelCount);
         }
         this.m_uClearMaxX.value = width;
         this.m_uClearMaxY.value = height;
@@ -522,6 +548,9 @@ export class NaniteVisibilityBuffer implements NaniteRasterTarget {
             // 两遍 32 位回退：深度遍与载荷遍各一个缓冲，都清 0
             this.m_clearDepth?.element(index).assign(uint(0));
             this.m_clearPayload?.element(index).assign(uint(0));
+            // 材质标签为单缓冲（无半区）：整张清 0（见 tagAttribute 注释）
+            const raw = pixelPos.y.mul(uint(this.width)).add(pixelPos.x);
+            this.m_clearTag?.element(raw).assign(uint(0));
         }
     }
 
@@ -705,6 +734,37 @@ export class NaniteDepthBuffer implements NaniteRasterTarget {
         );
     }
 
+    /** 每个来源缓冲一枚拷贝内核（静态帧跳过：完整帧末尾整块快照，跳过帧直接读快照） */
+    private readonly m_copyKernels = new Map<StorageNode, ComputeNode>();
+
+    /**
+     * 把 source（另一深度缓冲的只读视图）整块拷进本缓冲的 compute 内核（按 source 缓存）。
+     * 阴影静态帧跳过用：完整帧末尾把共享光栅深度快照到每视图缓冲，跳过帧的深度写出三角
+     * 直接读快照，省掉整条软光栅流水线（UE 无对应内核——缓存整帧阴影深度的等价物）。
+     * 2×2 派发与清屏内核同款：2048² 的像素量按 1D 组数派发会超 maxComputeWorkgroupsPerDimension。
+     */
+    snapshotCopyKernelFrom(source: StorageNode): ComputeNode {
+        const existing = this.m_copyKernels.get(source);
+        if (existing !== undefined) {
+            return existing;
+        }
+        const target = this.m_clearDepth;
+        const width = this.width;
+        const height = this.height;
+        const kernel = Fn(() => {
+            const pos = globalId.xy.toVar();
+            const index = pos.y.mul(uint(width)).add(pos.x);
+            If(
+                pos.x.lessThan(uint(width)).and(pos.y.lessThan(uint(height))),
+                () => {
+                    target.element(index).assign(source.element(index));
+                }
+            );
+        })().computeKernel([8, 8, 1]);
+        this.m_copyKernels.set(source, kernel);
+        return kernel;
+    }
+
     /** 单元测试用：回读 [offsetPixels, offsetPixels + countPixels) 的深度字 */
     async readbackForTest(
         renderer: WebGPURenderer,
@@ -762,6 +822,12 @@ export interface NaniteRasterFrame {
      * MVP 在 CPU f64 里预算：viewProj × RTE 模型。不得用 ECEF 的
      * matrixWorld 混乘重基视图（坐标系混乘 = 严禁项）。 */
     models: Float32Array;
+    /** 本帧行表的 UVP / 上一帧 UVP（pipeline.lastUvpRows / lastPrevUvpRows；行号与
+     *  models 对齐）。onScenePass 把它们搬进逐实例矩阵块的 [48,64) / [32,48) 区间，
+     *  供 resolve 的逐实例速度（UVP 对重建）。阴影帧省略——阴影 pass 没有 velocity
+     *  MRT，占位写成模型矩阵即可（无人读）。 */
+    uvpRows?: Float32Array;
+    prevUvpRows?: Float32Array;
     /** 本请求的视图号（多视图合批：分箱组 / 行块按视图切片；单视图省略 = 0） */
     viewIndex?: number;
     /** 本请求首行的行号（多视图合批：view-major 行布局里该视图段的起点；单视图省略 = 0） */
@@ -829,6 +895,32 @@ export class NaniteSoftwareRaster {
      * 构建：只有两遍遮挡的后遍真的找回簇时才编译，不拖慢首帧。
      */
     private readonly m_postClusterKernel: Array<Partial<Record<RasterPass, ComputeNode>>> = [];
+    /**
+     * 合并光栅内核（普通组 = OPAQUE 双面非 MASK、非 BLEND）：
+     * 这些材质的逐组内核代码完全同构（同一套 64 线程全簇缓存置换、无 mask、无背面剔除），
+     * 唯一差别是分箱组号（binMeta 偏移 / resolve tag）。逐组各派发一个内核时，30 组 × 2 遍
+     * + 后遍 60 个 0-workgroup 间接派发仍要切管线/绑组（实测 ~1.8ms GPU，且在相机运动、
+     * CPU 掩码失效时全量恢复）。改为一次合并派发：前缀表（普通组 SWCount 排他前缀和）在工作
+     * 帧开头由 1 线程前缀内核写入，合并内核按 workgroup id 二分查表得到组号与组内条目号，
+     * 其余光栅逻辑与原逐组内核逐字相同。非普通组（MASK / 单面）仍走逐组内核。
+     */
+    private readonly m_plainGroups: number[] = [];
+    private m_plainFlagsAttr: StorageBufferAttribute | null = null;
+    private m_plainFlagsNode: StorageNode | null = null;
+    private m_plainKernelEnabled = false;
+    private m_mergedMainPrefixAttr: StorageBufferAttribute | null = null;
+    private m_mergedMainPrefixNode: StorageNode | null = null;
+    private m_mergedPostPrefixAttr: StorageBufferAttribute | null = null;
+    private m_mergedPostPrefixNode: StorageNode | null = null;
+    private m_mergedMainDispatchAttr: IndirectStorageBufferAttribute | null = null;
+    private m_mergedMainDispatchNode: StorageNode | null = null;
+    private m_mergedPostDispatchAttr: IndirectStorageBufferAttribute | null = null;
+    private m_mergedPostDispatchNode: StorageNode | null = null;
+    private readonly m_mergedMainKernels: Partial<Record<RasterPass, ComputeNode>> = {};
+    private readonly m_mergedPostKernels: Partial<Record<RasterPass, ComputeNode>> = {};
+    private m_mergedPrefixMainKernel: ComputeNode | null = null;
+    private m_mergedPrefixPostKernel: ComputeNode | null = null;
+    private m_mergedBuffersDeclared = false;
     private readonly m_groupCount: number;
     /** 构建内核时的组号 / 背面剔除开关（emitRasterTriangle 读取） */
     private m_groupIndex = 0;
@@ -850,7 +942,19 @@ export class NaniteSoftwareRaster {
     private readonly m_viewProjection = new Matrix4();
     /** 本帧要跑的光栅 pass 序列（融合 = 单遍；否则 depth → payload） */
     private readonly m_passes: RasterPass[];
+    /**
+     * 逐组软件光栅派发掩码（异步回读 binMeta 的 SWCount）：1 = 有软件段，0 = 空组。
+     * 与 pipeline.binGeneration 匹配时才可用于过滤派发——空组内核（0 workgroup 的间接派发）
+     * 每遍仍要切管线/绑组，complex 30 组 × 2 遍的批量里实测占 ~1.8ms GPU。
+     */
+    private m_mainGroupMask: Uint8Array | null = null;
+    private m_postGroupMask: Uint8Array | null = null;
+    private m_groupMaskGen = -1;
+    private m_lastSeenBinGen = -1;
+    private m_groupMaskReading = false;
     private readonly m_resolveMeshes: Mesh[] = [];
+    /** 与 m_resolveMeshes 平行：每个 resolve 网格对应的材质号（按组掩码隐藏空材质 pass 用） */
+    private readonly m_resolveMaterialIndex: number[] = [];
     /** HLOD 跨淡：resolve 材质的 screen-door 覆盖率（1 = 原始；创建时与逐帧更新共用） */
     private m_opacityFactor = 1;
     /** 跨淡细层一侧标记（图案取粗层补集） */
@@ -865,13 +969,10 @@ export class NaniteSoftwareRaster {
      * 用 resolve 已经算出的**逐像素真实世界点**（阴影查找同款）。null = 不注入覆盖。
      */
     private m_velocityProvider: NaniteVelocityProvider | null = null;
-    /**
-     * 逐像素速度节点构造器（provider 的绑定副本；provider 未实现该方法时为 null）。
-     * 绑定一次，构建期与后补 provider 时共用。
-     */
-    private m_velocityBuild: ((worldPos: any) => any) | null = null;
-    /** resolve 材质的逐像素 RTE 世界点（与材质一对一；供 provider 晚到/更换时重建 mrtNode） */
-    private readonly m_resolveVelocityWorldPos = new WeakMap<Material, any>();
+    /** provider.velocityMrtActive 的绑定快照（true = 场景 pass 现在带 velocity MRT） */
+    private m_velocityActive = false;
+    /** resolve 材质 → 速度节点构造闭包（构建期建一次；provider 晚到/更换时重建 mrtNode 用） */
+    private readonly m_resolveVelocityBuilders = new WeakMap<Material, () => any>();
     /**
      * 资产的 WPO 材质图（UE MaterialShader.EvaluateWorldPositionOffset 的本仓对应）；null = 资产没有
      * WPO，内核与 resolve 不生成任何 WPO 代码。
@@ -898,16 +999,21 @@ export class NaniteSoftwareRaster {
     readonly scratchAttr: StorageBufferAttribute;
     private readonly m_debug: StorageNode;
     /**
-     * 逐实例矩阵块的 stride（float）：[MVP 16 | 模型 16]。光栅内核与 resolve
-     * 读【同一份】——两侧的顶点屏幕位置必须同源同算式（UE：割/光栅与材质 pass
-     * 都用 View.TranslatedWorldToClip × 同一实例变换）。此前 resolve 用独立
+     * 逐实例矩阵块的 stride（float）：[MVP 16 | 模型 16 | PrevUVP 16 | CurrUVP 16]。
+     * 光栅内核与 resolve 读【同一份】——两侧的顶点屏幕位置必须同源同算式（UE：割/光栅
+     * 与材质 pass 都用 View.TranslatedWorldToClip × 同一实例变换）。此前 resolve 用独立
      * uniform m_uViewProj × 模型矩阵重算，而该 uniform 从未赋值（恒单位矩阵，
      * 移植首版起 9 个提交皆是）：三顶点"屏幕位置"落在视口外两万像素处，像素
      * 中心的重心永远算不出，每个像素退化成整三角形共用质心 UV 的一个纹素
      * （竖直边三角形的解析 mip 还会饱和到贴图平均色）。树叶小三角形质心恰在
      * 叶片上，树"看起来是绿的"把它盖住了；卡车大三角形直接黑底白噪。
+     *
+     * UVP 对（[32,64)）是逐实例速度的原料：resolve 的 velocity MRT 用
+     * PrevUVP×局部顶点 与 CurrUVP×局部顶点 的 NDC 差重建自身运动——相机-only
+     * 的速度（世界点 + ΔC）对移动模型是瞎的，移动的车在 FSR 下拖鬼影
+     * （UE NaniteDepthExport.usf:185 的 Current/Prev UVP 对形状）。
      */
-    private static readonly INSTANCE_MATRIX_STRIDE = 32;
+    private static readonly INSTANCE_MATRIX_STRIDE = 64;
     readonly m_mvpAttr: StorageBufferAttribute;
     private readonly m_mvp: ReturnType<typeof storage>;
 
@@ -940,6 +1046,73 @@ export class NaniteSoftwareRaster {
         this.pipelineId = pipelineId;
         this.m_uPipelineId.value = pipelineId;
         this.m_groupCount = Math.max(materials.length, pipeline.materialCountValue);
+        // 普通组分类（与 buildRasterKernel 的置换选择同口径）：BLEND 只走硬件段（无内核）；
+        // MASK = 像素可编程置换（32 线程 + 材质 mask 贴图，逐组内核）；单面材质需背面剔除
+        // （逐组内核）。其余 OPAQUE 双面材质同构 → 合并内核。
+        {
+            const plain: number[] = [];
+            for (let g = 0; g < this.m_groupCount; g++) {
+                const def = this.m_materials[g];
+                if (def?.alphaMode === "BLEND") continue;
+                const pixelProgrammable = def?.alphaMode === "MASK";
+                const backFaceCull = this.m_singleSidedMaterials.includes(g);
+                if (!pixelProgrammable && !backFaceCull) {
+                    plain.push(g);
+                }
+            }
+            const canMerge = !this.m_vis.depthOnly && pipeline.viewCount === 1 && plain.length > 0;
+            this.m_plainKernelEnabled = canMerge;
+            if (canMerge) {
+                this.m_plainGroups = plain;
+                const plainSet = new Set(plain);
+                this.m_plainFlagsAttr = new StorageBufferAttribute(
+                    this.m_groupCount,
+                    1,
+                    Uint32Array
+                );
+                const flagArr = this.m_plainFlagsAttr.array as Uint32Array;
+                for (let g = 0; g < this.m_groupCount; g++) {
+                    flagArr[g] = plainSet.has(g) ? 1 : 0;
+                }
+                this.m_plainFlagsNode = storage(
+                    this.m_plainFlagsAttr,
+                    "uint",
+                    this.m_groupCount
+                ).toReadOnly();
+                this.m_mergedMainPrefixAttr = new StorageBufferAttribute(
+                    this.m_groupCount + 1,
+                    1,
+                    Uint32Array
+                );
+                this.m_mergedMainPrefixNode = storage(
+                    this.m_mergedMainPrefixAttr,
+                    "uint",
+                    this.m_groupCount + 1
+                );
+                this.m_mergedPostPrefixAttr = new StorageBufferAttribute(
+                    this.m_groupCount + 1,
+                    1,
+                    Uint32Array
+                );
+                this.m_mergedPostPrefixNode = storage(
+                    this.m_mergedPostPrefixAttr,
+                    "uint",
+                    this.m_groupCount + 1
+                );
+                this.m_mergedMainDispatchAttr = new IndirectStorageBufferAttribute(
+                    3,
+                    1,
+                    Uint32Array
+                );
+                this.m_mergedMainDispatchNode = storage(this.m_mergedMainDispatchAttr, "uint", 3);
+                this.m_mergedPostDispatchAttr = new IndirectStorageBufferAttribute(
+                    3,
+                    1,
+                    Uint32Array
+                );
+                this.m_mergedPostDispatchNode = storage(this.m_mergedPostDispatchAttr, "uint", 3);
+            }
+        }
         this.scratchAttr = new StorageBufferAttribute(
             NaniteSoftwareRaster.SCRATCH_DEBUG_SLOTS,
             1,
@@ -958,14 +1131,28 @@ export class NaniteSoftwareRaster {
             : this.m_vis.fused
             ? ["fused"]
             : ["depth", "payload"];
-        // 每个光栅组（材质）一套内核：组号在构建期固定（UE 每个 raster bin 一个置换）
+        // 逐组内核只给非普通组构建（MASK / 单面）；BLEND 永不进软件段（无内核）；
+        // 普通组由合并内核处理（见 buildRasterKernel(merged=true)）
+        const plainSet = new Set(this.m_plainGroups);
         for (let g = 0; g < this.m_groupCount; g++) {
-            this.m_groupIndex = g;
             const kernels: Partial<Record<RasterPass, ComputeNode>> = {};
+            const def = this.m_materials[g];
+            if (def?.alphaMode === "BLEND" || (this.m_plainKernelEnabled && plainSet.has(g))) {
+                this.m_clusterKernel.push(kernels);
+                continue;
+            }
+            this.m_groupIndex = g;
             for (const pass of this.m_passes) {
                 kernels[pass] = this.buildRasterKernel(pass);
             }
             this.m_clusterKernel.push(kernels);
+        }
+        if (this.m_plainKernelEnabled) {
+            for (const pass of this.m_passes) {
+                this.m_mergedMainKernels[pass] = this.buildRasterKernel(pass, false, true);
+            }
+            this.m_mergedPrefixMainKernel = this.buildMergedPrefixKernel(false);
+            this.m_mergedPrefixPostKernel = this.buildMergedPrefixKernel(true);
         }
         // 每帧清零（必须先于一切光栅内核）：诊断计数器
         const debug = this.m_debug;
@@ -1035,6 +1222,93 @@ export class NaniteSoftwareRaster {
      * 变换里没有单独的抖动项）；软件路径若用未抖动矩阵派发，它整条不参与抖动：
      * TAA 累积不出抗锯齿（同屏硬件路由段边缘平滑、软件像素锯齿）。
      */
+    /**
+     * 异步回读主/后遍分箱的组 SWCount（binMeta），生成跳过空组派发的掩码。
+     * 只在分箱代数稳定（本帧与上帧相同 = 割/分箱缓存命中）时发起一次；代数变化立即视为掩码
+     * 失效（保守全量派发）。回读在途期间代数又变则丢弃结果，等下一次稳定帧重试。
+     */
+    private updateGroupMasks(renderer: WebGPURenderer): void {
+        const pipeline = this.m_pipeline;
+        const gen = pipeline.binGeneration;
+        if (gen !== this.m_lastSeenBinGen) {
+            // 本帧割/分箱刚重写：掩码不可信，等下一稳定帧再回读
+            this.m_lastSeenBinGen = gen;
+            return;
+        }
+        if (this.m_groupMaskReading || this.m_groupMaskGen === gen) {
+            return;
+        }
+        if (typeof renderer.getArrayBufferAsync !== "function") {
+            return;
+        }
+        const mainAttr = pipeline.binMetaAttr;
+        const postAttr = pipeline.binMetaPostAttr;
+        this.m_groupMaskReading = true;
+        Promise.all([
+            renderer.getArrayBufferAsync(mainAttr, null, 0, mainAttr.array.length * 4),
+            renderer.getArrayBufferAsync(postAttr, null, 0, postAttr.array.length * 4)
+        ]).then(
+            ([mainBuf, postBuf]) => {
+                this.m_groupMaskReading = false;
+                if (this.m_pipeline.binGeneration !== gen) {
+                    return; // 回读期间分箱又更新：结果过期
+                }
+                const main = new Uint32Array(mainBuf);
+                const post = new Uint32Array(postBuf);
+                const mainMask = new Uint8Array(Math.floor(main.length / BIN_META_STRIDE));
+                const postMask = new Uint8Array(Math.floor(post.length / BIN_META_STRIDE));
+                for (let g = 0; g < mainMask.length; g++) {
+                    mainMask[g] = main[g * BIN_META_STRIDE + 1] > 0 ? 1 : 0;
+                }
+                for (let g = 0; g < postMask.length; g++) {
+                    postMask[g] = post[g * BIN_META_STRIDE + 1] > 0 ? 1 : 0;
+                }
+                this.m_mainGroupMask = mainMask;
+                this.m_postGroupMask = postMask;
+                this.m_groupMaskGen = gen;
+            },
+            () => {
+                this.m_groupMaskReading = false;
+            }
+        );
+    }
+
+    /**
+     * 按当前组派发掩码隐藏没有软件光栅像素的材质的 resolve 网格。
+     * resolve 网格只着色可见性缓冲里本材质 tag 的像素；分箱主/后遍 SWCount 全为 0 的材质
+     * 不可能被写入任何像素（硬件路由段直接绘制，不经可见性缓冲/resolve），整条全屏 pass 可跳过。
+     * 掩码未就绪或与分箱代数不一致时保持 NaniteRenderer.update 设的全可见（保守路径）。
+     */
+    applyResolveMask(): void {
+        const gen = this.m_pipeline.binGeneration;
+        if (
+            this.m_groupMaskGen !== gen ||
+            this.m_mainGroupMask === null ||
+            this.m_postGroupMask === null
+        ) {
+            return;
+        }
+        const groups = this.m_groupCount;
+        const views = Math.max(1, Math.floor(this.m_mainGroupMask.length / groups));
+        for (let i = 0; i < this.m_resolveMeshes.length; i++) {
+            const m = this.m_resolveMaterialIndex[i];
+            let active = false;
+            for (let v = 0; v < views; v++) {
+                const gi = v * groups + m;
+                if (
+                    this.m_mainGroupMask[gi] !== 0 ||
+                    (gi < this.m_postGroupMask.length && this.m_postGroupMask[gi] !== 0)
+                ) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                this.m_resolveMeshes[i].visible = false;
+            }
+        }
+    }
+
     onScenePass(renderer: WebGPURenderer, camera: Camera): void {
         const frame = this.m_pendingFrame;
         if (!frame) {
@@ -1066,6 +1340,9 @@ export class NaniteSoftwareRaster {
         const stride = NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE;
         const blocks = this.m_mvpAttr.array as Float32Array;
         const models = frame.models;
+        // UVP 对（可选；阴影帧无 → 模型矩阵占位，无人读）
+        const uvpRows = frame.uvpRows;
+        const prevUvpRows = frame.prevUvpRows;
         const cap = this.m_maxRasterInstances - rowBase;
         const n = Math.min(frame.instanceCount, cap);
         for (let i = 0; i < n; i++) {
@@ -1099,6 +1376,15 @@ export class NaniteSoftwareRaster {
                 blocks[dst + col + 12] = a0 * m12 + a1 * m13 + a2 * m14 + a3 * m15;
             }
             blocks.set(models.subarray(ob, ob + 16), dst + 16);
+            // [32,48)=PrevUVP / [48,64)=CurrUVP：resolve 逐实例速度的 UVP 对。
+            // 无 uvpRows 的帧（阴影）用模型矩阵占位——阴影 pass 没有 velocity MRT。
+            if (uvpRows != null) {
+                blocks.set(uvpRows.subarray(ob, ob + 16), dst + 48);
+                blocks.set((prevUvpRows ?? uvpRows).subarray(ob, ob + 16), dst + 32);
+            } else {
+                blocks.set(models.subarray(ob, ob + 16), dst + 32);
+                blocks.set(models.subarray(ob, ob + 16), dst + 48);
+            }
         }
         this.m_mvpAttr.needsUpdate = true;
         // WPO 路径的 TranslatedWorldToClip（与上面的 CPU 预算 MVP 同一份相机矩阵）
@@ -1130,9 +1416,30 @@ export class NaniteSoftwareRaster {
         // 硬件段的簇由硬件绘制路径消费，不进软件光栅。
         // 诊断计数清零（先于一切光栅内核）与全部组内核合成一次提交：一次 compute 调用在
         // three r187 里就是一次独立命令缓冲 submit，逐内核提交在本机是 30-60µs 级固定开销。
+        this.updateGroupMasks(renderer);
+        const mainMask =
+            this.m_groupMaskGen === this.m_pipeline.binGeneration ? this.m_mainGroupMask : null;
         const dispatches: NaniteComputeDispatch[] = [{ node: this.m_debugKernel }];
+        if (this.m_plainKernelEnabled && this.m_mergedPrefixMainKernel !== null) {
+            this.declareMergedBuffers(renderer);
+            // 1 线程前缀内核先写合并派发参数（跨 dispatch 依赖：独立 compute 提交保证可见）
+            renderer.compute(this.m_mergedPrefixMainKernel);
+            for (const pass of this.m_passes) {
+                const kernel = this.m_mergedMainKernels[pass];
+                if (kernel) {
+                    dispatches.push({
+                        node: kernel,
+                        dispatchSize: this
+                            .m_mergedMainDispatchAttr as IndirectStorageBufferAttribute
+                    });
+                }
+            }
+        }
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
+                if (mainMask !== null && mainMask[vBase + g] === 0) {
+                    continue;
+                }
                 const kernel = this.m_clusterKernel[g]?.[pass];
                 if (kernel) {
                     dispatches.push({
@@ -1156,9 +1463,49 @@ export class NaniteSoftwareRaster {
         // 与主遍同一视图切片（m_activeView = 最近一次 onScenePass 的视图）
         const vBase = this.m_activeView * this.m_groupCount;
         this.m_uGroupBase.value = vBase;
+        const postMask =
+            this.m_groupMaskGen === this.m_pipeline.binGeneration ? this.m_postGroupMask : null;
+        if (postMask !== null) {
+            let active = false;
+            for (let g = 0; g < this.m_groupCount; g++) {
+                if (postMask[vBase + g] !== 0) {
+                    active = true;
+                    break;
+                }
+            }
+            if (!active) {
+                return; // 后遍分箱全空：整批跳过（常见：后遍无找回簇）
+            }
+        }
         const dispatches: NaniteComputeDispatch[] = [];
+        if (this.m_plainKernelEnabled && this.m_mergedPrefixPostKernel !== null) {
+            this.declareMergedBuffers(renderer);
+            renderer.compute(this.m_mergedPrefixPostKernel);
+            this.m_groupIndex = 0;
+            for (const pass of this.m_passes) {
+                let kernel = this.m_mergedPostKernels[pass];
+                if (!kernel) {
+                    kernel = this.m_mergedPostKernels[pass] = this.buildRasterKernel(
+                        pass,
+                        true,
+                        true
+                    );
+                }
+                dispatches.push({
+                    node: kernel,
+                    dispatchSize: this.m_mergedPostDispatchAttr as IndirectStorageBufferAttribute
+                });
+            }
+        }
         for (const pass of this.m_passes) {
             for (let g = 0; g < this.m_groupCount; g++) {
+                if (postMask !== null && postMask[vBase + g] === 0) {
+                    continue;
+                }
+                const def = this.m_materials[g];
+                if (def?.alphaMode === "BLEND" || this.isPlainGroup(g)) {
+                    continue;
+                }
                 let kernels = this.m_postClusterKernel[g];
                 if (!kernels) {
                     kernels = {};
@@ -1192,8 +1539,19 @@ export class NaniteSoftwareRaster {
         for (const group of this.m_postClusterKernel) {
             nodes.push(...Object.values(group));
         }
+        nodes.push(...Object.values(this.m_mergedMainKernels));
+        nodes.push(...Object.values(this.m_mergedPostKernels));
+        if (this.m_mergedPrefixMainKernel) nodes.push(this.m_mergedPrefixMainKernel);
+        if (this.m_mergedPrefixPostKernel) nodes.push(this.m_mergedPrefixPostKernel);
         nodes.push(...this.m_vis.computeNodes);
         return nodes.filter((node): node is ComputeNode => node != null);
+    }
+
+    /** 该组是否属于合并内核处理的普通组（OPAQUE 双面非 MASK） */
+    private isPlainGroup(g: number): boolean {
+        return (
+            this.m_plainFlagsAttr !== null && (this.m_plainFlagsAttr.array as Uint32Array)[g] === 1
+        );
     }
 
     /** 内核至少派发过一次（未派发时 scratch 缓冲在 GPU 上还不存在，不能回读） */
@@ -1213,21 +1571,19 @@ export class NaniteSoftwareRaster {
     }
 
     /**
-     * 速度 MRT 提供者（`ViewRenderManager`）。resolve 材质的 `positionNode` 是相机射线在
-     * 常数 NDC 深度 z0 平面上的点（`buildResolveMeshes` 的着色近似），用它算速度会把
-     * 平移项按 z0 放大：z0 被 `Math.max(0.02, …)` 钳到 25 m（near=0.5），实测 108 m 树冠
-     * 偏 4.1×、499 m 偏 19×。这里给每个 resolve 材质挂**材质级 velocity MRT 覆盖**，用
-     * resolve 已算好的逐像素真实世界点（与阴影查找同一个点）。
+     * 速度 MRT 提供者（`ViewRenderManager`）。resolve/硬件段的 velocity 不再走「世界点 +
+     * 相机项」公式——那对移动模型是瞎的：相机-only 速度把上一帧位置按 `p + ΔC` 重建
+     * （map 几何静止的合同），物体自身位移 ΔO 完全不在里面，移动的车在 FSR 下沿运动
+     * 方向拖一条鬼影。现在的逐实例速度 = 本帧 UVP 行 × 局部顶点 与 INSTANCE_PREV_UVP
+     * 行 × 局部顶点的 NDC 差（UE NaniteDepthExport.usf:185 的 Current/Prev UVP 对形状），
+     * provider 只作为「场景 pass 现在是否带 velocity MRT」的门（velocityMrtActive）。
      *
      * provider 晚到/更换时对已建材质原地重建（`needsUpdate`）；正常时序下
      * `MapView.updateNaniteInstances` 在第一次 Nanite 帧之前注入，构建期即可生效。
      */
     setVelocityProvider(provider: NaniteVelocityProvider | null): void {
-        // Bind at extraction: an unbound method reference is flagged by lint and
-        // would lose the manager's `this`.
-        const build = provider?.buildPerPixelVelocityNode?.bind(provider) ?? null;
-        this.m_velocityProvider = build != null ? provider : null;
-        this.m_velocityBuild = build;
+        this.m_velocityProvider = provider;
+        this.m_velocityActive = provider?.velocityMrtActive === true;
         this.applyResolveVelocityMrt();
     }
 
@@ -1236,12 +1592,48 @@ export class NaniteSoftwareRaster {
         for (const mesh of this.m_resolveMeshes) {
             const material = mesh.material as Material | null;
             if (material == null) continue;
-            const worldPos = this.m_resolveVelocityWorldPos.get(material);
-            const build = this.m_velocityBuild;
-            const velocity = build != null && worldPos != null ? build(worldPos) : null;
+            const build = this.m_resolveVelocityBuilders.get(material);
+            const velocity = build != null && this.m_velocityActive ? build() : null;
             (material as MrtMaterial).mrtNode = velocity != null ? mrt({ velocity }) : null;
             material.needsUpdate = true;
         }
+    }
+
+    /**
+     * resolve 的逐实例速度节点：`UVP × 局部顶点` 与 `PrevUVP × 局部顶点` 的 NDC 差
+     * （UE NaniteDepthExport.usf:185 用 SvPosition + depth 走同一对 UVP 重建；本仓
+     * resolve 手里就是局部顶点，直接正算，不需要从深度反解）。矩阵从逐实例矩阵块的
+     * [32,48) / [48,64) 区间读（onScenePass 从 pipeline 行表搬运；两支都是 unjittered
+     * ——MVP 行带场景 pass 抖动，不能进速度）。
+     *
+     * @param instanceBlock - 本像素可见簇的实例矩阵块基址（inst × INSTANCE_MATRIX_STRIDE）
+     * @param local0-2 - 三顶点未位移局部位置（风摆位移不进速度，与旧世界点公式同口径）
+     * @param rawBary - 原始屏幕重心系数（e/area）：NDC 沿屏幕线性，用它们插值精确；
+     *                  透视校正权重（w0..w2）是世界点专用，对 NDC 再做一次 = 二次除 w
+     */
+    private buildResolveVelocityNode(
+        instanceBlock: Node,
+        local0: Node,
+        local1: Node,
+        local2: Node,
+        rawBary: readonly [Node, Node, Node]
+    ): any {
+        const prevUvp = mat4FromStorage(this.m_mvp, instanceBlock.add(uint(32)));
+        const currUvp = mat4FromStorage(this.m_mvp, instanceBlock.add(uint(48)));
+        const ndcAt = (mat: Node, local: Node): Node => {
+            const c = mat.mul(vec4(local, 1.0));
+            return c.xyz.div(c.w);
+        };
+        return rawBary[0]
+            .mul(ndcAt(currUvp, local0))
+            .add(rawBary[1].mul(ndcAt(currUvp, local1)))
+            .add(rawBary[2].mul(ndcAt(currUvp, local2)))
+            .sub(
+                rawBary[0]
+                    .mul(ndcAt(prevUvp, local0))
+                    .add(rawBary[1].mul(ndcAt(prevUvp, local1)))
+                    .add(rawBary[2].mul(ndcAt(prevUvp, local2)))
+            );
     }
 
     /**
@@ -1466,7 +1858,8 @@ export class NaniteSoftwareRaster {
         visibleIndex: Node,
         backFaceCull: boolean,
         forceScanline: boolean,
-        laneActive: Node
+        laneActive: Node,
+        resolveTag: Node | null
     ): void {
         const vis = this.m_vis;
         const viewport = this.m_uViewport;
@@ -1611,6 +2004,13 @@ export class NaniteSoftwareRaster {
                         atomicMax(vis.depth.element(pixelIndex), depthInt);
                     } else {
                         atomicStore(vis.payload.element(pixelIndex), payload);
+                        // 材质标签跟随载荷一起写（仅深度胜出者到这里）：resolve 入口单次 load 判定丢弃
+                        if (resolveTag !== null && vis.depthOnly === false) {
+                            const tagWrite = vis.tagWrite;
+                            if (tagWrite !== null) {
+                                atomicStore(tagWrite.element(pixelIndex.sub(curBase)), resolveTag);
+                            }
+                        }
                     }
                     wrote.addAssign(uint(1));
                 });
@@ -1675,7 +2075,61 @@ export class NaniteSoftwareRaster {
      *     一轮（UNROLL，j < NANITE_MAX_CLUSTER_TRIANGLES），一线程一三角形，从缓存取三个顶点。
      *     本仓：workgroupArray('vec4', 256) + workgroupBarrier（three r187 的 var<workgroup>）。
      */
-    private buildRasterKernel(pass: RasterPass, post = false): ComputeNode {
+    /**
+     * 合并内核的前缀表内核（单线程）：对普通组按 SWCount 做排他前缀和写入 prefix[0..M]，
+     * 并把总条目数写进合并间接派发参数 [total, 1, 1]（主/后遍各一套）。
+     */
+    private buildMergedPrefixKernel(post: boolean): ComputeNode {
+        const M = this.m_groupCount;
+        const binMeta = post ? this.m_pipeline.binMetaPostNode : this.m_pipeline.binMetaNode;
+        const flags = this.m_plainFlagsNode as StorageNode;
+        const prefix = (
+            post ? this.m_mergedPostPrefixNode : this.m_mergedMainPrefixNode
+        ) as StorageNode;
+        const dispatch = (
+            post ? this.m_mergedPostDispatchNode : this.m_mergedMainDispatchNode
+        ) as StorageNode;
+        return Fn(() => {
+            If(instanceIndex.equal(uint(0)), () => {
+                const acc = uint(0).toVar();
+                for (let g = 0; g < M; g++) {
+                    prefix.element(uint(g)).assign(acc);
+                    If(flags.element(uint(g)).notEqual(uint(0)), () => {
+                        acc.addAssign(binMeta.element(uint(g * BIN_META_STRIDE + 1)));
+                    });
+                }
+                prefix.element(uint(M)).assign(acc);
+                dispatch.element(uint(0)).assign(acc);
+                dispatch.element(uint(1)).assign(uint(1));
+                dispatch.element(uint(2)).assign(uint(1));
+            });
+        })().compute(1);
+    }
+
+    /** 合并内核的间接缓冲须在首次 compute 绑定前按最终用途创建（同 GpuCutPipeline.declareBuffers） */
+    private declareMergedBuffers(renderer: WebGPURenderer): void {
+        if (this.m_mergedBuffersDeclared || this.m_mergedMainDispatchAttr === null) {
+            return;
+        }
+        this.m_mergedBuffersDeclared = true;
+        const backend = (
+            renderer as unknown as {
+                backend?: {
+                    createIndirectStorageAttribute?: (attr: unknown) => void;
+                };
+            }
+        ).backend;
+        const declare = backend?.createIndirectStorageAttribute?.bind(backend);
+        if (!declare) {
+            return;
+        }
+        declare(this.m_mergedMainDispatchAttr);
+        if (this.m_mergedPostDispatchAttr !== null) {
+            declare(this.m_mergedPostDispatchAttr);
+        }
+    }
+
+    private buildRasterKernel(pass: RasterPass, post = false, merged = false): ComputeNode {
         // post = 后遍：消费后遍分箱（UE PostPassBinning 的 BinningData），主遍读主遍分箱
         const binMeta = post ? this.m_pipeline.binMetaPostNode : this.m_pipeline.binMetaNode;
         const binData = post ? this.m_pipeline.binDataPostNode : this.m_pipeline.binDataNode;
@@ -1683,12 +2137,21 @@ export class NaniteSoftwareRaster {
         const positions = this.m_vertex.positions;
         const uvsNode = this.m_vertex.uvs;
         const group = this.m_groupIndex;
+        // 材质标签值（与 resolve 材质的期望值同一编码）：只在非融合可见性缓冲的载荷遍写入
+        const visTagWrite = this.m_vis.depthOnly ? null : this.m_vis.tagWrite;
+        const resolveTagConst =
+            visTagWrite === null || merged ? null : uint(this.resolveTagOf(group));
+        const prefixNode = merged
+            ? post
+                ? this.m_mergedPostPrefixNode
+                : this.m_mergedMainPrefixNode
+            : null;
         const viewport = this.m_uViewport;
         // UE IsPixelProgrammableRaster = bUsesPixelDepthOffset || bMasked
-        const pixelProgrammable = this.m_materials[group]?.alphaMode === "MASK";
+        const pixelProgrammable = !merged && this.m_materials[group]?.alphaMode === "MASK";
         const threadGroupSize = pixelProgrammable ? 32 : 64;
         // UE SetupTriangle< NANITE_SUBPIXEL_SAMPLES, !NANITE_TWO_SIDED >：单面材质剔除背面
-        const backFaceCull = this.m_singleSidedMaterials.includes(group);
+        const backFaceCull = !merged && this.m_singleSidedMaterials.includes(group);
         // 诊断计数（payload 遍不记账，避免两遍重复累计）
         const dbg = pass === "payload" ? null : this.m_debug;
         const diag: RasterDiag = {
@@ -1705,12 +2168,46 @@ export class NaniteSoftwareRaster {
         return Fn(() => {
             // FetchClusterRef<false>(GroupIndex)：本组的 ClusterOffset + 组内条目号。
             // 组基址 = uGroupBase（多视图合批按视图切片，onScenePass/dispatchPost 设置）；
-            // 单视图恒 0 → 组号 = 材质号，与旧布局一致
-            const entryBase = binMeta
-                .element(this.m_uGroupBase.add(uint(group)).mul(uint(BIN_META_STRIDE)))
-                .add(workgroupId.x)
-                .mul(uint(BIN_DATA_STRIDE))
-                .toVar();
+            // 单视图恒 0 → 组号 = 材质号，与旧布局一致。
+            // 合并内核：workgroup id = 扁平条目号，在前缀表上二分得到普通组号 g 与组内条目号
+            let groupNode: Node = uint(group);
+            let localEntry: Node = workgroupId.x;
+            if (merged) {
+                const w = workgroupId.x;
+                const M = this.m_groupCount;
+                const pfx = prefixNode as StorageNode;
+                const lo = uint(0).toVar();
+                const hi = uint(M).toVar();
+                const steps = Math.ceil(Math.log2(Math.max(2, M)));
+                for (let s = 0; s < steps; s++) {
+                    const mid = lo.add(hi).shiftRight(uint(1)).toVar();
+                    If(pfx.element(mid).lessThanEqual(w), () => {
+                        lo.assign(mid);
+                    }).Else(() => {
+                        hi.assign(mid);
+                    });
+                }
+                groupNode = lo.toVar();
+                localEntry = w.sub(pfx.element(groupNode)).toVar();
+            }
+            const resolveTag = merged
+                ? visTagWrite === null
+                    ? null
+                    : uint((this.pipelineId + 1) * 4096)
+                          .add(groupNode)
+                          .add(uint(1))
+                : resolveTagConst;
+            const entryBase = merged
+                ? binMeta
+                      .element(groupNode.mul(uint(BIN_META_STRIDE)))
+                      .add(localEntry)
+                      .mul(uint(BIN_DATA_STRIDE))
+                      .toVar()
+                : binMeta
+                      .element(this.m_uGroupBase.add(uint(group)).mul(uint(BIN_META_STRIDE)))
+                      .add(localEntry)
+                      .mul(uint(BIN_DATA_STRIDE))
+                      .toVar();
             const visibleIndex = binData.element(entryBase).toVar();
             const packed = binData.element(entryBase.add(uint(1))).toVar();
             // TriRange.Start / Num
@@ -1850,7 +2347,8 @@ export class NaniteSoftwareRaster {
                             visibleIndex,
                             backFaceCull,
                             false,
-                            active
+                            active,
+                            resolveTag
                         );
                     }
                 );
@@ -1895,7 +2393,8 @@ export class NaniteSoftwareRaster {
                                 visibleIndex,
                                 backFaceCull,
                                 true,
-                                triValid
+                                triValid,
+                                resolveTag
                             );
                         });
                     }
@@ -1917,6 +2416,15 @@ export class NaniteSoftwareRaster {
         return uint(y).mul(uint(this.m_vis.width)).add(uint(x));
     }
 
+    /**
+     * 逐像素 resolve 材质标签编码：((pipelineId + 1) << 12) | (材质号 + 1)（0 保留给"未覆盖"）。
+     * 光栅载荷遍写（buildRasterKernel 的 resolveTagOf(group)）与 resolve 材质期望值
+     * （resolveTagOf(m)）共用同一式；pipelineId ≤ 63、材质号 < 4095，不越 32 位。
+     */
+    private resolveTagOf(materialIndex: number): number {
+        return (((this.pipelineId + 1) << 12) | (materialIndex + 1)) >>> 0;
+    }
+
     private buildResolveMeshes(): void {
         if (this.m_resolveMeshes.length > 0) return;
         const M = this.m_pipeline.materialCountValue;
@@ -1926,12 +2434,15 @@ export class NaniteSoftwareRaster {
         const vis = this.m_vis;
         const visDepth = vis.fused ? vis.packedPlain : vis.depthRead;
         const visPayload = vis.fused ? vis.packedPlain : vis.payloadRead;
+        const tagRead = vis.tagRead;
+        // 原始像素下标（不带 parity 半区）：材质标签为单缓冲，按它索引
+        const rawPixel = this.pixelIndex().toVar();
         // cur 半区基址节点（引用共享 parity uniform，运行时取值）
         const visCurBase = vis.parity.mul(uint(vis.pixelCount));
         // fused：每像素对占 2 槽（payload 在 2i、depth 在 2i+1），resolve 索引 ×2
         const resolveIdxBase = vis.fused
-            ? this.pixelIndex().add(visCurBase).mul(uint(2))
-            : this.pixelIndex().add(visCurBase);
+            ? rawPixel.add(visCurBase).mul(uint(2))
+            : rawPixel.add(visCurBase);
         const uViewport = this.m_uViewport;
         // 逐实例矩阵块（与光栅内核同一份 storage）：前 16 = MVP，后 16 = 模型
         const instanceStride = uint(NaniteSoftwareRaster.INSTANCE_MATRIX_STRIDE);
@@ -1983,15 +2494,45 @@ export class NaniteSoftwareRaster {
             const ndc = vec3(positionGeometry.xy, this.m_uResolveDepth);
             const viewPoint = cameraProjectionMatrixInverse.mul(vec4(ndc, 1.0));
             const viewPosition = viewPoint.xyz.div(viewPoint.w);
-            material.vertexNode = vec4(ndc, 1.0);
+            // 空材质 GPU 早退：该材质在主遍/后遍分箱里的 SWCount 全 0 时，放大——把全屏三角形
+            // 塌缩成零面积退化三角形（三个顶点同一裁剪坐标），光栅阶段直接丢弃，不产生任何
+            // fragment。分箱计数在本帧 binning 时已写进 binMeta（GPU 常驻），所以无 CPU 回读
+            // 延迟——相机运动、CPU 掩码失效的帧也照样跳过空材质的全屏片元开销。
+            if (this.m_pipeline.viewCount === 1) {
+                const mainSw = this.m_pipeline.binMetaNode.element(uint(m * BIN_META_STRIDE + 1));
+                const postSw = this.m_pipeline.binMetaPostNode.element(
+                    uint(m * BIN_META_STRIDE + 1)
+                );
+                const materialActive = mainSw.add(postSw).greaterThan(uint(0));
+                material.vertexNode = select(
+                    materialActive,
+                    vec4(ndc, 1.0),
+                    vec4(0.0, 0.0, 0.0, 1.0)
+                );
+            } else {
+                material.vertexNode = vec4(ndc, 1.0);
+            }
             material.positionNode = this.m_uInvModel.mul(
                 cameraWorldMatrix.mul(vec4(viewPosition, 1.0))
             ).xyz;
+            // 材质标签（非融合路径）：片元入口首句丢弃 —— 非本材质像素只做 1 次标签 load + 比较，
+            // 不读深度/载荷、不跑可见簇解码（旧版每个材质全屏 pass 的每个像素都要重跑查表链）
+            const tagExpected = uint(this.resolveTagOf(m));
+            const tagVar = tagRead !== null ? tagRead.element(rawPixel).toVar() : null;
             // 深度直出可见性缓冲的 NDC z：reversed 深度缓冲（reversedDepthBuffer）
-            // 下硬件比较 GreaterEqual（大=近），与割投影同一 convention，直出即可
-            material.depthNode = uintBitsToFloat(
-                visDepth.element(resolveIdxBase.add(vis.fused ? uint(1) : uint(0)))
-            );
+            // 下硬件比较 GreaterEqual（大=近），与割投影同一 convention，直出即可。
+            // depthNode 是 WGSL 片元函数的第一个输出，丢弃检查放在它里面最先执行。
+            material.depthNode =
+                tagVar !== null
+                    ? Fn(() => {
+                          Discard(tagVar.notEqual(tagExpected));
+                          return uintBitsToFloat(
+                              visDepth.element(resolveIdxBase.add(vis.fused ? uint(1) : uint(0)))
+                          );
+                      })()
+                    : uintBitsToFloat(
+                          visDepth.element(resolveIdxBase.add(vis.fused ? uint(1) : uint(0)))
+                      );
 
             // vis-buffer 逐像素属性获取链（每 mesh 只建一次，全部中间量 toVar
             // 共享）：payload → 段校验（Discard）→ 打包索引剥实例位 → 顶点池 →
@@ -2012,19 +2553,23 @@ export class NaniteSoftwareRaster {
             // 材质 m 的光栅组写下的像素（内核按组派发），不需要再逐像素比对材质。
             const record = this.readVisibleCluster(visibleVar);
             const decoded = this.decodeTriangle(record, triVar);
-            // 只画本材质的像素：可见性缓冲是全部光栅组共用的，每个像素只有一个胜出三角形；
-            // 材质 m 的全屏网格必须丢掉属于别的材质的像素，否则会用 m 的贴图去采别人的 UV
-            // （UE NaniteShadeBinning：像素按三角形所属的 raster bin 分进各材质的着色 bin）
-            // toVar：同一像素的 alphaTest / color / 法线链都会用材质号，固定展开的
-            // run 查表不能在每个引用点重复展开
-            const matVar = this.triangleMaterial(record, triVar).toVar();
-            const discardCheck = () =>
-                Discard(
-                    payloadVar
-                        .equal(uint(0))
-                        .or(idVar.notEqual(this.m_uPipelineId))
-                        .or(matVar.notEqual(uint(m)))
-                );
+            // 只画本材质的像素：非融合路径由片元入口的材质标签判定（tagVar 已在上方 depthNode
+            // 处先行 Discard；这里复用同一 tagVar 再兜一道，不额外读存储），旧的每像素
+            // 可见簇→三角形→材质 run 查表链只在融合路径保留（融合原子写无逐像素胜负点）。
+            const discardCheck =
+                tagVar !== null
+                    ? () => Discard(tagVar.notEqual(tagExpected))
+                    : (() => {
+                          // 融合路径旧链：toVar 共享，固定展开的 run 查表只算一次
+                          const matVar = this.triangleMaterial(record, triVar).toVar();
+                          return () =>
+                              Discard(
+                                  payloadVar
+                                      .equal(uint(0))
+                                      .or(idVar.notEqual(this.m_uPipelineId))
+                                      .or(matVar.notEqual(uint(m)))
+                              );
+                      })();
             // 打包索引必须先剥实例位（低 24 位 = arena 全局槽位）——直接
             // 用打包值读属性存储，inst≥1 的树全部越界（WebGPU OOB 返回 0）
             // → UV/法线垃圾 → 颜色噪点团（近景树叶平坦噪点的根因；光栅
@@ -2145,23 +2690,28 @@ export class NaniteSoftwareRaster {
             // 变暗像素 7.7% vs 46%）。UE 的 compute 材质 pass 用 VisBuffer 重建的 PixelPosition。
             const worldPosPx = perspSample(shifted.c, worldPos0, worldPos1, worldPos2).toVar();
             material.receivedShadowPositionNode = worldPosPx;
-            // 速度 MRT 覆盖（材质级 mrtNode）：同一个逐像素世界点必须同时喂给速度。
-            // 不然 three 会用 positionNode 的 z0 平面假点——那是着色近似（fog/IBL 距离），
-            // 平移项会按 z0 放大（z0 = clamp(均值原点 NDC z, [0.02, 0.98])，near=0.5 时下限
-            // 25 m；实测 108 m 树冠偏 4.1×、499 m 偏 19×）。UE 的 Nanite 速度同样是逐像素
-            // 从 SvPosition + VisBuffer 深度重建（NaniteVertexDeformation.ush:348、
-            // NaniteDepthExport.usf:185），与本点等价（深度 = 三顶点 clip z 的透视插值）。
+            // 逐实例速度（UVP 对重建）：上一帧位置 = PrevUVP × 局部顶点、本帧位置 =
+            // CurrUVP × 局部顶点（两支 unjittered；MVP 行带场景 pass 抖动，不能进速度）。
+            // NDC 沿屏幕线性 ⇒ 原始屏幕重心系数插值精确（透视校正权重是世界点专用，
+            // 对 NDC 再做一次 = 二次除 w）。UE 同位：NaniteVertexDeformation.ush:348、
+            // NaniteDepthExport.usf:185（SvPosition + depth 的 UVP 对重建）。
             //
-            // 与 UE 的有意偏离（WPO）：NaniteExportGBuffer.usf:125 原文
-            //   "Don't output velocity here for WPO clusters, as their velocity must be
-            //    calculated in the base pass."
-            // ——UE 的 depth-export 给 WPO 簇写 0，随后 base pass 的逐顶点
-            // LocalToWorld/PrevLocalToWorld 会覆盖它。flywave 的 resolve 就是最终着色，
-            // 没有后续 base pass；写 0 会让风摆像素在相机运动时完全不重投影，比现状更差。
-            // 因此这里保留相机项（WPO 位移按当前帧求值，风摆运动本身仍不进速度）。
-            this.m_resolveVelocityWorldPos.set(material, worldPosPx);
-            if (this.m_velocityBuild != null) {
-                const velocity = this.m_velocityBuild(worldPosPx);
+            // 与 UE 的有意偏离（WPO）保持既有口径：NaniteExportGBuffer.usf:125 "Don't
+            // output velocity here for WPO clusters, as their velocity must be calculated
+            // in the base pass." ——UE 在 depth-export 给 WPO 簇写 0、由 base pass 的逐顶点
+            // LocalToWorld/PrevLocalToWorld 覆盖；flywave 的 resolve 就是最终着色，没有
+            // 后续 base pass，写 0 会让风摆像素在相机运动时完全不重投影（比现状更差）。
+            // 这里用未位移局部顶点过 UVP 对 ⇒ 相机项保留、风摆位移本身不进速度。
+            const rawBary = [
+                e1c.div(safeAreaVar),
+                e2c.div(safeAreaVar),
+                e0c.div(safeAreaVar)
+            ] as const;
+            const velocityBuilder = (): any =>
+                this.buildResolveVelocityNode(instanceBlock, local0, local1, local2, rawBary);
+            this.m_resolveVelocityBuilders.set(material, velocityBuilder);
+            if (this.m_velocityActive) {
+                const velocity = velocityBuilder();
                 if (velocity != null) {
                     (material as MrtMaterial).mrtNode = mrt({ velocity });
                 }
@@ -2323,6 +2873,7 @@ export class NaniteSoftwareRaster {
             // 见 onScenePass
             mesh.onBeforeRender = (r, _s, cam) => this.onScenePass(r, cam);
             this.m_resolveMeshes.push(mesh);
+            this.m_resolveMaterialIndex.push(m);
         }
     }
 }

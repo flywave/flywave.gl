@@ -321,6 +321,30 @@ export class ViewRenderManager implements IViewRenderManager {
     private m_velocityPrevGeoCamera?: THREE.Vector3;
     private m_velocityCameraDelta = new THREE.Vector3();
     private m_velocityTranslation?: any;
+    /**
+     * Per-object velocity state feeding the scene pass's velocity MRT entry:
+     * every DRAWN mesh auto-registers (WeakMap, key = `frame.object` — no
+     * parent walk, no opt-in). The entry's previous position comes from the
+     * object's RTE matrixWorld AS RENDERED LAST TIME, re-anchored into the
+     * current RTE frame — a moving model's own displacement folds in, while a
+     * static object's re-anchored matrix equals its current modelWorldMatrix
+     * exactly, so the reprojection degenerates to the camera-only formula.
+     * This replaces the per-object velocity nodes removed earlier (their
+     * JS-side uniform pairs desynced from per-object uploads in the batched
+     * tile scene): ONE shared uniform swapped per draw — the proven `uPickId`
+     * mechanism, and `renderId` keeps multi-draw frames from advancing the
+     * stored matrix mid-render.
+     *
+     * UE shape (RendererScene.cpp:3318 FSceneVelocityData::StartFrame): a
+     * per-component PreviousLocalToWorld map rolled per frame, GPU primitive
+     * data re-uploaded only on the frame after a move, entries unused for 10
+     * frames trimmed. Ours rolls per draw instead — there is no GPUScene
+     * upload to save, and mesh churn cleans up through the WeakMap itself.
+     */
+    private readonly m_objectVelocityState = new WeakMap<
+        THREE.Object3D,
+        { matrix: THREE.Matrix4; camera: THREE.Vector3; renderId: number }
+    >();
     private buildingColorPassNode?: ReturnType<typeof pass>;
     /** Outline-only mask pass (OUTLINE_LAYER_BIT objects, fresh depth buffer). */
     private outlineMaskPassNode?: ReturnType<typeof pass>;
@@ -374,6 +398,21 @@ export class ViewRenderManager implements IViewRenderManager {
      * displacement `C0 - C1` is added to this frame's position as is.
      * `updateCameraTranslation` supplies it; under pure rotation it is ~0
      * and the reprojection reduces to the previous behaviour.
+     *
+     * PER-OBJECT TERM (2026-12-18). The formula above still assumed every
+     * drawn object is static — a self-moving model's displacement was absent
+     * and it dragged a ghost along its motion path. The entry now reads the
+     * object's previous RTE modelMatrix from `m_objectVelocityState` (every
+     * drawn mesh auto-registers; ONE shared OBJECT-stage uniform swapped per
+     * draw — the `uPickId` mechanism that demonstrably survives the batched
+     * tile scene where per-material uniform nodes did not). p1 becomes
+     *     p1 = MGeo_prev · x − C1 = prevModel · x + ΔC
+     * and for a static object the re-anchored prevModel equals this frame's
+     * modelWorldMatrix, so the reprojection degenerates to the formula above
+     * — the tile scene is unchanged. UE keeps the same per-primitive previous
+     * transforms for all primitives and derives `bOutputVelocity` from the
+     * transform delta (RendererScene.cpp:3350 GetPrimitiveUniformShader
+     * Parameters_RenderThread); no opt-in exists there either.
      */
     private ensureCameraVelocity(): any {
         if (this.m_cameraVelocity == null) {
@@ -399,12 +438,30 @@ export class ViewRenderManager implements IViewRenderManager {
                 NodeUpdateType.FRAME
             );
             this.m_velocityTranslation = translation;
+            // Per-object previous model matrix, swapped per draw from
+            // `m_objectVelocityState` (see the field doc). Publishing the
+            // CURRENT matrix for a first-seen object reproduces the old
+            // camera-only reconstruction exactly, so static geometry — the
+            // whole tile scene — is unchanged modulo fp rounding.
+            const self = this;
+            const prevModel = uniform(new THREE.Matrix4()).onUpdate(function (frame: any): void {
+                self.updateObjectVelocityUniform(frame, prevModel.value);
+            }, NodeUpdateType.OBJECT);
             const worldPos = modelWorldMatrix.mul(positionLocal);
             const currentClip = current.mul(worldPos).toVertexStage();
             // Where this very point was LAST frame, in last frame's RTE frame:
-            // this frame's position plus the camera displacement (homogeneous
-            // w = 1, so the added translation is not scaled by w).
-            const previousWorldPos = vec4(worldPos.xyz.add(translation), 1).toVertexStage();
+            // the object's previous RTE model matrix re-anchored into this
+            // frame's RTE frame (translation column shifted by −ΔC) applied to
+            // the local position, then + ΔC — same translation term as the old
+            // camera-only formula (homogeneous w = 1, so the translation is
+            // not scaled by w). A self-moving object's displacement ΔO folds
+            // in through prevModel; the camera-only formula (`p + ΔC`) was
+            // blind to it — the moving model dragged a ghost along its motion
+            // path.
+            const previousWorldPos = vec4(
+                prevModel.mul(positionLocal).xyz.add(translation),
+                1
+            ).toVertexStage();
             const previousClip = previous.mul(previousWorldPos).toVertexStage();
             const node = sub(
                 currentClip.xyz.div(currentClip.w),
@@ -464,6 +521,59 @@ export class ViewRenderManager implements IViewRenderManager {
         const previousClip = v.previous.mul(previousWorld);
         return sub(currentClip.xyz.div(currentClip.w), previousClip.xyz.div(previousClip.w));
         /* eslint-enable @typescript-eslint/no-unsafe-argument */
+    }
+
+    /**
+     * Whether the scene pass carries the velocity MRT (`taaEnabled ||
+     * antialiasing === "fsr"`). Gate for the Nanite per-instance velocity
+     * (provider contract `NaniteVelocityProvider.velocityMrtActive` — this
+     * manager is passed as the provider by `MapView.updateNaniteInstances`).
+     */
+    get velocityMrtActive(): boolean {
+        return this.m_cameraVelocity != null;
+    }
+
+    /**
+     * OBJECT-stage update of the velocity entry's per-object uniform
+     * (`ensureCameraVelocity`): every drawn mesh auto-registers under
+     * `frame.object`. Re-anchor the stored previous matrix into the current
+     * RTE frame, publish it, then capture this frame's matrixWorld as the next
+     * "previous" (by draw time three has already run `updateMatrixWorld`, so
+     * `matrixWorld` is exactly what this render draws with). First sighting
+     * publishes the current matrix — the reprojection then degenerates to the
+     * camera-only formula for that frame.
+     */
+    private updateObjectVelocityUniform(frame: any, value: THREE.Matrix4): void {
+        const object = frame.object as THREE.Object3D | undefined;
+        if (object == null) return;
+        // Current geo camera position (`updateCameraTranslation` runs right
+        // before the render, so this is this frame's).
+        const now = this.m_velocityPrevGeoCamera;
+        const state = this.m_objectVelocityState.get(object);
+        if (state === undefined) {
+            // First draw of this mesh (or first after churn): no previous
+            // transform exists — publish the current matrix and seed history.
+            value.copy(object.matrixWorld);
+            this.m_objectVelocityState.set(object, {
+                matrix: object.matrixWorld.clone(),
+                camera: (now ?? new THREE.Vector3()).clone(),
+                renderId: frame.renderId as number
+            });
+            return;
+        }
+        if (state.renderId === frame.renderId) return; // already advanced this render
+        // Re-anchor: the stored matrix sits in the frame that anchored at
+        // `state.camera`; this frame anchors at `now`. The translation column
+        // shifts by −(now − state.camera).
+        value.copy(state.matrix);
+        if (now !== undefined) {
+            value.elements[12] -= now.x - state.camera.x;
+            value.elements[13] -= now.y - state.camera.y;
+            value.elements[14] -= now.z - state.camera.z;
+        }
+        state.renderId = frame.renderId as number;
+        if (now !== undefined) state.camera.copy(now);
+        state.matrix.copy(object.matrixWorld);
     }
 
     /**
@@ -1396,18 +1506,20 @@ export class ViewRenderManager implements IViewRenderManager {
         const WORLD_TO_UNIT = 0.001;
 
         const mrtEntries: Record<string, unknown> = { output };
-        // TAA velocity source. The per-object velocity nodes (the atmosphere
+        // TAA velocity source. The per-object velocity NODES (the atmosphere
         // package's highpVelocity AND three r187's official `velocity`) both
         // desync from per-object uniform uploads in the batched tile scene:
         // with a completely static camera the velocity MRT fills with
         // cross-object garbage (uniform ~0.6 NDC — reproducible by rendering
         // the velocity texture to screen), the TAA then rejects its history
         // every frame and the output degenerates to the raw jittered sample
-        // (whole-image jitter on a static map). Map geometry is static in
-        // world space, so the per-vertex reprojection offset is fully
-        // determined by the camera transform — feed current/previous
-        // view-projection matrices as FRAME-scoped uniforms instead
-        // (`ensureCameraVelocity`), which measures exactly zero at rest.
+        // (whole-image jitter on a static map). So the entry is uniform-based
+        // (`ensureCameraVelocity`): FRAME-scoped current/previous
+        // view-projection pairs for the camera motion, plus a per-object
+        // previous modelMatrix swapped per draw from
+        // `m_objectVelocityState` (OBJECT stage — the proven `uPickId`
+        // pattern) that folds self-moving models into the reprojection while
+        // static geometry measures exactly zero at rest.
         if (taaEnabled || this.config.antialiasing === "fsr") {
             mrtEntries.velocity = this.ensureCameraVelocity();
         }
@@ -1597,10 +1709,11 @@ export class ViewRenderManager implements IViewRenderManager {
         // in render(); the velocity MRT stays jitter-free because the velocity
         // uniforms are refreshed before the jitter lands (updateCameraVelocity
         // ordering).
-        // Height fog rides the temporal accumulator on the FSR path (inside the
-        // upscaler's pre-input RTT below): the later height-fog block must not
-        // add it a second time downstream of the upscaler.
+        // Height fog and local fog volumes ride the temporal accumulator on the
+        // FSR path (inside the upscaler's pre-input RTT below): the later fog
+        // blocks must not add them a second time downstream of the upscaler.
         let heightFogInsideUpscaler = false;
+        let localFogVolumesInsideUpscaler = false;
 
         if (fsrEnabled && !webglBackend) {
             const velocityNode = this.passNode.getTextureNode("velocity");
@@ -1644,9 +1757,10 @@ export class ViewRenderManager implements IViewRenderManager {
             // Height fog inside the temporal accumulator (see the comment
             // above): the fog pass reads the scene-pass depth at the same
             // resolution as the scene pass — the UE `RenderFog` placement.
-            // The cloud overlay composited after the upscaler stays unfogged
-            // on this path (it cannot ride the upscaler: its own motion is not
-            // in the camera-only velocity).
+            // Local fog volumes follow (below) for the same reason. The cloud
+            // overlay composited after the upscaler stays unfogged on this
+            // path (it cannot ride the upscaler: its own motion is not in the
+            // camera-only velocity).
             if (this.config.heightFog?.enabled) {
                 const fogShadows = this.config.heightFog.shadows !== false;
                 this.heightFogNode = heightFog(
@@ -1657,6 +1771,17 @@ export class ViewRenderManager implements IViewRenderManager {
                 );
                 fsrInputSource = this.heightFogNode;
                 heightFogInsideUpscaler = true;
+                fsrNeedsInputRtt = true;
+            }
+            // Local fog volumes after the global height fog (UE splats local
+            // volumes after its fog pass), also ahead of the temporal upscaler:
+            // downstream of FSR they would read the sub-display-resolution,
+            // jittered scene depth and their silhouette coverage would flip
+            // every frame — the same shimmer the height fog had.
+            if (this.config.localFogVolumes?.enabled) {
+                this.localFogVolumesNode = localFogVolumes(fsrInputSource, depthNode, webglBackend);
+                fsrInputSource = this.localFogVolumesNode;
+                localFogVolumesInsideUpscaler = true;
                 fsrNeedsInputRtt = true;
             }
             if (fsrNeedsInputRtt) {
@@ -2018,12 +2143,17 @@ export class ViewRenderManager implements IViewRenderManager {
         // Local fog volumes (theme `atmosphere.localFogVolumes`, UE
         // ALocalFogVolume port) sit after the global height fog: both are
         // media composited over the surface, and UE splats local volumes after
-        // its fog pass. Uniform-fed — only the empty ↔ non-empty transition is
-        // structural (reconciled by AtmosphereSystem), every parameter edit
-        // rides the context uniform arrays.
+        // its fog pass. On the FSR path the node was already built inside the
+        // upscaler's pre-input chain (`localFogVolumesInsideUpscaler` above) —
+        // adding it here would composite the fog twice and re-read the
+        // display-resolution jittered depth. Uniform-fed — only the empty ↔
+        // non-empty transition is structural (reconciled by AtmosphereSystem),
+        // every parameter edit rides the context uniform arrays.
         if (this.config.localFogVolumes?.enabled) {
-            this.localFogVolumesNode = localFogVolumes(outputNode, depthNode, webglBackend);
-            outputNode = this.localFogVolumesNode;
+            if (!localFogVolumesInsideUpscaler) {
+                this.localFogVolumesNode = localFogVolumes(outputNode, depthNode, webglBackend);
+                outputNode = this.localFogVolumesNode;
+            }
         } else if (this.localFogVolumesNode != null) {
             this.localFogVolumesNode.dispose();
             this.localFogVolumesNode = undefined;

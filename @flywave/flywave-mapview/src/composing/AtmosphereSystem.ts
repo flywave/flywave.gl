@@ -478,6 +478,22 @@ export class AtmosphereSystem {
     }
 
     /**
+     * 当前 CSM 级联灯（阴影视图提供者消费：多视图合并剔除的视图集 = UE FShadowSceneRenderer
+     * 建全部 FPackedView 的等价物）。shadowNode 被别的实现替换（如 VSM）或 CSM 尚未建灯时
+     * 返回空 = 阴影视图走旧逐视图路径；nanite 阴影静态帧跳过依赖合并路径。
+     */
+    get csmShadowLights(): readonly THREE.DirectionalLight[] {
+        const light = this.m_atmosphereLight;
+        if (light == null || this.m_csmShadowNode == null) {
+            return [];
+        }
+        if (light.shadow.shadowNode !== this.m_csmShadowNode) {
+            return [];
+        }
+        return this.m_csmShadowNode.lights ?? [];
+    }
+
+    /**
      * One-shot LUT bootstrap for the constructor-time context. The first
      * context is created before the renderer exists, so the initialize +
      * refreshTextures sequence never ran for it: the tables stay empty and

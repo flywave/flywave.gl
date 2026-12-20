@@ -16,6 +16,9 @@ import {
 /** 贴图槽位采样器：贴图 → 已带正确 UV 与 mip 级的采样节点（硬件：拉取式 UV + 隐式 LOD；resolve：透视校正 UV + 解析 level） */
 export type SlotSampler = (texture: Texture) => Node;
 
+/** 按属性名的槽位采样器（resolve 共享图）：属性名 + 贴图 → 采样节点 */
+export type SlotSamplerByName = (propertyName: string, texture: Texture) => Node;
+
 /**
  * 把标准材质的非颜色贴图槽位（金属度 / 粗糙度 / AO / 自发光）接到显式采样器上。
  * 公式逐条照抄 three r187 MaterialNode 的对应分支（MeshStandardNodeMaterial 优先
@@ -56,6 +59,45 @@ export function wireStandardTextureSlots(
         material.emissiveNode = materialReference("emissive", "color")
             .mul(materialReference("emissiveIntensity", "float"))
             .mul(sample(emissiveMap));
+    }
+}
+
+/**
+ * 按属性名接槽位：采样器拿到的是【材质属性名 + 贴图】而不是贴图本体。
+ *
+ * resolve 共享图（2026-12-18）用这个形态：类原型图只建一份，槽位采样走
+ * `materialReference(属性名, "texture")`——按渲染对象读各自材质的贴图。这样
+ * 同类材质的槽位节点是同一实例 → 材质缓存键相等 → three 只编一份 WGSL
+ * （节点实例 id 参与材质缓存键，逐材质新建的图永远各编一遍）。
+ */
+export function wireStandardTextureSlotsByName(
+    material: MeshStandardNodeMaterial,
+    sample: SlotSamplerByName
+): void {
+    const metalnessMap = material.metalnessMap;
+    if (metalnessMap?.isTexture === true) {
+        material.metalnessNode = materialReference("metalness", "float").mul(
+            sample("metalnessMap", metalnessMap).b
+        );
+    }
+    const roughnessMap = material.roughnessMap;
+    if (roughnessMap?.isTexture === true) {
+        material.roughnessNode = materialReference("roughness", "float").mul(
+            sample("roughnessMap", roughnessMap).g
+        );
+    }
+    const aoMap = material.aoMap;
+    if (aoMap?.isTexture === true) {
+        material.aoNode = sample("aoMap", aoMap)
+            .r.sub(1.0)
+            .mul(materialReference("aoMapIntensity", "float"))
+            .add(1.0);
+    }
+    const emissiveMap = material.emissiveMap;
+    if (emissiveMap?.isTexture === true) {
+        material.emissiveNode = materialReference("emissive", "color")
+            .mul(materialReference("emissiveIntensity", "float"))
+            .mul(sample("emissiveMap", emissiveMap));
     }
 }
 

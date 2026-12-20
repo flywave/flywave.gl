@@ -77,6 +77,12 @@ new OmvDataSource({
 `maxNumVisibleLabels`（小设备调小）、`minNumGlyphs/maxNumGlyphs`（默认
 1024/32768）、`maxPoiDistanceToBorder`（默认 0.2）、`disableFading: true`
 （测量时去动画干扰）。
+- 静止帧放置复用默认开启（无开关）：相机静止且视图/文字无变化时整段跳过
+  `placeText()`，省掉碰撞树重建、每个 label 重投影放置以及 glyph/POI buffer
+  每帧重传；相机运动期间行为不变（仍逐帧完整放置）。
+- 量化：静态视图 + 持续渲染下对比前后 `render.textPlacementTime` /
+  `render.textDrawTime`（需先开 `enableStatistics`）；复用生效时前者
+  降到接近 0。
 
 ## 排查流程（从统计定位到旋钮）
 

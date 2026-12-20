@@ -234,4 +234,26 @@ export class ElevationProvider implements InnerElevationProvider {
         if (manager.getModifierCount() === 0) return baseHeight;
         return manager.getModifiedElevation(baseHeight, geoPoint.longitude, geoPoint.latitude);
     }
+
+    /**
+     * Ground elevation sampled only from tiles at the source's maximum detail
+     * level, or `undefined` when that detail is not loaded for the point.
+     */
+    getDetailedHeight(geoPoint: GeoCoordinates): number | undefined {
+        const availability = this.dataSource.dataProvider().layerStrategy.getAvailability();
+        if (!availability) {
+            return undefined;
+        }
+        const { altitude, tileKey } = this.getHeightWithInTileKey(
+            geoPoint,
+            null,
+            availability.maximumLevel
+        );
+        if (altitude === null || altitude === undefined || tileKey === undefined) {
+            return undefined;
+        }
+        const manager = this.dataSource.getGroundModificationManager();
+        if (manager.getModifierCount() === 0) return altitude;
+        return manager.getModifiedElevation(altitude, geoPoint.longitude, geoPoint.latitude);
+    }
 }

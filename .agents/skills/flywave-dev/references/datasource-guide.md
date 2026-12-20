@@ -128,8 +128,9 @@ Worker 服务注册现状（`DecoderBundleMain.ts`）：`VectorTileDecoderServic
   "dataProvider"> + {tilingScheme?, maxJobs?, projectionSwitchOptions?, loadingStages?
   （默认 6）, showDebugInfo?, enableCameraCollision?（默认 true）}`。
   decoder id `"terrain-tile-decoder"`（`src/Constants.ts`）。
-- 三个源：`DEMTerrainSource({source: DemSourceDescription, encoding})`（栅格 DEM，
-  mapbox/terrarium 编码）、`QuantizedTerrainSource({url, requestWaterMask,
+- 三个源：`DEMTerrainSource({source: DemSourceDescription, encoding,
+  tileMeshDetailLevel?})`（栅格 DEM，mapbox/terrarium 编码；`tileMeshDetailLevel`
+  是每瓦片网格密度的 log2，3..7，默认 6）、`QuantizedTerrainSource({url, requestWaterMask,
   requestVertexNormals, requestMetadata})` + `CesiumWorldTerrainSource({accessToken,
   assetId=1, apiEndpoint})`、`QuantizedStratumSource({url})`（地层地质体）。
 - 影像叠加 `addWebTileDataSource(provider, {tilingScheme?})`/`removeWebTileDataSource`
