@@ -493,10 +493,13 @@ export const createMarchOpticalDepth = (u: CloudUniforms) => {
 
 /* -------------------------------------------------------------------------- */
 /*  marchShadowLength (shadow length for aerial perspective)                   */
-/*  Approximated without shadow map using marchOpticalDepth                    */
+/*  Sample positions on the view ray are polynomials in rayDistance of          */
+/*  degree <= 2 (p(t) = rayOrigin + t * rayDirection). Coefficients are        */
+/*  evaluated once per pixel outside the loop; the loop only selects a         */
+/*  cascade and takes one BSM texture tap before accumulating.                 */
 /* -------------------------------------------------------------------------- */
 
-export const createMarchShadowLength = (u: CloudUniforms, sampleShadowOpticalDepth: any) => {
+export const createMarchShadowLength = (u: CloudUniforms) => {
     return Fn(([rayOrigin, rayDirection, rayNearFar, jitter]: [any, any, any, any]) => {
         const shadowLength = float(0).toVar();
         const maxRayDistance = rayNearFar.y.sub(rayNearFar.x).toVar();
@@ -505,16 +508,97 @@ export const createMarchShadowLength = (u: CloudUniforms, sampleShadowOpticalDep
         const attenuation = float(1).toVar();
         const attenuationFactor = float(1).sub(5e-4);
 
+        // ecefToWorld is affine: world(t) = Wo + t * Wd.
+        const Wo = u.ecefToWorld.mul(vec4(rayOrigin.sub(u.altitudeCorrection), 1)).xyz.toVar();
+        const Wd = u.ecefToWorld.mul(vec4(rayDirection, 0)).xyz.toVar();
+
+        // View-space z is affine in t; orthoDepth keeps the same near/far remap.
+        const vz0 = u.shadowViewMatrix.mul(vec4(Wo, 1)).z.toVar();
+        const vzd = u.shadowViewMatrix.mul(vec4(Wd, 0)).z.toVar();
+        const depthBias = vz0.negate().sub(u.shadowCameraNear).toVar();
+        const depthRange = u.shadowCameraFar.sub(u.shadowCameraNear).toVar();
+
+        // Sphere intersection: b(t) = b0 + t*bd, c(t) = c0 + t*(c1 + t*c2).
+        const shadowTopR = u.bottomRadius.add(u.shadowTopHeight);
+        const b0 = dot(u.sunDirection, rayOrigin).mul(2).toVar();
+        const bd = dot(u.sunDirection, rayDirection).mul(2).toVar();
+        const c0 = dot(rayOrigin, rayOrigin).sub(shadowTopR.mul(shadowTopR)).toVar();
+        const c1 = dot(rayDirection, rayOrigin).mul(2).toVar();
+        const c2 = dot(rayDirection, rayDirection).toVar();
+
+        // clip_i(t) = co_i + t * cd_i for each cascade the selector may pick.
+        const co0 = u.shadowMatrices[0].mul(vec4(Wo, 1)).toVar();
+        const cd0 = u.shadowMatrices[0].mul(vec4(Wd, 0)).toVar();
+        const co1 = u.shadowMatrices[1].mul(vec4(Wo, 1)).toVar();
+        const cd1 = u.shadowMatrices[1].mul(vec4(Wd, 0)).toVar();
+        const co2 = u.shadowMatrices[2].mul(vec4(Wo, 1)).toVar();
+        const cd2 = u.shadowMatrices[2].mul(vec4(Wd, 0)).toVar();
+
+        // STBN is loop-invariant; the selector consumes the same node object.
+        const jitterVal = stbn;
+        const selectShadowCascade = createSelectShadowCascadeHoisted(u);
+        const distanceOffset = float(0);
+
+        const sampleHoisted = (
+            cascadeIdx: number,
+            t: ReturnType<typeof float>,
+            distanceToTop: ReturnType<typeof float>
+        ) => {
+            const clip = (
+                cascadeIdx === 0
+                    ? co0.add(t.mul(cd0))
+                    : cascadeIdx === 1
+                      ? co1.add(t.mul(cd1))
+                      : co2.add(t.mul(cd2))
+            ).toVar();
+            const clipDiv = clip.xy.div(clip.w);
+            const shadowUV = clipDiv.mul(0.5).add(0.5).toVar();
+            const inBounds = step(float(0), shadowUV.x)
+                .mul(step(shadowUV.x, float(1)))
+                .mul(step(float(0), shadowUV.y))
+                .mul(step(shadowUV.y, float(1)));
+            const tex = u.shadowTextureNodes[cascadeIdx];
+            const shadow = texture(tex, shadowUV);
+            const distFront = max(float(0), distanceToTop.sub(distanceOffset).sub(shadow.r));
+            const od = min(shadow.b.add(shadow.a), shadow.g.mul(distFront));
+            const fullBounds = inBounds.mul(step(float(0), distanceToTop));
+            return fullBounds.greaterThan(0.5).select(od, float(0));
+        };
+
         Loop({ start: 0, end: u.maxShadowLengthIterationCount, type: "int" }, () => {
             If(rayDistance.greaterThan(maxRayDistance), () => {
                 Break();
             });
 
-            const position = rayDistance.mul(rayDirection).add(rayOrigin);
-            const opticalDepth = sampleShadowOpticalDepth(position, float(0), float(0)).toConst();
-            shadowLength.addAssign(
-                oneMinus(exp(opticalDepth.negate())).mul(stepSize).mul(attenuation)
-            );
+            // t is the current rayDistance, read before the step updates below;
+            // all per-step quantities are evaluated at this single point.
+            const t = rayDistance;
+            const b = b0.add(t.mul(bd)).toVar();
+            const c = c0.add(t.mul(c1.add(t.mul(c2)))).toVar();
+            const disc = b.mul(b).sub(c.mul(4)).toVar();
+            const distanceToTop = disc
+                .lessThan(0)
+                .select(float(-1), b.negate().add(sqrt(disc)).mul(0.5))
+                .toConst();
+            const earlyOut = distanceToTop.lessThanEqual(0);
+
+            const orthoDepth = depthBias.sub(t.mul(vzd)).div(depthRange).toConst();
+            const od = float(0).toVar();
+
+            If(earlyOut.not(), () => {
+                const cascadeIndex = selectShadowCascade(orthoDepth, jitterVal);
+                If(cascadeIndex.equal(int(0)), () => {
+                    od.assign(sampleHoisted(0, t, distanceToTop));
+                })
+                    .ElseIf(cascadeIndex.equal(int(1)), () => {
+                        od.assign(sampleHoisted(1, t, distanceToTop));
+                    })
+                    .ElseIf(cascadeIndex.equal(int(2)), () => {
+                        od.assign(sampleHoisted(2, t, distanceToTop));
+                    });
+            });
+
+            shadowLength.addAssign(oneMinus(exp(od.negate())).mul(stepSize).mul(attenuation));
             stepSize.mulAssign(u.perspectiveStepScale);
             rayDistance.addAssign(stepSize);
             attenuation.mulAssign(attenuationFactor);
@@ -833,6 +917,61 @@ const createSelectShadowCascade = (u: CloudUniforms) =>
         return jitter.lessThanEqual(alpha).select(nextIndex, prevIndex);
     });
 
+/* -------------------------------------------------------------------------- */
+/*  Cascade selector for the hoisted march only.                               */
+/*  Body is a verbatim copy of createSelectShadowCascade; the intermediates     */
+/*  that TSL would otherwise re-inline at every use are materialised once.      */
+/*  No arithmetic, comparison or select order is changed.                      */
+/* -------------------------------------------------------------------------- */
+
+const createSelectShadowCascadeHoisted = (u: CloudUniforms) =>
+    Fn(([orthoDepth, jitter]: [any, any]) => {
+        const nextIndex = int(-1).toVar();
+        const prevIndex = int(-1).toVar();
+        const alpha = float(0).toVar();
+
+        for (let i = 0; i < MAX_SHADOW_CASCADE_COUNT; i++) {
+            const x = u.shadowIntervals[i].x;
+            const y = u.shadowIntervals[i].y;
+
+            // The fade margin grows with the squared distance of the nearest
+            // split edge: wider where the cascades are coarse.
+            const center = x.add(y).mul(0.5);
+            const closestEdge = orthoDepth.lessThan(center).select(x, y).toConst();
+            const margin = closestEdge.mul(closestEdge).mul(0.5).toConst();
+            const extX = x.sub(margin.mul(0.5)).toConst();
+            const extY = y.add(margin.mul(0.5)).toConst();
+            const depthToX = orthoDepth.sub(extX).toConst();
+
+            // The last cascade is never faded out: it owns everything past its
+            // near edge. Cascades past the configured count do not exist.
+            const isLast = u.shadowCascadeCount.equal(float(i + 1));
+            const hit = u.shadowCascadeCount
+                .greaterThan(float(i))
+                .and(
+                    isLast.select(
+                        orthoDepth.greaterThanEqual(extX),
+                        orthoDepth.greaterThanEqual(extX).and(orthoDepth.lessThan(extY))
+                    )
+                )
+                .toConst();
+            // Left inline on purpose: its only use is inside the hit branch, so
+            // like the original it is evaluated only when that branch is taken.
+            const a = isLast
+                .select(depthToX, min(depthToX, extY.sub(orthoDepth)))
+                .div(margin.max(1e-7))
+                .clamp(0, 1);
+
+            If(hit, () => {
+                prevIndex.assign(nextIndex);
+                nextIndex.assign(int(i));
+                alpha.assign(a);
+            });
+        }
+
+        return jitter.lessThanEqual(alpha).select(nextIndex, prevIndex);
+    });
+
 export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
     // Helper: compute cascade-specific projection (UV + inBounds) for given index.
     // Input position is in corrected ECEF; convert to world space (matching reference).
@@ -972,97 +1111,6 @@ export const createSampleShadowOpticalDepth = (u: CloudUniforms) => {
                     sampleCascadeSingle(idx, rayPosition, distanceToTop, distanceOffset, jitter),
                     sampleCascadePCF(idx, rayPosition, distanceToTop, distanceOffset, jitter)
                 );
-
-        const od = float(0).toVar();
-
-        If(earlyOut.not(), () => {
-            const cascadeIndex = selectShadowCascade(orthoDepth, jitterVal);
-            // -1 (no cascade): the fragment is outside every cascade.
-            If(cascadeIndex.equal(int(0)), () => {
-                od.assign(sampleCascade(0));
-            })
-                .ElseIf(cascadeIndex.equal(int(1)), () => {
-                    od.assign(sampleCascade(1));
-                })
-                .ElseIf(cascadeIndex.equal(int(2)), () => {
-                    od.assign(sampleCascade(2));
-                });
-        });
-
-        return od;
-    });
-};
-
-export const createSampleShadowOpticalDepthSingle = (u: CloudUniforms) => {
-    const projectCascade = (cascadeIdx: number, positionECEF: any) => {
-        const mat = u.shadowMatrices[cascadeIdx];
-        // ECEF → world: ecefToWorldMatrix × (positionECEF - altitudeCorrection)
-        const worldPos = u.ecefToWorld.mul(vec4(positionECEF.sub(u.altitudeCorrection), 1)).xyz;
-        const clip = mat.mul(vec4(worldPos, 1));
-        const clipDiv = clip.xy.div(clip.w);
-        const shadowUV = clipDiv.mul(0.5).add(0.5);
-
-        const inBounds = step(float(0), shadowUV.x)
-            .mul(step(shadowUV.x, float(1)))
-            .mul(step(float(0), shadowUV.y))
-            .mul(step(shadowUV.y, float(1)));
-
-        return { shadowUV, inBounds };
-    };
-
-    const getJitterRotation = () => {
-        const magic = vec3(0.06711056, 0.00583715, 52.9829189);
-        const coord = screenCoordinate.add(u.temporalJitter.mul(u.resolution));
-        const ign = magic.z.mul(dot(coord, magic.xy).fract()).fract();
-        const angle = ign.mul(float(Math.PI * 2));
-        const cosA = cos(angle);
-        const sinA = sin(angle);
-        return { cosA, sinA };
-    };
-
-    const sampleCascadeSingle = (
-        cascadeIdx: number,
-        positionECEF: any,
-        distanceToTop: any,
-        distanceOffset: any,
-        jitter: any
-    ) => {
-        const { shadowUV, inBounds: baseInBounds } = projectCascade(cascadeIdx, positionECEF);
-        const tex = u.shadowTextureNodes[cascadeIdx];
-        const uv = shadowUV;
-        const shadow = texture(tex, uv);
-        const distFront = max(float(0), distanceToTop.sub(distanceOffset).sub(shadow.r));
-        const od = min(shadow.b.add(shadow.a), shadow.g.mul(distFront));
-        const fullBounds = baseInBounds.mul(step(float(0), distanceToTop));
-        return fullBounds.greaterThan(0.5).select(od, float(0));
-    };
-
-    return Fn(([rayPosition, distanceOffset, radius]: [any, any, any]): any => {
-        // Distance to shadow top along sunDirection (NOT negated).
-        const a = rayPosition;
-        const b = dot(u.sunDirection, a).mul(2);
-        const shadowTopR = u.bottomRadius.add(u.shadowTopHeight);
-        const c = dot(a, a).sub(shadowTopR.mul(shadowTopR));
-        const disc = b.mul(b).sub(c.mul(4));
-        const distanceToTop = disc
-            .lessThan(0)
-            .select(float(-1), b.negate().add(sqrt(disc)).mul(0.5));
-
-        const earlyOut = distanceToTop.lessThanEqual(0);
-        const jitter = getJitterRotation();
-        const jitterVal = stbn;
-
-        // Stochastic cascade selection (matches reference getFadedCascadeIndex)
-        const worldPos = u.ecefToWorld.mul(vec4(rayPosition.sub(u.altitudeCorrection), 1)).xyz;
-        const viewPos = u.shadowViewMatrix.mul(vec4(worldPos, 1));
-        const orthoDepth = viewPos.z
-            .negate()
-            .sub(u.shadowCameraNear)
-            .div(u.shadowCameraFar.sub(u.shadowCameraNear));
-
-        const sampleCascade = (idx: number) =>
-            sampleCascadeSingle(idx, rayPosition, distanceToTop, distanceOffset, jitter);
-        const selectShadowCascade = createSelectShadowCascade(u);
 
         const od = float(0).toVar();
 
@@ -1529,8 +1577,7 @@ export const createCloudRenderer = (u: CloudUniforms) => {
     const sampleMedia = createSampleMedia(u);
     const marchOpticalDepth = createMarchOpticalDepth(u);
     const sampleShadowOpticalDepth = createSampleShadowOpticalDepth(u);
-    const sampleShadowOpticalDepthSingle = createSampleShadowOpticalDepthSingle(u);
-    const marchShadowLength = createMarchShadowLength(u, sampleShadowOpticalDepthSingle);
+    const marchShadowLength = createMarchShadowLength(u);
     const approximateHaze = createApproximateHaze(u);
     // Return a factory that produces a fresh Fn per cascade (bakes cascadeIndex in closure)
     const shadowMarchFactory = (cascadeIndex: number = 0) =>
