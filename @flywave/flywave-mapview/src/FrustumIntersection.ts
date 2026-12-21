@@ -143,6 +143,14 @@ export class FrustumIntersection {
     /** Projection instance the projected-bounds cache was built with. */
     private m_projectedBoundsCacheProjection: Projection | undefined;
 
+    // Scratch state reused across compute() calls. None of it is retained by the
+    // returned IntersectionResult (stored bounds are always freshly copied), so
+    // reusing it removes per-frame allocations without changing the walk.
+    private readonly m_uniqueZoomLevels: Set<number> = new Set();
+    private readonly m_scratchObbBounds = new OrientedBox3();
+    private readonly m_scratchBoxBounds = new THREE.Box3();
+    private readonly m_workList: TileKeyEntry[] = [];
+
     constructor(
         private readonly m_camera: THREE.PerspectiveCamera,
         readonly mapView: MapView,
@@ -229,7 +237,11 @@ export class FrustumIntersection {
             elevationRangeSource.getTilingScheme(dataSources) === tilingScheme;
         const obbIntersections =
             this.mapView.projection.type === ProjectionType.Spherical || useElevationRangeSource;
-        const uniqueZoomLevels = new Set(zoomLevels);
+        this.m_uniqueZoomLevels.clear();
+        for (const zoomLevel of zoomLevels) {
+            this.m_uniqueZoomLevels.add(zoomLevel);
+        }
+        const uniqueZoomLevels = this.m_uniqueZoomLevels;
 
         // Gather the minimum and maximum geometry heights of all datasources to enlarge the
         // bounding boxes of tiles for visibility tests.
@@ -242,7 +254,7 @@ export class FrustumIntersection {
 
         const cache = {
             calculationFinal: true,
-            tileBounds: obbIntersections ? new OrientedBox3() : new THREE.Box3()
+            tileBounds: obbIntersections ? this.m_scratchObbBounds : this.m_scratchBoxBounds
         };
 
         // create tile key map per zoom level
@@ -280,22 +292,26 @@ export class FrustumIntersection {
             );
 
             if (tileKeyEntry !== undefined) {
+                // The key depends only on the tile key/offset/encoding, not on the zoom
+                // level, so compute it once instead of once per zoom level.
+                const tileKeyAndOffset = TileKeyUtils.getKeyForTileKeyAndOffset(
+                    tileKey,
+                    offset,
+                    undefined,
+                    tilingScheme.mortonTileEncoding
+                );
                 for (const zoomLevel of uniqueZoomLevels) {
                     const tileKeyEntries = this.m_tileKeyEntries.get(zoomLevel)!;
-                    tileKeyEntries.set(
-                        TileKeyUtils.getKeyForTileKeyAndOffset(
-                            tileKey,
-                            offset,
-                            undefined,
-                            tilingScheme.mortonTileEncoding
-                        ),
-                        tileKeyEntry
-                    );
+                    tileKeyEntries.set(tileKeyAndOffset, tileKeyEntry);
                 }
             }
         }
 
-        const workList = [...m_rootTileKeys.values()];
+        const workList = this.m_workList;
+        workList.length = 0;
+        for (const tileEntry of m_rootTileKeys) {
+            workList.push(tileEntry);
+        }
         while (workList.length > 0) {
             const tileEntry = workList.pop();
 
@@ -348,18 +364,20 @@ export class FrustumIntersection {
                 );
 
                 if (subTileEntry !== undefined) {
+                    // Key is independent of zoom level; getTileKeyEntry already
+                    // projected this sub tile key, so this adds no new failure mode.
+                    const subTileKeyAndOffset = TileKeyUtils.getKeyForTileKeyAndOffset(
+                        subTileKey,
+                        offset,
+                        undefined,
+                        tilingScheme.mortonTileEncoding
+                    );
                     // insert sub tile entry into tile entries map per zoom level
                     for (const zoomLevel of uniqueZoomLevels) {
                         if (subTileEntry.tileKey.level > zoomLevel) {
                             continue;
                         }
 
-                        const subTileKeyAndOffset = TileKeyUtils.getKeyForTileKeyAndOffset(
-                            subTileKey,
-                            offset,
-                            undefined,
-                            tilingScheme.mortonTileEncoding
-                        );
                         this.m_tileKeyEntries
                             .get(zoomLevel)!
                             .set(subTileKeyAndOffset, subTileEntry);

@@ -19,6 +19,13 @@
  *   terrainUrl=...    DEM tile template, e.g. /tiles/xfz-dsm-pure/{z}/{x}/{y}.webp
  *   imageryUrl=...    imagery tile template for the terrain
  *   terrainEncoding=terrarium|mapbox   (default terrarium)
+ *   tilesetUrl=...    repeatable 3D Tiles tileset.json URL; each mounts one
+ *                     TileRenderDataSource with scene-1 options (errorTarget 200,
+ *                     enableCameraCollision false)
+ *   tilesets=0|1      master gate for the tilesetUrl sources (default: on when
+ *                     at least one tilesetUrl is given)
+ *   wind=0|1          cloud wind velocities (localWeather/shape/shapeDetail);
+ *                     0 zeroes them for time-independent pictures (default 1)
  *   quality=low|medium|high|ultra      cloud preset (default high)
  *   pixelRatio=<num>  (default 1)
  *
@@ -34,6 +41,7 @@ import {
     ellipsoidProjection,
     GeoCoordinates,
     MapView,
+    TileRenderDataSource,
     type ToneMappingMode
 } from "@flywave/flywave.gl";
 
@@ -61,6 +69,9 @@ const aa: AntialiasingMode = "taa";
 const terrainUrl = qs.get("terrainUrl") || "";
 const terrainEncoding = (qs.get("terrainEncoding") || "terrarium") as DemEncoding;
 const imageryUrl = qs.get("imageryUrl") || "";
+const tilesetUrls = qs.getAll("tilesetUrl").filter(url => url.length > 0);
+const tilesets = has("tilesets") ? flag("tilesets") : tilesetUrls.length > 0;
+const wind = has("wind") ? flag("wind") : true;
 
 const config = {
     all: has("all") ? flag("all") : null,
@@ -69,6 +80,9 @@ const config = {
     aerialPerspective: aerial,
     terrain,
     shadows,
+    tilesets,
+    tilesetUrls,
+    wind,
     aa,
     quality,
     pixelRatio,
@@ -92,11 +106,20 @@ function aerialConfig(on: boolean) {
         : { lighting: false, transmittance: false, inscattering: false, moonScattering: false };
 }
 
+const cloudConfig: CloudConfig = { quality, coverage: 0.25, scatteringCoefficient: 1.09 };
+if (!wind) {
+    // CloudRenderNode seeds non-zero wind at texture init; explicit zero vectors
+    // (accepted by setConfig / pendingConfig) remove the last time-dependent state.
+    cloudConfig.localWeatherVelocity = [0, 0];
+    cloudConfig.shapeVelocity = [0, 0, 0];
+    cloudConfig.shapeDetailVelocity = [0, 0, 0];
+}
+
 const atmosphereOptions = {
     enabled: atmosphereMaster,
     sunTime: SUN_TIME,
     sunIntensity: 1,
-    clouds: clouds ? { quality, coverage: 0.25, scatteringCoefficient: 1.09 } : false,
+    clouds: clouds ? cloudConfig : false,
     aerialPerspective: aerialConfig(aerial),
     heightFog: { enabled: false },
     showGround: true
@@ -283,6 +306,27 @@ async function boot(): Promise<void> {
                 }
             } else {
                 warnings.push("terrain=1 without terrainUrl: no DEM source mounted");
+            }
+        }
+
+        if (tilesets) {
+            for (let i = 0; i < tilesetUrls.length; i++) {
+                try {
+                    // Canonical mount (fx-atmosphere-3dtiles / data-multi-source):
+                    // one TileRenderDataSource per tileset, added through MapView.
+                    // Scene-1 options: errorTarget 200, no camera collision.
+                    const source = new TileRenderDataSource({
+                        url: tilesetUrls[i],
+                        name: "perf_repro_tiles3d_" + i,
+                        errorTarget: 200,
+                        enableCameraCollision: false
+                    });
+                    await mapView.addDataSource(source);
+                } catch (e) {
+                    warnings.push(
+                        "3D Tiles source failed: " + (e instanceof Error ? e.message : String(e))
+                    );
+                }
             }
         }
 

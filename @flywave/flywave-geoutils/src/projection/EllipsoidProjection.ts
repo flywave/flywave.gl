@@ -30,6 +30,28 @@ class EllipsoidProjection extends Projection {
     private readonly b: number = this.a * (1 - this.f);
     private readonly e2: number = 2 * this.f - this.f * this.f;
 
+    // Scratch objects reused while projecting rectangle boundaries into tangent space.
+    // Each is overwritten in full before use and is never retained by callers, so
+    // reusing them removes per-point allocations without changing any arithmetic.
+    private readonly m_projectedPointScratch = new THREE.Vector3();
+    private readonly m_offsetScratch = new THREE.Vector3();
+    private readonly m_tangentOrigin = new THREE.Vector3();
+    private readonly m_tangentUp = new THREE.Vector3();
+    private readonly m_tangentEast = new THREE.Vector3();
+    private readonly m_tangentNorth = new THREE.Vector3();
+    private readonly m_tangentPlane = new THREE.Plane();
+    private readonly m_tangentPlaneScratch = {
+        origin: this.m_tangentOrigin,
+        xAxis: this.m_tangentEast,
+        yAxis: this.m_tangentNorth,
+        zAxis: this.m_tangentUp,
+        plane: this.m_tangentPlane
+    };
+    private readonly m_worldCenterScratch = new THREE.Vector3();
+    /** Pooled boundary samples; grown to the largest rectangle sample count and reused. */
+    private readonly m_boundaryPointsScratch: GeoCoordinates[] = [];
+    private readonly m_boundaryPointPool: GeoCoordinates[] = [];
+
     /**
      * Gets the scale factor at a specific world point
      * @param worldPoint - Point in ECEF coordinates
@@ -478,6 +500,30 @@ class EllipsoidProjection extends Projection {
     /**
      * Computes boundary points for small rectangles
      */
+    /**
+     * Appends one boundary sample to `points`, reusing a pooled GeoCoordinates
+     * instance at that index. Every field is overwritten before the point is
+     * read, and the returned list is consumed synchronously by
+     * `computeBoundsInTangentSpace`, so no sample is retained by a caller.
+     */
+    private addBoundaryPoint(
+        points: GeoCoordinates[],
+        lat: number,
+        lon: number,
+        height: number
+    ): void {
+        const index = points.length;
+        let point = this.m_boundaryPointPool[index];
+        if (point === undefined) {
+            point = new GeoCoordinates(0, 0, 0);
+            this.m_boundaryPointPool[index] = point;
+        }
+        point.latitude = THREE.MathUtils.radToDeg(lat);
+        point.longitude = THREE.MathUtils.radToDeg(lon);
+        point.altitude = height;
+        points.push(point);
+    }
+
     private computeSmallRectangleBoundaryPoints(
         rectangle: { west: number; south: number; east: number; north: number },
         minimumHeight: number,
@@ -485,62 +531,30 @@ class EllipsoidProjection extends Projection {
         spansEquator: boolean
     ): GeoCoordinates[] {
         const { west, south, east, north } = rectangle;
-        const points: GeoCoordinates[] = [];
+        const points = this.m_boundaryPointsScratch;
+        points.length = 0;
 
         const centerLon = (west + east) * 0.5;
         const centerLat = spansEquator ? 0 : (south + north) * 0.5;
 
-        // Corner points
-        const corners = [
-            [north, west],
-            [north, east],
-            [south, west],
-            [south, east]
-        ];
+        // Same order as before: corners, edge midpoints, center, all at maximum height.
+        this.addBoundaryPoint(points, north, west, maximumHeight);
+        this.addBoundaryPoint(points, north, east, maximumHeight);
+        this.addBoundaryPoint(points, south, west, maximumHeight);
+        this.addBoundaryPoint(points, south, east, maximumHeight);
+        this.addBoundaryPoint(points, north, centerLon, maximumHeight);
+        this.addBoundaryPoint(points, south, centerLon, maximumHeight);
+        this.addBoundaryPoint(points, centerLat, west, maximumHeight);
+        this.addBoundaryPoint(points, centerLat, east, maximumHeight);
+        this.addBoundaryPoint(points, centerLat, centerLon, maximumHeight);
 
-        // Edge midpoint
-        const edgeMidPoints = [
-            [north, centerLon], // North edge midpoint
-            [south, centerLon], // South edge midpoint
-            [centerLat, west], // West edge midpoint
-            [centerLat, east] // East edge midpoint
-        ];
-
-        // Center point
-        const centerPoint = [centerLat, centerLon];
-
-        // Add all points at maximum height
-        [...corners, ...edgeMidPoints, centerPoint].forEach(([lat, lon]) => {
-            points.push(
-                new GeoCoordinates(
-                    THREE.MathUtils.radToDeg(lat),
-                    THREE.MathUtils.radToDeg(lon),
-                    maximumHeight
-                )
-            );
-        });
-
-        // Add minimum height points if different
+        // Minimum height corners followed by the minimum height center.
         if (minimumHeight !== maximumHeight) {
-            // Add minimum height corners
-            corners.forEach(([lat, lon]) => {
-                points.push(
-                    new GeoCoordinates(
-                        THREE.MathUtils.radToDeg(lat),
-                        THREE.MathUtils.radToDeg(lon),
-                        minimumHeight
-                    )
-                );
-            });
-
-            // Add minimum height center
-            points.push(
-                new GeoCoordinates(
-                    THREE.MathUtils.radToDeg(centerLat),
-                    THREE.MathUtils.radToDeg(centerLon),
-                    minimumHeight
-                )
-            );
+            this.addBoundaryPoint(points, north, west, minimumHeight);
+            this.addBoundaryPoint(points, north, east, minimumHeight);
+            this.addBoundaryPoint(points, south, west, minimumHeight);
+            this.addBoundaryPoint(points, south, east, minimumHeight);
+            this.addBoundaryPoint(points, centerLat, centerLon, minimumHeight);
         }
 
         return points;
@@ -729,7 +743,7 @@ class EllipsoidProjection extends Projection {
         result.extents.z = extentZ;
 
         // Calculate world space center
-        const worldCenter = new THREE.Vector3();
+        const worldCenter = this.m_worldCenterScratch;
         worldCenter.copy(tangentPlane.origin);
         worldCenter.addScaledVector(tangentPlane.xAxis, centerX);
         worldCenter.addScaledVector(tangentPlane.yAxis, centerY);
@@ -744,7 +758,7 @@ class EllipsoidProjection extends Projection {
      * Computes a robust tangent plane at a geographic point
      */
     private computeRobustTangentPlane(centerGeo: GeoCoordinates): any {
-        const worldPoint = this.projectPoint(centerGeo, new THREE.Vector3());
+        const worldPoint = this.projectPoint(centerGeo, this.m_tangentOrigin);
 
         // Calculate ENU (East-North-Up) coordinate system
         const φ = THREE.MathUtils.degToRad(centerGeo.latitude);
@@ -756,21 +770,16 @@ class EllipsoidProjection extends Projection {
         const cosλ = Math.cos(λ);
 
         // Up direction (surface normal)
-        const up = new THREE.Vector3(cosφ * cosλ, cosφ * sinλ, sinφ).normalize();
+        const up = this.m_tangentUp.set(cosφ * cosλ, cosφ * sinλ, sinφ).normalize();
 
         // East direction
-        const east = new THREE.Vector3(-sinλ, cosλ, 0).normalize();
+        const east = this.m_tangentEast.set(-sinλ, cosλ, 0).normalize();
 
         // North direction
-        const north = new THREE.Vector3().crossVectors(up, east).normalize();
+        const north = this.m_tangentNorth.crossVectors(up, east).normalize();
 
-        return {
-            origin: worldPoint,
-            xAxis: east,
-            yAxis: north,
-            zAxis: up,
-            plane: new THREE.Plane().setFromNormalAndCoplanarPoint(up, worldPoint)
-        };
+        this.m_tangentPlane.setFromNormalAndCoplanarPoint(up, worldPoint);
+        return this.m_tangentPlaneScratch;
     }
 
     /**
@@ -787,11 +796,13 @@ class EllipsoidProjection extends Projection {
         let minZ = Infinity;
         let maxZ = -Infinity;
 
+        const worldPoint = this.m_projectedPointScratch;
+        const offset = this.m_offsetScratch;
         for (const geoPoint of points) {
-            const worldPoint = this.projectPoint(geoPoint);
+            this.projectPoint(geoPoint, worldPoint);
 
             // Transform to tangent space
-            const offset = new THREE.Vector3().subVectors(worldPoint, tangentPlane.origin);
+            offset.subVectors(worldPoint, tangentPlane.origin);
             const localX = offset.dot(tangentPlane.xAxis);
             const localY = offset.dot(tangentPlane.yAxis);
             const localZ = offset.dot(tangentPlane.zAxis);

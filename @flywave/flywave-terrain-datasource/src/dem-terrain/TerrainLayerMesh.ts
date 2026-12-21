@@ -20,6 +20,14 @@ const ORIGIN = new Vector3();
 /** mapbox terrain-rgb decoding constants; default unpack vector when no DEM encoding is given explicitly */
 const DEFAULT_DEM_UNPACK = new Vector4(6553.6, 25.6, 0.1, 10000.0);
 
+/** Non-allocating counters for the per-mesh write guard (no per-frame logging). */
+export interface TerrainLayerWriteStats {
+    skipped: number;
+    performed: number;
+}
+
+export const terrainLayerWriteStats: TerrainLayerWriteStats = { skipped: 0, performed: 0 };
+
 function computeHeightMapPos(tileKey: TileKey, demTileKey: TileKey, yDown: boolean): Vector3 {
     tileKey = TileKey.fromRowColumnLevel(
         !yDown ? tileKey.row : (1 << tileKey.level) - 1 - tileKey.row,
@@ -109,6 +117,14 @@ export class TerrainTileState {
 
     private m_lastProjFactor: number = Number.NaN;
     private m_frameDirty: boolean = true;
+    /**
+     * Bumped whenever any value that writeTo() copies into a layer mesh changes
+     * (setters, modifier refresh, fade progress/release). The per-mesh guard
+     * compares this instead of re-reading every copied vector. m_frameDirty is
+     * intentionally left untouched: it is a legacy setter mark that nothing
+     * reads (see report), so this revision is the effective write trigger.
+     */
+    private m_writeRevision: number = 0;
 
     readonly quaternion: Quaternion = new Quaternion();
     readonly displacement: Vector3 = new Vector3();
@@ -158,6 +174,7 @@ export class TerrainTileState {
      */
     attachTile(tile: Tile): void {
         this.m_currentTile = tile;
+        ++this.m_writeRevision;
     }
 
     get geometryRef(): THREE.BufferGeometry {
@@ -168,6 +185,7 @@ export class TerrainTileState {
         this.m_modifierManager = manager;
         this.m_modifierVersion = -1;
         this.m_frameDirty = true;
+        ++this.m_writeRevision;
     }
 
     /**
@@ -246,6 +264,7 @@ export class TerrainTileState {
         }
         this.m_heightMapPos.set(pos.x, pos.y, pos.z, 0);
         this.m_frameDirty = true;
+        ++this.m_writeRevision;
     }
 
     /**
@@ -262,6 +281,7 @@ export class TerrainTileState {
         this.m_heightDemTileKey = undefined;
         this.m_skirtExtra = 0;
         this.m_frameDirty = true;
+        ++this.m_writeRevision;
     }
 
     /** Wire the sink that keeps outgoing textures alive during crossfades. */
@@ -287,6 +307,24 @@ export class TerrainTileState {
         return this.m_currentTile;
     }
 
+    /** Revision of the values writeTo() copies; per-mesh guards compare against it. */
+    get writeRevision(): number {
+        return this.m_writeRevision;
+    }
+
+    /** Projection factor advanced once per frame, before rendering passes begin. */
+    get projectionFactor(): number {
+        return this.m_projectionSwitchController.projectionFactor;
+    }
+
+    /** True when the modifier manager carries data newer than the last refresh. */
+    get isModifierStateDirty(): boolean {
+        return (
+            this.m_modifierManager !== undefined &&
+            this.m_modifierVersion !== this.m_modifierManager.version
+        );
+    }
+
     /**
      * Sets the data-driven skirt extension for the current DEM bake (the
      * tile's own elevation span). Skirts then always reach below the tile's
@@ -296,6 +334,7 @@ export class TerrainTileState {
     setSkirtExtra(extra: number): void {
         this.m_skirtExtra = Math.max(0, extra);
         this.m_frameDirty = true;
+        ++this.m_writeRevision;
     }
 
     /** Per-frame update — verbatim replica of the legacy updateProjectionTransform. */
@@ -338,6 +377,9 @@ export class TerrainTileState {
     /** Advance the DEM refinement crossfade and release its pin when done. */
     private updateHeightFade(now: number): void {
         if (!this.m_heightFadeActive) return;
+        // Fade progress is time-dependent: bump every frame it is active (and
+        // the frame it releases) so every layer mesh rewrites the final state.
+        ++this.m_writeRevision;
         const t =
             this.m_heightFadeDuration > 0
                 ? Math.min(1, (now - this.m_heightFadeStart) / this.m_heightFadeDuration)
@@ -409,6 +451,8 @@ export class TerrainTileState {
             mesh.hasModifier = 0;
             mesh.modifierTexture = null;
         }
+
+        mesh.recordWrite(this.m_writeRevision, this.m_lastProjFactor, this.m_currentTile?.center);
     }
 
     private updateModifierState(): void {
@@ -418,6 +462,7 @@ export class TerrainTileState {
 
         this.refreshModifierQuery();
         // values applied in writeTo()
+        ++this.m_writeRevision;
     }
 
     private refreshModifierQuery(): void {
@@ -613,6 +658,11 @@ export class TerrainLayerMesh extends Mesh {
     public readonly layerKey: string;
     public readonly layerKind: DEMLayerKind;
 
+    /** Live write-guard counters; reachable from the package's public export. */
+    public static get writeStats(): TerrainLayerWriteStats {
+        return terrainLayerWriteStats;
+    }
+
     // --- Draw-time properties read by the shared material graphs ---
     public heightMapTexture: THREE.Texture | null = null;
     public modifierTexture: THREE.Texture | null = null;
@@ -659,6 +709,13 @@ export class TerrainLayerMesh extends Mesh {
     private m_layerSourceKey?: TileKey;
     private m_layerSourceKeyPrev?: TileKey;
 
+    // --- Inputs of the last completed writeTo(), for the dirty guard ---
+    private m_writtenRevision: number = Number.NaN;
+    private m_writtenProjectionFactor: number = Number.NaN;
+    private m_writtenCenterX: number = Number.NaN;
+    private m_writtenCenterY: number = Number.NaN;
+    private m_writtenCenterZ: number = Number.NaN;
+
     constructor(
         geometry: THREE.BufferGeometry,
         material: THREE.Material,
@@ -684,8 +741,13 @@ export class TerrainLayerMesh extends Mesh {
         this.frustumCulled = false;
 
         this.onBeforeRender = () => {
-            tileState.updateFrame();
-            tileState.writeTo(this);
+            if (this.isUniformWriteRequired(tileState)) {
+                tileState.updateFrame();
+                tileState.writeTo(this);
+                ++terrainLayerWriteStats.performed;
+            } else {
+                ++terrainLayerWriteStats.skipped;
+            }
             const imageryFading = this.updateImageryFade(performance.now());
             // Keep the render loop alive while any crossfade is running —
             // rendering is on-demand, so without this the fade would freeze
@@ -707,6 +769,43 @@ export class TerrainLayerMesh extends Mesh {
         // computed displacement at creation and never had this).
         tileState.updateFrame();
         tileState.writeTo(this);
+    }
+
+    /** Called by TerrainTileState.writeTo() once its copy is complete. */
+    public recordWrite(
+        revision: number,
+        projectionFactor: number,
+        tileCenter: Vector3 | undefined
+    ): void {
+        this.m_writtenRevision = revision;
+        this.m_writtenProjectionFactor = projectionFactor;
+        const center = tileCenter ?? ORIGIN;
+        this.m_writtenCenterX = center.x;
+        this.m_writtenCenterY = center.y;
+        this.m_writtenCenterZ = center.z;
+    }
+
+    /**
+     * Called by the cascaded shadow-map cache to decide whether this mesh's
+     * onBeforeRender hook would write new uniform values this frame.
+     * True only when at least one input of the recompute + copy changed. All
+     * comparisons are exact (no thresholds); no recordWrite, no allocation.
+     * Camera position / view matrices never enter the copied values —
+     * TileObjectsRenderer applies the RTE anchor to object.position outside
+     * this path — so no per-pass keying is needed; every input is read fresh
+     * here, before this pass's write.
+     */
+    public isUniformWriteRequired(state: TerrainTileState = this.m_tileState): boolean {
+        if (state.isHeightFading) return true;
+        if (state.isModifierStateDirty) return true;
+        if (this.m_writtenRevision !== state.writeRevision) return true;
+        if (this.m_writtenProjectionFactor !== state.projectionFactor) return true;
+        const center = state.currentTile?.center ?? ORIGIN;
+        return (
+            this.m_writtenCenterX !== center.x ||
+            this.m_writtenCenterY !== center.y ||
+            this.m_writtenCenterZ !== center.z
+        );
     }
 
     /**

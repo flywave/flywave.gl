@@ -95,6 +95,9 @@ export interface VisibleTileSetOptions {
 
 const MB_FACTOR = 1.0 / (1024.0 * 1024.0);
 
+/** Upper bound for the cache-id memo; on overflow it is dropped and refilled. */
+const MAX_KEY_MEMO_ENTRIES = 20000;
+
 type TileCacheId = string;
 
 /**
@@ -110,14 +113,47 @@ type TileCacheId = string;
  */
 class DataSourceCache {
     /**
+     * Memoizes the exact `${name}_${morton}_${offset}` string produced by
+     * `getKey`. The value is revalidated against the data source name on every
+     * lookup, so a renamed data source cannot yield a stale key; string content
+     * and equality semantics are unchanged.
+     */
+    private readonly m_keyMemo = new Map<
+        DataSource,
+        Map<number, Map<number, { name: string; key: TileCacheId }>>
+    >();
+    private m_keyMemoSize = 0;
+
+    /**
      * Creates unique tile key for caching based on morton code, tile offset and its data source.
      *
      * @param mortonCode - The tile morton code.
      * @param offset - The tile offset.
      * @param dataSource - The {@link DataSource} from which tile was loaded.
      */
-    static getKey(mortonCode: number, offset: number, dataSource: DataSource): TileCacheId {
-        return `${dataSource.name}_${mortonCode}_${offset}`;
+    private getKey(mortonCode: number, offset: number, dataSource: DataSource): TileCacheId {
+        let byMorton = this.m_keyMemo.get(dataSource);
+        if (byMorton === undefined) {
+            byMorton = new Map();
+            this.m_keyMemo.set(dataSource, byMorton);
+        }
+        let byOffset = byMorton.get(mortonCode);
+        if (byOffset === undefined) {
+            byOffset = new Map();
+            byMorton.set(mortonCode, byOffset);
+        }
+        const name = dataSource.name;
+        const cached = byOffset.get(offset);
+        if (cached !== undefined && cached.name === name) {
+            return cached.key;
+        }
+        const key: TileCacheId = `${name}_${mortonCode}_${offset}`;
+        byOffset.set(offset, { name, key });
+        if (++this.m_keyMemoSize > MAX_KEY_MEMO_ENTRIES) {
+            this.m_keyMemo.clear();
+            this.m_keyMemoSize = 0;
+        }
+        return key;
     }
 
     /**
@@ -125,8 +161,8 @@ class DataSourceCache {
      *
      * @param tile - The tile for which key is generated.
      */
-    static getKeyForTile(tile: Tile): TileCacheId {
-        return DataSourceCache.getKey(
+    private getKeyForTile(tile: Tile): TileCacheId {
+        return this.getKey(
             tile.tileKey.mortonCode(tile.dataSource.getTilingScheme().mortonTileEncoding),
             tile.offset,
             tile.dataSource
@@ -233,7 +269,7 @@ class DataSourceCache {
      * @param dataSource - A {@link DataSource} the tile comes from.
      */
     get(mortonCode: number, offset: number, dataSource: DataSource): Tile | undefined {
-        return this.m_tileCache.get(DataSourceCache.getKey(mortonCode, offset, dataSource));
+        return this.m_tileCache.get(this.getKey(mortonCode, offset, dataSource));
     }
 
     /**
@@ -245,7 +281,7 @@ class DataSourceCache {
      * @param tile - The tile reference.
      */
     set(mortonCode: number, offset: number, dataSource: DataSource, tile: Tile) {
-        this.m_tileCache.set(DataSourceCache.getKey(mortonCode, offset, dataSource), tile);
+        this.m_tileCache.set(this.getKey(mortonCode, offset, dataSource), tile);
     }
 
     /**
@@ -255,7 +291,7 @@ class DataSourceCache {
      * @param tile - The tile reference to be removed from cache.
      */
     delete(tile: Tile) {
-        const tileKey = DataSourceCache.getKeyForTile(tile);
+        const tileKey = this.getKeyForTile(tile);
         this.deleteByKey(tileKey);
     }
 
@@ -1530,7 +1566,7 @@ export class VisibleTileSet {
         const retainedTiles = new Set<TileCacheId>();
 
         const markTileDirty = (tile: Tile) => {
-            const tileKey = DataSourceCache.getKeyForTile(tile);
+            const tileKey = dataSourceCache.getKeyForTile(tile);
             if (!retainedTiles.has(tileKey)) {
                 retainedTiles.add(tileKey);
                 // We need to cancel the loader first because if we don't then the call to

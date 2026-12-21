@@ -107,6 +107,8 @@
 
 ## 三、优化项（全部“用户察觉不出来”：输入不变 → 输出不变）
 
+> **实施结果见 §七。** 本节的 A7、B1–B4、A2 等条目已被实测修正或否决，裁定以 §七 为准；这里保留原始分析作为记录。
+
 ### A. 主线程 CPU
 
 | 编号 | 内容 | 改动点 | 收益（估） | 依赖 / 风险 |
@@ -165,3 +167,76 @@ GPU   B1 / B2 / B3 / B4 / B5 / B6（彼此独立，先 B1、B2）
   2 个是 192.168.1.6 本地补丁（`ScreenProjector.camera` getter + `TextElementsRenderer` 标签布局复用）——应合回分支。
 - GPU 时间探针只在 FSR 模式下轮询（`ViewRenderManager.ts:712`），TAA 下 `frameGpuMs=0`；
   `fsr.ratio` 在 TAA 下也不生效（`:1614`）。
+
+## 七、实施记录（2026-12-21，分支 `feature/webgpu-support`）
+
+### 7.1 测量口径
+
+- 环境：无窗口的 headless Chrome 151 + 硬件 WebGPU（AMD Radeon 780M / RADV），画布 1920×1057、pixelRatio 1；
+  真实时钟，沉降 5 s 后采样 5 s。对照组是改动前冻结的 dev 构建，同一浏览器内前后交错各两轮。
+- 复现页 `@flywave/flywave-examples/src/perf-mapview-repro` 新增 `tilesetUrl`（可重复）与 `wind=0`；
+  N 组合挂入真实场景的 3D Tiles（`/tiles/3dtiles/tileset.json`，`errorTarget=200`）。
+- 教训：这台机器没有窗口管理器，Chrome 窗口一失去焦点 rAF 就被节流到 1 Hz，会得到“1.00 fps、GPU 空闲”的假数据；
+  ZCode 内置浏览器没有 WebGPU 适配器。性能测量必须用无窗口模式。
+- 绝对帧率随机器状态漂移 3–10%，只比较同一轮内的前后差值。
+- 画面验收：无云配置下连续截 64 帧、按 TAA 抖动序号配对；同一份构建跑两次的噪声底为 1.2–1.6% 像素差 >2/255。
+  有云时云的时间抖动使跨次运行无法逐位比较（噪声底约 9–10%）。
+
+### 7.2 基线（改动前，冻结包，其中一轮）
+
+| 组合 | fps | GPU busy | 主线程 ms/帧 | drawCalls |
+|---|---:|---:|---:|---:|
+| N0 地形 + 3D Tiles | 60（封顶） | 48% | 11.9–14.0 | 396 |
+| N1 地形 + 3D Tiles + 大气 + 阴影 | 43–47 | 70% | 22.2–22.8 | 432 |
+| N2 全开 + 地形 + 3D Tiles | 38–44 | 92–94% | 23.0–25.1 | 436 |
+| C7 地形 + 大气 + 阴影 | 56.7–59.6 | 87% | 16.6–17.9 | 333 |
+| C8 全开 + 地形（无 3D Tiles） | 45–48 | 97% | 20.6–22.0 | 337 |
+
+N1 的 GPU 只用了 70%，瓶颈在主线程；3D Tiles 每帧 `update()` 单独占约 5.5 ms/帧（N0 减 C3）。
+
+### 7.3 已落地（3 项，均通过验收）
+
+| 项 | 文件 | 做法 | 实测（三轮独立验证） |
+|---|---|---|---|
+| ① 3D Tiles 每帧跳过 | `flywave-3dtile-datasource/src/TilesRenderer.ts` | WillRender 回调里重锚定与 `update` 事件照常每帧执行；仅当签名（相机矩阵、分辨率、在途加载、内容版本、配置项）变化时才调用 `update()` | N1 **+9.5 ~ +10.6 fps**，主线程 −4.1 ~ −4.5 ms/帧；N2 +4.9 ~ +6.2 fps |
+| ③ 地形网格脏标记 | `flywave-terrain-datasource/src/dem-terrain/TerrainLayerMesh.ts` | 约 300 个地形网格的逐网格均匀量写入改为输入（写入版本、投影因子、tile 中心）变化时才执行；高程淡入淡出期间始终写入 | 与 ① 合计使 N0 主线程 −4.5 ~ −6.7 ms/帧 |
+| ④ 瓦片链纯函数优化 | `EllipsoidProjection.ts`、`FrustumIntersection.ts`、`VisibleTileSet.ts` | 去掉逐点 `Vector3` 分配、每帧新建的集合与工作数组；数据源缓存 key 记忆化；不改算法与遍历顺序 | C3 −0.2 ~ −0.4 ms/帧，C7 −0.5 ~ −1.0 ms/帧 |
+
+- 归因：N1 的提升里 3D Tiles 跳过单独约 9 fps。
+- 验收：无云配置画面差异不大于噪声底；相机运动的 59–64 帧里 3D Tiles 更新逐帧执行，停稳后恢复跳过；
+  缩放往返后 drawCalls / 三角形偏差 <0.3%；9 个组合的 drawCalls、三角形、纹理数、程序数与改动前完全相等。
+- 行为差异（不涉及画面）：`update-before` / `update-after` 事件在被跳过的帧不再派发（仓库内无监听者）；
+  新增 `TilesRenderer.invalidate()`、`TilesRenderer.getUpdateSkipStats()`、`TerrainLayerMesh.writeStats`。
+- 未做：类型检查（dev 构建是 transpileOnly，规则不允许 Agent 主动编译）。
+
+### 7.4 撤回（2 项，代码已还原成基线原文）
+
+- **A7 阴影静态缓存**：实现后未生效（计数器显示跳过，阴影 draw calls 不变），
+  且只遍历引擎每帧重建的场景根，直接挂在场景上的运动投射物不会触发重画（阴影会停在原地）。
+  重做条件：从实际渲染的 scene 遍历投射物；查明 `needsUpdate=false` 时仍重画的原因；
+  3D Tiles 批次材质（带 `positionNode`）会被判为动态，真实场景的投影物若以它们为主则无收益。
+- **B2 云光柱 march 提前退出**：构造上逐位等价，但实测无可测收益（0.1–0.5 fps，在噪声内）。
+
+### 7.5 对 §三 的实测修正
+
+- **B4 否决**：镜头光晕不是按太阳位置生成的，而是对画面全部高亮像素做阈值 + ghost + glare，太阳不在画内贡献也不为 0。
+- **B1 否决**：天空背景球实测约 0.2 ms/帧。
+- **B3 否决**：epipolar 链实测 <0.6 ms/帧（在噪声内，远低于上游文档的 4–6 ms），且它读取带抖动的场景深度。
+- **A1 / A2 改为 ①**：3DTiles 自环只是每帧置一个布尔，本身无开销；整体跳过 `updateRenderList` 会卡住地形流送，
+  所以只跳过 3D Tiles 的 `update()`。A3（仓库里没有该类）、A4 随之不需要。
+- **B5 / B6 否决**：风吹与列车运动使输入每帧都变，缓存永不命中。
+- **云影图降频更新**：否决，相机运动时云影会滞后于地面。
+- **A8（three 补丁）未做**，见 7.6。
+
+GPU 消融实测（运行时逐个关掉，pixelRatio 1.5，N2 类场景，ms/帧）：
+云光柱 march 4.2、云主 raymarch 2.4、云影图 2.0、镜头光晕 1.4、云 resolve 1.2、阴影图 + epipolar 链合计 2.2、
+天空背景 0.2、自动曝光 ≈0。云相关四项合计约 9.8 ms，是有云场景 GPU 饱和的主因。
+
+### 7.6 剩余瓶颈与第二阶段候选
+
+- 有云场景受 GPU 限制，不改画面的优化到不了 60 fps（N2 优化后约 44–46 fps）。
+- 均匀量组重打包约 2.8–3.3 ms/帧（three 的 `updateGroup` / `byteLength`），需要给 three 打运行时补丁（记忆化 `byteLength`）。
+- 瓦片可见性链仍有 1.2–2.5 ms/帧：`VisibleTileSet.ts` 的 `getKey`（0.2）、`get mapView`（0.2）、
+  `computeBoundsInTangentSpace`（0.3）、`getTileKeyEntry`（0.27）；做结果缓存需要完整的输入键，风险中等。
+- A7 重做（见 7.4）、A5 失败瓦片退避重试（未量化）、缺陷 11（面板切换 AA 导致 device lost，修复很小）。
+- 待核实：真实场景约 256 个阴影 draw call 的来源，它决定 A7 是否值得重做。

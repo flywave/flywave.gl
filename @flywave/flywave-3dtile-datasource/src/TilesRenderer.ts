@@ -3,7 +3,15 @@
 import { type GeoBox, type Projection } from "@flywave/flywave-geoutils";
 import { type MapView, MapViewEventNames } from "@flywave/flywave-mapview";
 import { type ITilesRenderer } from "@flywave/flywave-mapview/ITilesRenderer";
-import { type Intersection, type Raycaster, Matrix4, Object3D, Vector3 } from "three/webgpu";
+import {
+    type Camera,
+    type Intersection,
+    type Raycaster,
+    Matrix4,
+    Object3D,
+    Vector2,
+    Vector3
+} from "three/webgpu";
 
 import { type ITile, type Tile, type TileInternal } from "./base/Tile";
 import { type Tiles3DTileContent } from "./loader";
@@ -12,6 +20,192 @@ import { TilesRenderer as ThreeTilesRenderer } from "./renderer/TilesRenderer";
 
 // Scratch vector for saving/restoring the caller's ray origin.
 const _savedRayOrigin = new Vector3();
+
+// Scratch vector for reading the render target size without allocating.
+const _signatureSize = new Vector2();
+
+/**
+ * Runtime-readable counters for the per-frame update-skip decision. The same
+ * object instance is returned on every read (no per-frame allocation).
+ */
+export interface TilesRendererUpdateSkipStats {
+    /** Frames in which the full tileset update ran. */
+    ran: number;
+    /** Frames in which the update was skipped because no input had changed. */
+    skipped: number;
+    /** Signature component (or "first-frame"/"no-root") behind the last miss. */
+    lastMissReason: string;
+}
+
+/**
+ * Snapshot of every non-matrix value `TilesRenderer.update()` consumes. Camera
+ * matrices are packed into a typed array separately so a static camera yields
+ * an identical snapshot without allocating objects each frame.
+ */
+interface UpdateSignatureState {
+    cameraCount: number;
+    canvasWidth: number;
+    canvasHeight: number;
+    pixelRatio: number;
+    errorTarget: number;
+    errorThreshold: number;
+    maxDepth: number;
+    displayActiveTiles: boolean;
+    autoDisableRendererCulling: boolean;
+    shadowCastErrorThreshold: number;
+    castShadow: boolean;
+    receiveShadow: boolean;
+    wireframe: boolean;
+    debugBoundingVolume: boolean;
+    pointSize: number;
+    matrixTransformCallback: unknown;
+    preprocessURL: unknown;
+    lruMinSize: number;
+    lruMaxSize: number;
+    lruMinBytesSize: number;
+    lruMaxBytesSize: number;
+    lruUnloadPercent: number;
+    lruAutoMarkUnused: boolean;
+    lruCachedBytes: number;
+    lruComputeMemoryUsage: unknown;
+    lruUnloadPriority: unknown;
+    downloadMaxJobs: number;
+    parseMaxJobs: number;
+    processNodeMaxJobs: number;
+    downloadPriority: unknown;
+    parsePriority: unknown;
+    processNodePriority: unknown;
+    downloadScheduled: boolean;
+    parseScheduled: boolean;
+    processNodeScheduled: boolean;
+    queuesRunning: boolean;
+    statsQueued: number;
+    statsDownloading: number;
+    statsParsing: number;
+    statsFailed: number;
+    statsInCache: number;
+    activeTileCount: number;
+    visibleTileCount: number;
+    usedTileCount: number;
+    contentVersion: number;
+}
+
+function createUpdateSignature(): UpdateSignatureState {
+    return {
+        cameraCount: 0,
+        canvasWidth: 0,
+        canvasHeight: 0,
+        pixelRatio: 0,
+        errorTarget: 0,
+        errorThreshold: 0,
+        maxDepth: 0,
+        displayActiveTiles: false,
+        autoDisableRendererCulling: false,
+        shadowCastErrorThreshold: 0,
+        castShadow: false,
+        receiveShadow: false,
+        wireframe: false,
+        debugBoundingVolume: false,
+        pointSize: 0,
+        matrixTransformCallback: null,
+        preprocessURL: null,
+        lruMinSize: 0,
+        lruMaxSize: 0,
+        lruMinBytesSize: 0,
+        lruMaxBytesSize: 0,
+        lruUnloadPercent: 0,
+        lruAutoMarkUnused: false,
+        lruCachedBytes: 0,
+        lruComputeMemoryUsage: null,
+        lruUnloadPriority: null,
+        downloadMaxJobs: 0,
+        parseMaxJobs: 0,
+        processNodeMaxJobs: 0,
+        downloadPriority: null,
+        parsePriority: null,
+        processNodePriority: null,
+        downloadScheduled: false,
+        parseScheduled: false,
+        processNodeScheduled: false,
+        queuesRunning: false,
+        statsQueued: 0,
+        statsDownloading: 0,
+        statsParsing: 0,
+        statsFailed: 0,
+        statsInCache: 0,
+        activeTileCount: 0,
+        visibleTileCount: 0,
+        usedTileCount: 0,
+        contentVersion: -1
+    };
+}
+
+const UPDATE_SIGNATURE_KEYS: ReadonlyArray<keyof UpdateSignatureState> = [
+    "cameraCount",
+    "canvasWidth",
+    "canvasHeight",
+    "pixelRatio",
+    "errorTarget",
+    "errorThreshold",
+    "maxDepth",
+    "displayActiveTiles",
+    "autoDisableRendererCulling",
+    "shadowCastErrorThreshold",
+    "castShadow",
+    "receiveShadow",
+    "wireframe",
+    "debugBoundingVolume",
+    "pointSize",
+    "matrixTransformCallback",
+    "preprocessURL",
+    "lruMinSize",
+    "lruMaxSize",
+    "lruMinBytesSize",
+    "lruMaxBytesSize",
+    "lruUnloadPercent",
+    "lruAutoMarkUnused",
+    "lruCachedBytes",
+    "lruComputeMemoryUsage",
+    "lruUnloadPriority",
+    "downloadMaxJobs",
+    "parseMaxJobs",
+    "processNodeMaxJobs",
+    "downloadPriority",
+    "parsePriority",
+    "processNodePriority",
+    "downloadScheduled",
+    "parseScheduled",
+    "processNodeScheduled",
+    "queuesRunning",
+    "statsQueued",
+    "statsDownloading",
+    "statsParsing",
+    "statsFailed",
+    "statsInCache",
+    "activeTileCount",
+    "visibleTileCount",
+    "usedTileCount",
+    "contentVersion"
+];
+
+// Events dispatched by the base/renderer whenever state `update()` consumes
+// changes. Listening to them keeps the skip decision in sync without wrapping
+// every internal mutation.
+const CONTENT_CHANGE_EVENTS: readonly string[] = [
+    "needs-update",
+    "load-content",
+    "load-model",
+    "load-tile-set",
+    "load-error",
+    "tiles-load-start",
+    "tiles-load-end",
+    "tile-download-start",
+    "dispose-model",
+    "tile-visibility-change",
+    "add-camera",
+    "delete-camera",
+    "camera-resolution-change"
+];
 
 /**
  * Event name for TilesRenderer update events
@@ -103,6 +297,23 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
     private geoExtent?: GeoBox;
     private mapView?: MapView;
 
+    // Per-frame update-skip state. Snapshots and matrix buffers are reused so
+    // taking a signature never allocates after the first frame.
+    private readonly m_prevSignature = createUpdateSignature();
+    private readonly m_currSignature = createUpdateSignature();
+    private m_hasSignature = false;
+    private m_prevMatrices = new Float64Array(0);
+    private m_currMatrices = new Float64Array(0);
+    private m_contentVersion = 0;
+    private readonly m_updateStats: TilesRendererUpdateSkipStats = {
+        ran: 0,
+        skipped: 0,
+        lastMissReason: "none"
+    };
+    private readonly m_onContentChanged = (): void => {
+        this.m_contentVersion++;
+    };
+
     /**
      * Creates a new TilesRenderer instance
      * @param options - Configuration options for the renderer
@@ -170,11 +381,192 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
     }
 
     /**
+     * Reads every non-matrix input that `update()` consumes into `target`.
+     * Values are either signature components here or watched by the content
+     * version (see CONTENT_CHANGE_EVENTS and the mutator overrides below).
+     */
+    private readUpdateSignature(target: UpdateSignatureState): void {
+        const renderer = this.mapView?.renderer;
+        const size = renderer ? renderer.getSize(_signatureSize) : _signatureSize.set(0, 0);
+
+        target.cameraCount = this.cameras.length;
+        target.canvasWidth = size.x;
+        target.canvasHeight = size.y;
+        target.pixelRatio = renderer ? renderer.getPixelRatio() : 0;
+
+        target.errorTarget = this.errorTarget;
+        target.errorThreshold = this.errorThreshold;
+        target.maxDepth = this.maxDepth;
+        target.displayActiveTiles = this.displayActiveTiles;
+        target.autoDisableRendererCulling = this.autoDisableRendererCulling;
+        target.shadowCastErrorThreshold = this.shadowCastErrorThreshold;
+        target.castShadow = this.castShadow;
+        target.receiveShadow = this.receiveShadow;
+        target.wireframe = this.wireframe;
+        target.debugBoundingVolume = this.debugBoundingVolume;
+        target.pointSize = this.pointSize;
+        target.matrixTransformCallback = this.matrixTransformCallback;
+        target.preprocessURL = this.preprocessURL;
+
+        const lru = this.lruCache;
+        target.lruMinSize = lru.minSize;
+        target.lruMaxSize = lru.maxSize;
+        target.lruMinBytesSize = lru.minBytesSize;
+        target.lruMaxBytesSize = lru.maxBytesSize;
+        target.lruUnloadPercent = lru.unloadPercent;
+        target.lruAutoMarkUnused = lru.autoMarkUnused;
+        target.lruCachedBytes = lru.cachedBytes;
+        target.lruComputeMemoryUsage = lru.computeMemoryUsageCallback;
+        target.lruUnloadPriority = lru.unloadPriorityCallback;
+
+        const download = this.downloadQueue;
+        const parse = this.parseQueue;
+        const processNode = this.processNodeQueue;
+        target.downloadMaxJobs = download.maxJobs;
+        target.parseMaxJobs = parse.maxJobs;
+        target.processNodeMaxJobs = processNode.maxJobs;
+        target.downloadPriority = download.priorityCallback;
+        target.parsePriority = parse.priorityCallback;
+        target.processNodePriority = processNode.priorityCallback;
+        target.downloadScheduled = download.scheduled;
+        target.parseScheduled = parse.scheduled;
+        target.processNodeScheduled = processNode.scheduled;
+        target.queuesRunning = download.running || parse.running || processNode.running;
+
+        const stats = this.stats;
+        target.statsQueued = stats.queued;
+        target.statsDownloading = stats.downloading;
+        target.statsParsing = stats.parsing;
+        target.statsFailed = stats.failed;
+        target.statsInCache = stats.inCache;
+
+        target.activeTileCount = this.activeTiles.size;
+        target.visibleTileCount = this.visibleTiles.size;
+        target.usedTileCount = this.usedSet.size;
+
+        target.contentVersion = this.m_contentVersion;
+    }
+
+    /**
+     * Packs each tracked camera's matrixWorld and projectionMatrix elements
+     * into `m_currMatrices`. At WillRender these are un-jittered — TAA applies
+     * its jitter later, inside the render pipeline — so they are exactly the
+     * matrices `update()` reads.
+     */
+    private readCameraMatrices(): void {
+        const cameras = this.cameras;
+        for (let i = 0, l = cameras.length; i < l; i++) {
+            const camera = cameras[i];
+            const world = camera.matrixWorld.elements;
+            const projection = camera.projectionMatrix.elements;
+            const offset = i * 32;
+            for (let j = 0; j < 16; j++) {
+                this.m_currMatrices[offset + j] = world[j];
+                this.m_currMatrices[offset + 16 + j] = projection[j];
+            }
+        }
+    }
+
+    /**
+     * Conservative skip decision: run `update()` unless nothing it reads has
+     * changed and nothing is in flight. On any doubt the caller runs the update
+     * (today's behaviour).
+     */
+    private shouldSkipUpdate(): boolean {
+        const stats = this.m_updateStats;
+        if (!this.m_hasSignature) {
+            stats.lastMissReason = "first-frame";
+            return false;
+        }
+
+        // A missing root means the base update still has to load or retry it.
+        if (this.root === null) {
+            stats.lastMissReason = "no-root";
+            return false;
+        }
+
+        const matrixCount = this.cameras.length * 32;
+        if (this.m_prevMatrices.length !== matrixCount) {
+            stats.lastMissReason = "camera-count";
+            return false;
+        }
+
+        const curr = this.m_currSignature;
+        this.readUpdateSignature(curr);
+        this.readCameraMatrices();
+
+        if (
+            curr.queuesRunning ||
+            curr.downloadScheduled ||
+            curr.parseScheduled ||
+            curr.processNodeScheduled ||
+            curr.statsQueued > 0 ||
+            curr.statsDownloading > 0 ||
+            curr.statsParsing > 0
+        ) {
+            stats.lastMissReason = "in-flight";
+            return false;
+        }
+
+        const prev = this.m_prevSignature;
+        for (const key of UPDATE_SIGNATURE_KEYS) {
+            if (prev[key] !== curr[key]) {
+                stats.lastMissReason = key;
+                return false;
+            }
+        }
+
+        for (let i = 0; i < matrixCount; i++) {
+            if (this.m_prevMatrices[i] !== this.m_currMatrices[i]) {
+                stats.lastMissReason = "camera-matrix";
+                return false;
+            }
+        }
+
+        stats.skipped++;
+        return true;
+    }
+
+    /** Refreshes the stored snapshot right after a real `update()` run. */
+    private storeUpdateSignature(): void {
+        this.readUpdateSignature(this.m_prevSignature);
+        const matrixCount = this.cameras.length * 32;
+        if (this.m_prevMatrices.length !== matrixCount) {
+            this.m_prevMatrices = new Float64Array(matrixCount);
+            this.m_currMatrices = new Float64Array(matrixCount);
+        }
+        this.readCameraMatrices();
+        this.m_prevMatrices.set(this.m_currMatrices);
+        this.m_hasSignature = true;
+    }
+
+    /**
+     * Forces the next WillRender to run the full tileset update even when the
+     * captured signature is unchanged. Call this after mutating tile state via
+     * a reference the engine cannot observe (for example editing a tile's
+     * cached transform, or changing a queue priority callback in place). It
+     * only influences the skip decision — it never changes what `update()`
+     * does, and the public `update()` semantics stay untouched.
+     */
+    invalidate(): void {
+        this.m_contentVersion++;
+    }
+
+    /**
+     * Runtime-readable skip counters for verification. The same mutable object
+     * is returned on every call so reading it never allocates.
+     */
+    getUpdateSkipStats(): TilesRendererUpdateSkipStats {
+        return this.m_updateStats;
+    }
+
+    /**
      * Sets the visibility of the 3D tiles
      * @param visible - Whether the tiles should be visible
      */
     setVisible(visible: boolean) {
         this.object.visible = visible;
+        this.m_contentVersion++;
     }
 
     /**
@@ -183,6 +575,39 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      */
     update(): void {
         if (this.object.visible && !this.mapView?.lockVisibleTileSet) this.doUpdate();
+    }
+
+    override setCamera(camera: Camera): boolean {
+        const added = super.setCamera(camera);
+        if (added) this.m_contentVersion++;
+        return added;
+    }
+
+    override deleteCamera(camera: Camera): boolean {
+        const removed = super.deleteCamera(camera);
+        if (removed) this.m_contentVersion++;
+        return removed;
+    }
+
+    override setResolution(camera: Camera, xOrVec: number | Vector2, y?: number): boolean {
+        const result = super.setResolution(camera, xOrVec, y);
+        this.m_contentVersion++;
+        return result;
+    }
+
+    override setPointSize(size: number): void {
+        super.setPointSize(size);
+        this.m_contentVersion++;
+    }
+
+    override resetFailedTiles(): void {
+        super.resetFailedTiles();
+        this.m_contentVersion++;
+    }
+
+    override setTileVisible(tile: Tile, visible: boolean): void {
+        super.setTileVisible(tile, visible);
+        this.m_contentVersion++;
     }
 
     /**
@@ -216,6 +641,9 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
         this.setCamera(mapView.camera);
         this.setResolutionFromRenderer(mapView.camera, mapView.renderer);
         mapView.addEventListener(MapViewEventNames.WillRender, this.update3DTileSource);
+        CONTENT_CHANGE_EVENTS.forEach(eventName => {
+            this.addEventListener(eventName, this.m_onContentChanged);
+        });
 
         mapView.scene.add(this.object);
     }
@@ -228,6 +656,9 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
             this.mapView.scene.remove(this.object);
             this.mapView.removeEventListener(MapViewEventNames.WillRender, this.update3DTileSource);
         }
+        CONTENT_CHANGE_EVENTS.forEach(eventName => {
+            this.removeEventListener(eventName, this.m_onContentChanged);
+        });
     }
 
     /**
@@ -265,6 +696,7 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      */
     setTileActive(tile: Tile, active: boolean): void {
         super.setTileActive(tile, active);
+        this.m_contentVersion++;
         if (this.observeTileChange) {
             this.observeTileChange.forEach(item => {
                 item.watchTileChange(tile, this.activeTiles, active);
@@ -303,9 +735,17 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      * This method is called every frame to update the tile positions
      */
     private readonly update3DTileSource = (): void => {
-        this.object.position.copy(this.mapView.camera.position.clone().negate());
+        // RTE iron rule: re-anchor at -camera.position every frame. copy() then
+        // negate() is bit-identical to clone().negate() without the allocation.
+        this.object.position.copy(this.mapView.camera.position).negate();
 
-        this.update();
+        // Keep the event chain unconditional; only the tileset update is
+        // skippable, and only when no input it reads has changed.
+        if (!this.shouldSkipUpdate()) {
+            this.update();
+            this.storeUpdateSignature();
+            this.m_updateStats.ran++;
+        }
         this.dispatchEvent({ type: TilesRendererUpdateEvent });
     };
 
@@ -347,6 +787,7 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      * @param parentTile - The parent tile or null if this is the root
      */
     preprocessNode(tile: TileInternal, tileSetDir: string, parentTile: TileInternal | null): void {
+        this.m_contentVersion++;
         if (!parentTile) {
             this.dispatchEvent({ type: TilesRendererRootOnLoadedEvent });
             this.rootTile = tile;
@@ -381,6 +822,7 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
         abortSignal: AbortSignal
     ): Promise<void> {
         await super.parseTile(metadata, tile, extension, uri, abortSignal);
+        this.m_contentVersion++;
         this.mapView.update();
     }
 
@@ -396,6 +838,7 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      */
     disposeTile(tile: any): void {
         super.disposeTile(tile);
+        this.m_contentVersion++;
         this.observeTileChange.forEach(item => {
             item.onTileDisposed(tile);
         });
@@ -406,6 +849,9 @@ export class TilesRenderer extends ThreeTilesRenderer implements ITilesRenderer 
      */
     dispose(): void {
         this.mapView.removeEventListener(MapViewEventNames.WillRender, this.update3DTileSource);
+        CONTENT_CHANGE_EVENTS.forEach(eventName => {
+            this.removeEventListener(eventName, this.m_onContentChanged);
+        });
         super.dispose();
     }
 }
