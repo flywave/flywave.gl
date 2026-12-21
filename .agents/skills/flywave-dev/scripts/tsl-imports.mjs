@@ -99,7 +99,9 @@ for (const file of process.argv.slice(2)) {
             // 形参属于函数自身作用域
             const functionScope = scopes[scopes.length - 1];
             if (node.type === "FunctionExpression" && node.id) functionScope.add(node.id.name);
-            for (const p of node.params) collectPattern(p, (name) => functionScope.add(name));
+            // Babel uses "parameters" for TSFunctionType and "params" for other function nodes.
+            const params = node.params ?? node.parameters ?? [];
+            for (const p of params) collectPattern(p, (name) => functionScope.add(name));
         }
         if (node.type === "ClassDeclaration" && node.id) declare(node.id.name);
         if (node.type === "ClassExpression" && node.id) declare(node.id.name);

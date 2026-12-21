@@ -12,6 +12,8 @@ const _decalAxisX = new THREE.Vector3();
 const _decalAxisY = new THREE.Vector3();
 /** Scratch for the IBL factor target resize check. */
 const _ssaoIblSizeScratch = new THREE.Vector2();
+/** Scratch for parsing the volumetric fog theme colors (linear working space). */
+const _vfogColor = new THREE.Color();
 
 import type {
     type AerialPerspectiveNode,
@@ -19,6 +21,7 @@ import type {
     type CloudRenderNode,
     type LensFlareNode,
     type TemporalAntialiasNode,
+    type VolumetricFogNode,
     CascadedShadowMapsNode
 } from "@flywave/flywave-atmosphere";
 import {
@@ -36,7 +39,8 @@ import {
     localFogVolumes,
     shadowLength,
     smaaWrapped,
-    temporalAntialias
+    temporalAntialias,
+    volumetricFog
 } from "@flywave/flywave-atmosphere";
 import { AoStandardMaterial } from "@flywave/flywave-materials";
 import {
@@ -273,6 +277,26 @@ export class ViewRenderManager implements IViewRenderManager {
         },
         clouds: { enabled: false },
         heightFog: { enabled: false },
+        // UE ExponentialHeightFogComponent volumetric defaults (cm → m) — the
+        // density profile itself still rides the analytic height fog above.
+        volumetricFog: {
+            enabled: false,
+            distance: 60,
+            startDistance: 0,
+            nearFadeInDistance: 0,
+            scatteringDistribution: 0.2,
+            albedo: "#ffffff",
+            emissive: "#000000",
+            extinctionScale: 1,
+            gridPixelSize: 16,
+            gridSizeZ: 64,
+            filteringQuality: 0,
+            // UE r.LocalFogVolume.RenderIntoVolumetricFog default 1.
+            localFogVolumes: true,
+            // Declarative MD_Volume-equivalent fog volumes (structural gate).
+            fogVolumes: true,
+            healingFrames: 12
+        },
         localFogVolumes: { enabled: false },
         // FSR is the default: it renders the scene pass below display
         // resolution and reconstructs it (jitter + accumulation + RCAS), so it
@@ -1041,6 +1065,15 @@ export class ViewRenderManager implements IViewRenderManager {
     /** The scene pass's resolution scale of the current build (dynamic res or 1/ratio). */
     private m_scenePassScale = 1;
     private heightFogNode?: ReturnType<typeof heightFog>;
+    /**
+     * Volumetric froxel node of the current build (WebGPU only). Owned by the
+     * graph: rebuilt on structural changes, disposed on teardown. Its uniform
+     * bundle is fed every frame by AtmosphereSystem via onVolumetricFogFrame.
+     */
+    private m_vfogNode?: VolumetricFogNode;
+    /** Reversed-depth linearization uniforms for the froxel depth constraint. */
+    private m_vfogDepthA?: ReturnType<typeof uniform>;
+    private m_vfogDepthB?: ReturnType<typeof uniform>;
     private localFogVolumesNode?: ReturnType<typeof localFogVolumes>;
     private m_cloudNode?: CloudRenderNode;
     /**
@@ -1064,6 +1097,14 @@ export class ViewRenderManager implements IViewRenderManager {
      * `mapView.update()` so the frame is actually scheduled on a static map.
      */
     onNeedsRender?: () => void;
+    /**
+     * Per-frame uniform feed for the volumetric fog compute kernels. Set by
+     * AtmosphereSystem once the VRM exists: the froxel node's uniforms are
+     * independent (compute does not refresh the atmosphere renderGroup), so
+     * they must be written before `pipeline.render()` every frame. Receives
+     * the render camera as well as this manager.
+     */
+    onVolumetricFogFrame?: (vrm: ViewRenderManager, camera: THREE.Camera) => void;
     /**
      * Set when the graph was built before three's CSM node had its cascade
      * lights (they are created by the first shadow pass). The aerial
@@ -1324,6 +1365,19 @@ export class ViewRenderManager implements IViewRenderManager {
         return this.aerialNode;
     }
 
+    /** The live froxel node, undefined on WebGL / when volumetric fog is off. */
+    get volumetricFogNode(): VolumetricFogNode | undefined {
+        return this.m_vfogNode;
+    }
+
+    /** Reversed-depth linearization uniforms consumed by the froxel kernels. */
+    get volumetricFogDepthUniforms():
+        | { a: ReturnType<typeof uniform>; b: ReturnType<typeof uniform> }
+        | undefined {
+        if (this.m_vfogDepthA == null || this.m_vfogDepthB == null) return undefined;
+        return { a: this.m_vfogDepthA, b: this.m_vfogDepthB };
+    }
+
     get cloudNode(): CloudRenderNode | undefined {
         return this.m_cloudNode;
     }
@@ -1500,8 +1554,13 @@ export class ViewRenderManager implements IViewRenderManager {
         // the god-ray chain does — hold its node back until they have rendered.
         const heightFogWantsCascades =
             this.config.heightFog?.enabled === true && this.config.heightFog?.shadows !== false;
+        const vfogWantsCascades =
+            this.config.volumetricFog?.enabled === true && !webglBackend;
         this.m_waitingForCsmCascades =
-            hasCSM && !webglBackend && (aerialEnabled || heightFogWantsCascades) && !hasCsmCascades;
+            hasCSM &&
+            !webglBackend &&
+            (aerialEnabled || heightFogWantsCascades || vfogWantsCascades) &&
+            !hasCsmCascades;
 
         const WORLD_TO_UNIT = 0.001;
 
@@ -1649,6 +1708,60 @@ export class ViewRenderManager implements IViewRenderManager {
         const colorNode = this.passNode.getTextureNode("output");
         const depthNode = this.passNode.getTextureNode("depth");
 
+        // Volumetric fog (UE froxel grid): WebGPU only, same gate as
+        // localExposure / FSR. The node is a pass-through whose updateBefore
+        // dispatches the three compute kernels before the consuming height-fog
+        // pass draws (the cloud node uses the same three trick). The depth
+        // constraint needs the scene depth TEXTURE node (not scenePassLoad,
+        // which is the fragment-side accessor) plus the camera-derived
+        // reversed-depth linearization pair fed in render().
+        this.m_vfogNode?.dispose();
+        this.m_vfogNode = undefined;
+        if (this.config.volumetricFog?.enabled === true && !webglBackend) {
+            const depthA = (this.m_vfogDepthA ??= uniform(0).onUpdate(function () {
+                return this.value;
+            }, NodeUpdateType.FRAME));
+            const depthB = (this.m_vfogDepthB ??= uniform(0).onUpdate(function () {
+                return this.value;
+            }, NodeUpdateType.FRAME));
+            // M2b: feed the real CSM once its cascades have rendered (the same
+            // wait-and-rebuild gate the analytic fog uses). The kernel copies
+            // each cascade depth into a non-compare texture before its compute
+            // dispatch, because a comparison sampler is fragment-only in TSL.
+            this.m_vfogNode = volumetricFog({
+                config: {
+                    gridPixelSize: this.config.volumetricFog.gridPixelSize ?? 16,
+                    gridSizeZ: this.config.volumetricFog.gridSizeZ ?? 64,
+                    // Structural (already in the rebuild fingerprint): the
+                    // kernel bakes the sample count of the filtered lookup.
+                    filteringQuality: this.config.volumetricFog.filteringQuality ?? 0,
+                    // Structural compile-time gate for the LFV injection loop.
+                    localFogVolumes: this.config.volumetricFog.localFogVolumes !== false,
+                    // Structural compile-time gate for the declarative fog-volume loop.
+                    fogVolumes: this.config.volumetricFog.fogVolumes !== false
+                },
+                csm: hasCsmCascades ? this.csmShadowNode : null,
+                sceneDepthSource: { texture: depthNode, a: depthA, b: depthB }
+            });
+            // The theme can be latched before the VRM exists, so the earlier
+            // applyUniformParams() had no node to write to. Seed the fresh
+            // node's value uniforms here as well (hot edits use the same
+            // method — no rebuild).
+            this.applyVolumetricFogParams();
+        }
+
+        // UE LocalFogVolumeCommon.ush:368-375 gates the analytic exclusion on
+        // `LFVRenderInVolumetricFog && bPlatformSupportsVolumetricFogOntranslucent`.
+        // The froxel node is built above, so its max-distance uniform can be
+        // shared verbatim with the analytic LFV node built below (both paths).
+        const lfvExcludeVolumetricFog =
+            this.config.volumetricFog?.enabled === true &&
+            !webglBackend &&
+            this.config.volumetricFog.localFogVolumes !== false;
+        const lfvVolumetricFogMaxDistance = lfvExcludeVolumetricFog
+            ? this.m_vfogNode?.maxDistanceUniform ?? null
+            : null;
+
         if (this.gpuPicking) {
             this.passNode.getTextureNode("pickDepth");
         }
@@ -1763,11 +1876,21 @@ export class ViewRenderManager implements IViewRenderManager {
             // camera-only velocity).
             if (this.config.heightFog?.enabled) {
                 const fogShadows = this.config.heightFog.shadows !== false;
+                // The froxel node leads this pre-input RTT's colour chain, so
+                // three runs its updateBefore (three compute dispatches)
+                // before the height-fog pass is drawn — UE `RenderFog`
+                // placement ahead of the temporal upscaler. The height-fog
+                // node receives the same node as its consumer, which turns
+                // on ExcludeDistance + CombineVolumetricFog.
+                if (this.m_vfogNode != null) {
+                    fsrInputSource = this.m_vfogNode.passThrough(fsrInputSource);
+                }
                 this.heightFogNode = heightFog(
                     fsrInputSource,
                     depthNode,
                     webglBackend,
-                    fogShadows && hasCsmCascades ? this.csmShadowNode : null
+                    fogShadows && hasCsmCascades ? this.csmShadowNode : null,
+                    this.m_vfogNode ?? null
                 );
                 fsrInputSource = this.heightFogNode;
                 heightFogInsideUpscaler = true;
@@ -1779,7 +1902,13 @@ export class ViewRenderManager implements IViewRenderManager {
             // jittered scene depth and their silhouette coverage would flip
             // every frame — the same shimmer the height fog had.
             if (this.config.localFogVolumes?.enabled) {
-                this.localFogVolumesNode = localFogVolumes(fsrInputSource, depthNode, webglBackend);
+                this.localFogVolumesNode = localFogVolumes(
+                    fsrInputSource,
+                    depthNode,
+                    webglBackend,
+                    lfvExcludeVolumetricFog,
+                    lfvVolumetricFogMaxDistance
+                );
                 fsrInputSource = this.localFogVolumesNode;
                 localFogVolumesInsideUpscaler = true;
                 fsrNeedsInputRtt = true;
@@ -2127,11 +2256,17 @@ export class ViewRenderManager implements IViewRenderManager {
             // above) — adding it here would fog the frame twice.
             if (!heightFogInsideUpscaler) {
                 const fogShadows = this.config.heightFog.shadows !== false;
+                // Same pass-through lead as the FSR branch: the froxel kernels
+                // must run before this consumer pass draws, not a frame later.
+                if (this.m_vfogNode != null) {
+                    outputNode = this.m_vfogNode.passThrough(outputNode);
+                }
                 this.heightFogNode = heightFog(
                     outputNode,
                     depthNode,
                     webglBackend,
-                    fogShadows && hasCsmCascades ? this.csmShadowNode : null
+                    fogShadows && hasCsmCascades ? this.csmShadowNode : null,
+                    this.m_vfogNode ?? null
                 );
                 outputNode = this.heightFogNode;
             }
@@ -2151,7 +2286,13 @@ export class ViewRenderManager implements IViewRenderManager {
         // every parameter edit rides the context uniform arrays.
         if (this.config.localFogVolumes?.enabled) {
             if (!localFogVolumesInsideUpscaler) {
-                this.localFogVolumesNode = localFogVolumes(outputNode, depthNode, webglBackend);
+                this.localFogVolumesNode = localFogVolumes(
+                    outputNode,
+                    depthNode,
+                    webglBackend,
+                    lfvExcludeVolumetricFog,
+                    lfvVolumetricFogMaxDistance
+                );
                 outputNode = this.localFogVolumesNode;
             }
         } else if (this.localFogVolumesNode != null) {
@@ -2560,6 +2701,12 @@ export class ViewRenderManager implements IViewRenderManager {
         // stamp only covers the gap up to here — the next frame decides afresh.
         this.prepareScenePassResolution();
         this.m_scenePassResolutionPrepared = false;
+        // Feed the froxel grid + its independent (compute-safe) uniforms after
+        // the resolution decision but before the FSR jitter lands. The node's
+        // updateBefore dispatches the kernels later, from the consuming pass.
+        if (this.m_vfogNode != null) {
+            this.onVolumetricFogFrame?.(this, camera);
+        }
         this.m_fsrNode?.beginFrame(this.renderer);
         if (this.vsmDepthPrepass != null) {
             // VSM ordering: the depth pre-pass AND the VSM frame update (page marking,
@@ -2661,6 +2808,8 @@ export class ViewRenderManager implements IViewRenderManager {
         this.aerialNode = undefined;
         this.m_cloudNode = undefined;
         this.m_cloudOverlayNode = undefined;
+        this.m_vfogNode?.dispose();
+        this.m_vfogNode = undefined;
         this.taaNode = undefined;
         this.m_bloomNode = undefined;
         this.ssrNode?.dispose();
@@ -2854,6 +3003,37 @@ export class ViewRenderManager implements IViewRenderManager {
             su.castingIntensity.value = u.castingIntensity;
             su.debug.value = u.debug;
         }
+
+        this.applyVolumetricFogParams();
+    }
+
+    /**
+     * Volumetric fog VALUE fields: hot uniform writes, never a rebuild.
+     * Camera/sun/sky/fog-profile values are fed per frame by
+     * AtmosphereSystem; these are the direct theme knobs. Structural fields
+     * (enabled/gridPixelSize/gridSizeZ/filteringQuality/localFogVolumes/
+     * fogVolumes) are deliberately excluded here — they belong in the rebuild
+     * signature in MapRenderingManager.syncConfigToViewRenderManager.
+     */
+    private applyVolumetricFogParams(): void {
+        if (this.m_vfogNode == null) return;
+        const u = this.config.volumetricFog;
+        const vu = this.m_vfogNode.uniforms;
+        _vfogColor.set(u.albedo ?? "#ffffff");
+        vu.globalAlbedo.value.set(_vfogColor.r, _vfogColor.g, _vfogColor.b);
+        _vfogColor.set(u.emissive ?? "#000000");
+        vu.globalEmissive.value.set(_vfogColor.r, _vfogColor.g, _vfogColor.b);
+        vu.extinctionScale.value = Math.max(0, u.extinctionScale ?? 1);
+        vu.phaseG.value = Math.max(-0.99, Math.min(0.99, u.scatteringDistribution ?? 0.2));
+        const start = Math.max(0, u.startDistance ?? 0);
+        const fade = Math.max(0, u.nearFadeInDistance ?? 0);
+        vu.startDistance.value = start;
+        vu.maxDistance.value = Math.max(0, start + Math.max(0, u.distance ?? 60));
+        // UE FogRendering.cpp:441 — 1/nearFadeInDistance, fallback 1e10 (1/m).
+        vu.nearFadeInDistanceInv.value = fade > 0 ? 1 / fade : 1e10;
+        // UE r.VolumetricFog.HistoryWeight (:150-156, :327) — value field,
+        // structural temporal flags live in the rebuild signature instead.
+        vu.historyWeight.value = Math.max(0, Math.min(1, u.historyWeight ?? 0.9));
     }
 
     getColorTexture(): THREE.Texture | null {

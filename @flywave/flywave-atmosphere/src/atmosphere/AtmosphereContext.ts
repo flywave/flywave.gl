@@ -59,6 +59,71 @@ export interface LocalFogVolumeInstance {
     emissive: Vector3;
 }
 
+/**
+ * One declarative fog volume, prepared by AtmosphereSystem from
+ * `atmosphere.fogVolumes`. `centerECEF` and `toLocal` are computed in JS double
+ * precision so the froxel kernel only ever sees camera-relative meters (an
+ * absolute ECEF f32 has ~0.5 m ulp). `toLocal` rotates an ECEF-direction
+ * vector into the volume's ENU/box-local frame with no translation.
+ */
+export interface FogVolumeInstance {
+    /** Shape origin, ECEF meters. */
+    centerECEF: Vector3;
+    /** ECEF-direction -> local rotation (box includes the inverse yaw). */
+    toLocal: Matrix4;
+    /** 0 sphere, 1 box, 2 polygon (UE `PRIMITIVE_SPHERE_MODE` / `OBJECT_BOX_MODE`). */
+    shapeCode: number;
+    /** Bounding-sphere radius, meters (UE `PrimitiveVolumeBounds.w`). */
+    boundsRadius: number;
+    /** Ellipsoidal-height bottom/top of a polygon prism, meters. */
+    minAltitude: number;
+    maxAltitude: number;
+    /** Box half-extents in the rotated local frame, meters. */
+    halfSize: Vector3;
+    /** Volume-material extinction, 1/m. */
+    extinction: number;
+    /** Fog outside the shape instead of inside it. */
+    invert: boolean;
+    /** Polygon vertices in local ENU meters, last vertex repeats the first. */
+    vertices: Vector2[];
+    /** UE `FogSortPriority` (int8 range). */
+    sortPriority: number;
+    /** Scene-linear scattering albedo. */
+    albedo: Vector3;
+    /** Scene-linear emissive color. */
+    emissive: Vector3;
+}
+
+/**
+ * UE `GetLocalFogVolumeViewSortingData` packing rule reused for declarative
+ * volumes: lower `sortPriority` sorts farther away, then far -> near by camera
+ * distance, then stable by index; entries over capacity are dropped from the
+ * far/low-priority end. Injection itself is additive (order-neutral), but the
+ * packed vertex-slot layout needs a deterministic order.
+ */
+export function orderFogVolumes(
+    instances: readonly FogVolumeInstance[],
+    cameraECEF: { x: number; y: number; z: number } | null,
+    // Keep in sync with `FOG_VOLUME_MAX` in VolumetricFogTsl.ts. Importing it
+    // here would close a cycle through HeightFogTsl -> AtmosphereContext.
+    capacity: number = 16
+): FogVolumeInstance[] {
+    const keys = instances.map((instance, index) => {
+        const dx = cameraECEF ? instance.centerECEF.x - cameraECEF.x : 0;
+        const dy = cameraECEF ? instance.centerECEF.y - cameraECEF.y : 0;
+        const dz = cameraECEF ? instance.centerECEF.z - cameraECEF.z : 0;
+        return {
+            instance,
+            index,
+            priority: 127 - Math.max(-127, Math.min(127, Math.round(instance.sortPriority))),
+            distance: Math.sqrt(dx * dx + dy * dy + dz * dz)
+        };
+    });
+    keys.sort((a, b) => b.priority - a.priority || b.distance - a.distance || b.index - a.index);
+    const discarded = Math.max(0, keys.length - capacity);
+    return keys.slice(discarded).map(entry => entry.instance);
+}
+
 export class AtmosphereContext extends AtmosphereContextBase {
     lutNode: AtmosphereLUTNode;
 
@@ -338,6 +403,13 @@ export class AtmosphereContext extends AtmosphereContextBase {
      * AtmosphereSystem in ECEF meters. Empty keeps the pass out of the graph.
      */
     localFogVolumeInstances: LocalFogVolumeInstance[] = [];
+
+    /**
+     * Live declarative fog volumes (theme `atmosphere.fogVolumes`), prepared by
+     * AtmosphereSystem in ECEF meters + camera-relative ENU local coordinates.
+     * Empty keeps the froxel injection loop at zero iterations.
+     */
+    fogVolumeInstances: FogVolumeInstance[] = [];
 
     /**
      * The sun light's `directIntensity` uniform, set by whoever creates the

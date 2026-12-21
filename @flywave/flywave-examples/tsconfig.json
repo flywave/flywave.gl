@@ -16,7 +16,8 @@
             "@flywave/flywave-geometry": ["../flywave-geometry/src"],
             "@flywave/flywave-geometry/*": ["../flywave-geometry/src/*"],
             "@flywave/flywave-examples/*": ["./src/*"],
-            "@flywave/flywave-inspector": ["../flywave-inspector/src"]
+            "@flywave/flywave-inspector": ["../flywave-inspector/src"],
+            "@flywave/flywave-atmosphere": ["../flywave-atmosphere/src"]
         }
     },
     "include": [

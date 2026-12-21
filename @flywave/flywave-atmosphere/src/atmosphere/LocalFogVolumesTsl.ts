@@ -227,12 +227,24 @@ export class LocalFogVolumesNode extends TempNode {
     private _colorNode: Node<"vec4">;
     private _depthNode: TextureNode;
     private _webglDepthRead: boolean;
+    /** UE `LFVRenderInVolumetricFog && bPlatformSupportsVolumetricFogOntranslucent`. */
+    private _excludeVolumetricFog: boolean;
+    /** The froxel node's `View.VolumetricFogMaxDistance` uniform (same node). */
+    private _volumetricFogMaxDistance: Node | null;
 
-    constructor(colorNode: Node<"vec4">, depthNode: TextureNode, webglDepthRead = false) {
+    constructor(
+        colorNode: Node<"vec4">,
+        depthNode: TextureNode,
+        webglDepthRead = false,
+        excludeVolumetricFog = false,
+        volumetricFogMaxDistance: Node | null = null
+    ) {
         super("vec4");
         this._colorNode = colorNode;
         this._depthNode = depthNode;
         this._webglDepthRead = webglDepthRead;
+        this._excludeVolumetricFog = excludeVolumetricFog;
+        this._volumetricFogMaxDistance = volumetricFogMaxDistance;
     }
 
     override setup(builder: NodeBuilder): unknown {
@@ -398,6 +410,32 @@ export class LocalFogVolumesNode extends TempNode {
                 const tsNear = tsNearRaw.max(startU).min(depthLenU).toVar();
                 const tsFar = tsFarRaw.max(startU).min(depthLenU).toVar();
 
+                // UE LocalFogVolumeCommon.ush:368-375 — when the volume is also
+                // voxelized into the froxel grid, the analytic pass starts after
+                // the segment the volumetric fog already covers. UE divides
+                // `View.VolumetricFogMaxDistance` (along view Z) by the cosine to
+                // the camera forward and by the unit-sphere scale. three.js
+                // looks down -Z (UE down +Z); using -Z here makes a screen-centre
+                // pixel's CosAngle ~= 1, self-proving the sign.
+                if (this._excludeVolumetricFog && this._volumetricFogMaxDistance != null) {
+                    const viewForward = matrixViewToECEF
+                        .mul(vec4(0, 0, -1, 0))
+                        .xyz.normalize()
+                        .toVar();
+                    const cosAngle = rayDir.dot(viewForward).toVar();
+                    const invCosAngle = select(
+                        cosAngle.greaterThan(0.0001),
+                        float(1).div(cosAngle),
+                        float(0)
+                    ).toVar();
+                    const excludeU = this._volumetricFogMaxDistance
+                        .mul(invCosAngle)
+                        .div(radius)
+                        .toVar();
+                    tsNear.assign(tsNear.max(excludeU));
+                    tsFar.assign(tsFar.max(excludeU));
+                }
+
                 // UE `if (any(TsU > 0.0))`.
                 If(tsNear.greaterThan(0.0).or(tsFar.greaterThan(0.0)), () => {
                     // UE: `RayTracedLengthU = max(0, abs(TsU.y − TsU.x))`.
@@ -528,5 +566,14 @@ export class LocalFogVolumesNode extends TempNode {
 export const localFogVolumes = (
     colorNode: Node<"vec4">,
     depthNode: TextureNode,
-    webglDepthRead = false
-): LocalFogVolumesNode => new LocalFogVolumesNode(colorNode, depthNode, webglDepthRead);
+    webglDepthRead = false,
+    excludeVolumetricFog = false,
+    volumetricFogMaxDistance: Node | null = null
+): LocalFogVolumesNode =>
+    new LocalFogVolumesNode(
+        colorNode,
+        depthNode,
+        webglDepthRead,
+        excludeVolumetricFog,
+        volumetricFogMaxDistance
+    );

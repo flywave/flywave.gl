@@ -41,6 +41,7 @@ import { FnVar } from "../tsl/FnVar";
 import { TempNode } from "../tsl/node";
 import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
 import { isWebGPU } from "../tsl/utils";
+import { FLT_EPSILON } from "./VolumetricFogGrid";
 
 /** ln(2) — Taylor expansion constant of the fog line integral around Falloff≈0. */
 const LN2 = 0.6931471805599453;
@@ -138,6 +139,16 @@ interface CsmShadowSource {
  * node is simply absent from the graph when off), so nothing in this file
  * forces shader rebuilds.
  */
+/**
+ * Structural view of the volumetric-fog node consumed here. Declared locally
+ * to avoid an import cycle: VolumetricFogTsl imports the shadow sampler from
+ * this file, so this side must not import it back.
+ */
+export interface VolumetricFogConsumer {
+    readonly maxDistanceUniform: Node<"float">;
+    lookup(screenUV: Node<"vec2">, linearViewDepth: Node<"float">): Node<"vec4">;
+}
+
 export class HeightFogNode extends TempNode {
     static override get type(): string {
         return "HeightFogNode";
@@ -147,18 +158,21 @@ export class HeightFogNode extends TempNode {
     private _depthNode: TextureNode;
     private _webglDepthRead: boolean;
     private _csmShadowNode: CsmShadowSource | null;
+    private _volumetricFog: VolumetricFogConsumer | null;
 
     constructor(
         colorNode: Node<"vec4">,
         depthNode: TextureNode,
         webglDepthRead = false,
-        csmShadowNode: CsmShadowSource | null = null
+        csmShadowNode: CsmShadowSource | null = null,
+        volumetricFog: VolumetricFogConsumer | null = null
     ) {
         super("vec4");
         this._colorNode = colorNode;
         this._depthNode = depthNode;
         this._webglDepthRead = webglDepthRead;
         this._csmShadowNode = csmShadowNode;
+        this._volumetricFog = volumetricFog;
     }
 
     override setup(builder: NodeBuilder): unknown {
@@ -239,22 +253,11 @@ export class HeightFogNode extends TempNode {
         // Sun visibility at one point of the fog: 1 outside every cascade
         // (beyond the shadow range nothing is carved), otherwise the compare
         // result of the cascade whose view-depth band contains the point.
-        const sampleFogShadow = FnVar((tapUnit: any, tapViewDepthUnit: any): any => {
-            const lit = float(1).toVar();
-            for (let i = 0; i < cascades; ++i) {
-                const bounds = shadowCascadeArray.element(i);
-                const inCascade = tapViewDepthUnit
-                    .greaterThanEqual(bounds.x)
-                    .and(tapViewDepthUnit.lessThan(bounds.y));
-                const uvDepth = transformUnitToShadowUV(tapUnit, shadowMatrixArray.element(i));
-                // Compare sampling must sit in uniform flow (WGSL), so every
-                // cascade is sampled and the band test only selects the result.
-                const sample = shadowDepthNodes[i].sample(uvDepth.xy).compare(uvDepth.z);
-                If(inCascade, () => {
-                    lit.assign(sample);
-                });
-            }
-            return lit;
+        const sampleFogShadow = createFogShadowSampler({
+            cascades,
+            bands: shadowCascadeArray,
+            matrices: shadowMatrixArray,
+            depthTextures: shadowDepthNodes ?? []
         });
 
         return Fn(() => {
@@ -377,7 +380,25 @@ export class HeightFogNode extends TempNode {
             // exclusion point instead of the observer. t = start / rayLen
             // splits the ray; the height profile stays linear in t, so the
             // closed form carries over with the segment's own height delta.
-            const start = heightFogParams.w;
+            // UE `CalculateHeightFog` (HeightFogCommon.ush:434-451): when the
+            // volumetric froxel coverage is active, exclude the analytic fog
+            // over `VolumetricFogMaxDistance` along the view ray. The
+            // `FLT_EPSILON` guard on 1/cos(theta) is copied literally; with no
+            // volumetric node this is exactly 0 and the old path is untouched.
+            let excludeDistance = float(0.0);
+            if (this._volumetricFog != null) {
+                const viewForwardECEF = matrixViewToECEF
+                    .mul(vec4(0, 0, -1, 0))
+                    .xyz.normalize();
+                const cosAngle = dir.dot(viewForwardECEF);
+                const invCosAngle = select(
+                    cosAngle.greaterThan(FLT_EPSILON),
+                    float(1.0).div(cosAngle),
+                    float(0.0)
+                );
+                excludeDistance = this._volumetricFog.maxDistanceUniform.mul(invCosAngle);
+            }
+            const start = heightFogParams.w.max(excludeDistance);
             const useStart = start.greaterThan(0.0);
             const t0 = select(useStart, start.div(rayLenEff), float(0.0)).clamp(0.0, 1.0).toVar();
             const effLen = rayLenEff.mul(float(1.0).sub(t0)).toVar();
@@ -627,7 +648,36 @@ export class HeightFogNode extends TempNode {
                 .add(directional)
                 .toVar();
 
-            return vec4(fogged, colorNode.a).toVar();
+            // No volumetric node: keep the exact existing expression (bit-exact
+            // regression baseline — the branch is resolved at graph build time).
+            if (this._volumetricFog == null) {
+                return vec4(fogged, colorNode.a).toVar();
+            }
+
+            // UE `CombineVolumetricFog` (HeightFogCommon.ush:581):
+            //   FogRGB = Lookup.rgb + GlobalFog.rgb * Lookup.a
+            //   FogT   = Lookup.a * GlobalFog.a
+            // UE's `GlobalFog.a` is ExpFogFactor = TRANSMITTANCE (ush:414), not
+            // opacity. The pixel shader (HeightFogPixelShader.usf:190,211)
+            // composites premultiplied: `OutColor = FogRGB + Scene * FogT`.
+            // Froxel `Lookup.a` is also accumulated transmittance
+            // (VolumetricFog.usf:1272). The old code treated both as opacity,
+            // which kept the scene fully visible under dense fog ("add light
+            // but never occlude"). GlobalFog.rgb = analytic in-scattering
+            // `fogged - Scene * transmittance`.
+            const globalFogT = transmittance.toVar();
+            const globalFogRgb = ambient
+                .mul(float(1.0).sub(globalFogT))
+                .add(directional)
+                .toVar();
+            // Lookup consumes linear view depth (positive meters); `viewZ` is
+            // three's negative view-space Z. PreExposure = 1.
+            const lookup = this._volumetricFog.lookup(viewportUV, viewZ.negate()).toVar();
+            const fogRgb = lookup.rgb.add(globalFogRgb.mul(lookup.a)).toVar();
+            const fogT = lookup.a.mul(globalFogT).toVar();
+            const finalRgb = colorNode.rgb.mul(fogT).add(fogRgb).toVar();
+
+            return vec4(finalRgb, colorNode.a).toVar();
         })();
     }
 }
@@ -707,8 +757,45 @@ export function refreshHeightFogShadowMatrices(
     }
 }
 
+/** Callable shape of the shared CSM fog-shadow sampler. */
+export interface FogShadowSampler {
+    (tapUnit: any, tapViewDepthUnit: any): any;
+}
+
+/**
+ * Shared CSM compare sampler for BOTH the analytic fog (this file) and the
+ * volumetric-fog compute kernels (`VolumetricFogTsl.ts`). Behaviour is
+ * identical to the old in-`setup` closure: 1 outside every cascade, otherwise
+ * the compare result of the cascade whose view-depth band contains the tap.
+ * `FnVar` keeps the `.toVar()` legal outside a shader body.
+ */
+export function createFogShadowSampler(options: {
+    cascades: number;
+    bands: any;
+    matrices: any;
+    depthTextures: TextureNode[];
+}): FogShadowSampler {
+    return FnVar((tapUnit: any, tapViewDepthUnit: any): any => {
+        const lit = float(1).toVar();
+        for (let i = 0; i < options.cascades; ++i) {
+            const bounds = options.bands.element(i);
+            const inCascade = tapViewDepthUnit
+                .greaterThanEqual(bounds.x)
+                .and(tapViewDepthUnit.lessThan(bounds.y));
+            const uvDepth = transformUnitToShadowUV(tapUnit, options.matrices.element(i));
+            // Compare sampling must sit in uniform flow (WGSL), so every
+            // cascade is sampled and the band test only selects the result.
+            const sample = options.depthTextures[i].sample(uvDepth.xy).compare(uvDepth.z);
+            If(inCascade, () => {
+                lit.assign(sample);
+            });
+        }
+        return lit;
+    });
+}
+
 /** UE `transformUnitToShadowUV` (ShadowLengthNode/common.ts): ortho projection, Y flip. */
-const transformUnitToShadowUV = (positionUnit: any, shadowMatrix: any): any => {
+export const transformUnitToShadowUV = (positionUnit: any, shadowMatrix: any): any => {
     const uvDepth = shadowMatrix.mul(vec4(positionUnit, 1)).xyz;
     return vec4(uvDepth.x, uvDepth.y.oneMinus(), uvDepth.z, 1);
 };
@@ -723,5 +810,7 @@ export const heightFog = (
     colorNode: Node<"vec4">,
     depthNode: TextureNode,
     webglDepthRead = false,
-    csmShadowNode: CsmShadowSource | null = null
-): HeightFogNode => new HeightFogNode(colorNode, depthNode, webglDepthRead, csmShadowNode);
+    csmShadowNode: CsmShadowSource | null = null,
+    volumetricFog: VolumetricFogConsumer | null = null
+): HeightFogNode =>
+    new HeightFogNode(colorNode, depthNode, webglDepthRead, csmShadowNode, volumetricFog);

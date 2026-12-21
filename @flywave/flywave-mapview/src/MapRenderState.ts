@@ -3,6 +3,7 @@
 import type {
     CloudConfig,
     Fog,
+    FogVolumeConfig,
     HeightFogConfig,
     LocalFogVolumeConfig
 } from "@flywave/flywave-datasource-protocol";
@@ -66,6 +67,13 @@ export interface AtmosphereLocalFogVolumesState {
     volumes: LocalFogVolumeConfig[];
 }
 
+export interface AtmosphereFogVolumesState {
+    /** Volumetric fog injection is on and at least one volume is valid. */
+    enabled: boolean;
+    /** The configured volumes as supplied by the theme (declarative shapes). */
+    volumes: FogVolumeConfig[];
+}
+
 /**
  * Effective atmosphere state — the read-back counterpart of
  * `AtmosphereThemeConfig`.
@@ -101,6 +109,8 @@ export interface AtmosphereRuntimeState {
     aerialPerspective: AtmosphereAerialPerspectiveState;
     heightFog: AtmosphereHeightFogState;
     localFogVolumes: AtmosphereLocalFogVolumesState;
+    /** Optional so external state literals written before P3 keep type-checking. */
+    fogVolumes?: AtmosphereFogVolumesState;
     flags: {
         showGround: boolean;
         raymarchScattering: boolean;

@@ -1,5 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 
+import { type GeoCoordinatesLike } from "@flywave/flywave-geoutils";
 import { type Vector3Like } from "@flywave/flywave-geoutils/math/Vector3Like";
 
 import {
@@ -461,6 +462,213 @@ export interface HeightFogConfig {
 }
 
 /**
+ * Froxel volumetric fog (`atmosphere.volumetricFog`), the UE 5.8.4
+ * `UExponentialHeightFogComponent` volumetric settings ported onto the same
+ * exponential height-fog density profile. The froxel grid is integrated on
+ * the GPU, then sampled by the analytic height fog pass, which excludes its
+ * own contribution over the volumetric coverage (UE
+ * `PROJECT_EXPFOG_MATCHES_VFOG`). The global density/extinction still comes
+ * from {@link HeightFogConfig} — UE reads them from the same component.
+ *
+ * WebGPU only: the compute froxel grid has no WebGL2 path, so the pass is
+ * skipped entirely on the WebGL backend (the analytic fog stays as before).
+ * Every value here is uniform-fed; only `enabled`, `gridPixelSize`,
+ * `gridSizeZ` and `filteringQuality` are structural (one pipeline rebuild).
+ */
+export interface VolumetricFogConfig {
+    /**
+     * Enable the volumetric froxel pass. Requires WebGPU and a spherical
+     * (globe) projection; silently ignored on the WebGL2 fallback.
+     *
+     * @default false
+     */
+    enabled?: boolean;
+
+    /**
+     * Distance (m) the froxel grid covers past `startDistance`. UE stores
+     * `VolumetricFogDistance = 6000 cm` on the component and adds
+     * `StartDistance` to it before entering the scene
+     * (`SceneCore.cpp:430`: `max(Start + Distance, 0)`).
+     *
+     * Range: `[0, +∞)`; negative values are clamped to 0.
+     *
+     * @default 60
+     */
+    distance?: number;
+
+    /**
+     * Distance (m) from the camera where the froxel grid starts. The
+     * consumer hard-cuts volumetric scattering closer than this (UE
+     * `VolumetricFogStartDistance`, `FogRendering.cpp:200`).
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0
+     */
+    startDistance?: number;
+
+    /**
+     * Distance (m) over which the integrated scattering fades in from the
+     * camera. `0` means fully present from the first slice (the kernel then
+     * uses `1e10` for the inverse fade distance, UE `FogRendering.cpp:441`).
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 0
+     */
+    nearFadeInDistance?: number;
+
+    /**
+     * HenyeyGreenstein anisotropy of the fog's sun lobe. UE clamps this into
+     * `[-0.99, 0.99]` in `SceneCore.cpp:418`; negative values scatter
+     * backward, positive values concentrate the glow around the sun.
+     *
+     * Range: `[-0.99, 0.99]`.
+     *
+     * @default 0.2
+     */
+    scatteringDistribution?: number;
+
+    /**
+     * Fog albedo, `"#rgb"` / `"#rrggbb"` etc., converted into the renderer's
+     * linear working space. UE's component default is `FColor::White`.
+     *
+     * @default "#ffffff"
+     */
+    albedo?: string;
+
+    /**
+     * Fog emissive color, same formats as {@link albedo}. UE's component
+     * leaves `FLinearColor` zero-initialized (black).
+     *
+     * @default "#000000"
+     */
+    emissive?: string;
+
+    /**
+     * Multiplier on the extinction read from the height-fog density profile.
+     * UE clamps it to `[0, +∞)` (`SceneCore.cpp:429`).
+     *
+     * Range: `[0, +∞)`.
+     *
+     * @default 1
+     */
+    extinctionScale?: number;
+
+    /**
+     * Froxel grid cell size in scene-pass pixels (UE
+     * `r.VolumetricFog.GridPixelSize`). Smaller values resolve finer fog at
+     * a larger compute cost; structural — changing it rebuilds the graph.
+     *
+     * Range: `[4, 64]`.
+     *
+     * @default 16
+     */
+    gridPixelSize?: number;
+
+    /**
+     * Number of froxel slices along the view Z axis (UE
+     * `r.VolumetricFog.GridSizeZ`). Structural — changing it rebuilds.
+     *
+     * Range: `[8, 256]`.
+     *
+     * @default 64
+     */
+    gridSizeZ?: number;
+
+    /**
+     * Consumer lookup filtering quality: `0` trilinear, `1` bicubic,
+     * `2` manual tri-linear with bicubic XY (UE `VolumetricFogFilterQuality`).
+     * Structural — changing it rebuilds the graph.
+     *
+     * Range: integer `[0, 2]`.
+     *
+     * @default 0
+     */
+    filteringQuality?: number;
+
+    /**
+     * Inject local fog volumes (theme `atmosphere.localFogVolumes`) into the
+     * froxel medium, and exclude the volumetric-fog-covered segment from the
+     * analytic LFV integral. UE `r.LocalFogVolume.RenderIntoVolumetricFog`
+     * (LocalFogVolumeRendering.cpp:31-34, default 1). Structural — changing it
+     * rebuilds the graph; the froxel kernel gates the injection loop at build
+     * time.
+     *
+     * @default true
+     */
+    localFogVolumes?: boolean;
+
+    /**
+     * Inject declarative fog volumes (theme `atmosphere.fogVolumes`) into the
+     * froxel medium. This is the flywave counterpart of UE's MD_Volume mesh
+     * voxelization (`VoxelizeFogVolumePrimitives`, called after MaterialSetupCS
+     * in `VolumetricFog.cpp:1900`): the engine has no compute fallback, so the
+     * additive shape evaluation runs inside the froxel MaterialSetup kernel.
+     * UE has no volume-count limit; this port caps the set at
+     * `FOG_VOLUME_MAX` (16) and the polygon at `FOG_VOLUME_MAX_VERTICES` (64).
+     * Structural — changing it rebuilds the graph.
+     *
+     * @default true
+     */
+    fogVolumes?: boolean;
+
+    /**
+     * Temporal reprojection of the previous frame's light-scattering volume
+     * (UE `r.VolumetricFog.TemporalReprojection`, `VolumetricFog.cpp:134-140`).
+     * When disabled the volume is recomputed every frame with no history.
+     * Structural — changing it rebuilds the graph.
+     *
+     * @default true
+     */
+    temporalReprojection?: boolean;
+
+    /**
+     * Halton (2/3/5) froxel jitter (UE `r.VolumetricFog.Jitter`,
+     * `VolumetricFog.cpp:142-148`). Requires temporal reprojection to be
+     * effective (UE `VolumetricFogTemporalRandom`). Structural — changing it
+     * rebuilds the graph.
+     *
+     * @default true
+     */
+    jitter?: boolean;
+
+    /**
+     * Reprojection blend weight when history is valid (UE
+     * `r.VolumetricFog.HistoryWeight`, `VolumetricFog.cpp:150-156,327`).
+     * Uniform-fed: changing it updates the live node without a rebuild.
+     *
+     * Range: `[0, 1]` (clamped).
+     *
+     * @default 0.9
+     */
+    historyWeight?: number;
+
+    /**
+     * Conservative froxel culling against the scene depth (UE
+     * `r.VolumetricFog.ConservativeDepth`, `VolumetricFog.cpp:191-197`).
+     * Structural — changing it rebuilds the graph.
+     *
+     * @default true
+     */
+    conservativeDepth?: boolean;
+
+    /**
+     * Number of extra frames to render after history is invalidated (first
+     * frame, camera cut, resolution change, structural rebuild) so a static
+     * scene converges off the noisy 4-supersample first frame instead of
+     * stopping there (engine adaptation of UE's continuous-realtime history;
+     * UE relies on `bRealtimeUpdate`, `VolumetricFog.cpp:1617-1626`).
+     * With HistoryWeight .9, 12 frames leave (1-.9)^12 ~ 28% of the bad frame.
+     *
+     * Range: `[0, 120]`; 0 disables healing frames.
+     *
+     * @default 12
+     */
+    healingFrames?: number;
+}
+
+/**
  * Second height-fog layer — UnrealEngine's `SecondFogData`
  * (`FExponentialHeightFogData`, the data "which is not shared between fogs
  * when multiple fogs are set up on a single UExponentialHeightFogComponent").
@@ -653,6 +861,111 @@ export interface LocalFogVolumeConfig {
      * composited back to front: lower values sort farther away, so a volume
      * with a lower priority sits behind one with a higher priority regardless
      * of distance.
+     *
+     * @default 0
+     */
+    sortPriority?: number;
+}
+
+/**
+ * A declarative fog volume: the flywave counterpart of an Unreal Engine
+ * `MD_Volume` mesh placed in the fog (`VoxelizeFogVolumePrimitives`). UE uses
+ * the primitive's bounding sphere to pick the Z slice range and evaluates the
+ * material's density at each froxel (`VolumetricFogVoxelization.usf:338-358`),
+ * writing it additively over the MaterialSetup result
+ * (`VolumetricFogVoxelization.cpp:442-445`, `BO_Add, BF_One, BF_One`).
+ *
+ * Here the "material graph" becomes a declarative shape: the CPU projects the
+ * geographic vertices into camera-relative ENU meters (f32 ECEF has ~0.5 m ulp
+ * and must never be subtracted on the GPU), and the froxel kernel evaluates
+ * sphere/OBB masks exactly as UE's `ComputeVolumeShapeMasking`
+ * (`VolumetricFogVoxelization.usf:275-306`) plus an even-odd polygon test.
+ * Density units are 1/m; UE's `UnitScale = 1/100` (1/m -> 1/cm) is omitted
+ * because this engine's froxel extinction is already 1/m. There is no density
+ * clamp: UE's `MaxDensityIntoVolumetricFog` is an LFV-only cvar.
+ */
+export interface FogVolumeConfig {
+    /**
+     * Bounding shape, evaluated at every froxel centre. All lengths are meters;
+     * geographic positions use the engine's ellipsoidal-height convention.
+     */
+    shape:
+        | {
+              /** UE `PRIMITIVE_SPHERE_MODE` (`VolumetricFogVoxelization.usf:161`). */
+              type: "sphere";
+              center: GeoCoordinatesLike;
+              /** Sphere radius (m) = UE's `PrimitiveVolumeBounds.w`. */
+              radius: number;
+          }
+        | {
+              /** UE `OBJECT_BOX_MODE` (usf:162), an oriented bounding box. */
+              type: "box";
+              center: GeoCoordinatesLike;
+              /** Full extents (m) along the box's local east/north/up axes. */
+              size: { x: number; y: number; z: number };
+              /** Yaw about local Up in degrees (ENU = 0). @default 0 */
+              heading?: number;
+          }
+        | {
+              /**
+               * Vertical prism over a planar polygon. The UE idiom is a large
+               * Volume-domain box plus a material mask
+               * (`Extinction = density × (1 - insideMask)`); the polygon is that
+               * mask expressed declaratively instead of as a texture/custom node.
+               */
+              type: "polygon";
+              /** Ring in geographic coordinates; first vertex need not repeat. */
+              coordinates: GeoCoordinatesLike[];
+              /** Bottom of the prism, ellipsoidal height in meters. */
+              minAltitude: number;
+              /** Top of the prism, ellipsoidal height in meters. */
+              maxAltitude: number;
+              /**
+               * Override the auto bounding-sphere radius (m). Needed when
+               * `invert` is true so the fog shell has a meaningful outer bound.
+               */
+              boundsRadius?: number;
+          };
+
+    /**
+     * Fog outside the shape instead of inside it. UE has no inverse-fog
+     * switch; this is the "park polygon outside is fog" client case expressed
+     * as `mask = 1 - insideMask` on the Volume material's extinction. The fog
+     * is still confined to the shape's bounding sphere (UE
+     * `PrimitiveVolumeBounds`), so `boundsRadius` should be set explicitly for
+     * inverted polygons.
+     *
+     * @default false
+     */
+    invert?: boolean;
+
+    /**
+     * Volume-material extinction, per meter (UE `SubsurfaceData.r`, inferred
+     * 1/m from `VolumetricFogVoxelization.usf:347-348`'s `UnitScale = 1/100`
+     * and the LFV conversion at `VolumetricFog.usf:239-240`). Range `[0, 65000]`.
+     */
+    extinction: number;
+
+    /**
+     * Scattering albedo (`BaseColor`), same color formats as the height fog.
+     * Only `extinction × albedo` is stored in VBufferA (`usf:340,357`).
+     *
+     * @default "#ffffff"
+     */
+    albedo?: string;
+
+    /**
+     * Emissive color (`EmissiveColor`). UE writes `Emissive × Scale` into
+     * VBufferB, NOT `× Extinction` (`usf:358`) — unlike the LFV path.
+     *
+     * @default "#000000"
+     */
+    emissive?: string;
+
+    /**
+     * Sort priority (UE `FogSortPriority`, clamped to `[-127, 127]`). Higher
+     * values sort nearer; volumes over the 16-slot capacity are dropped from
+     * the far/low-priority end. Injection itself is additive (order-neutral).
      *
      * @default 0
      */
@@ -885,6 +1198,17 @@ export interface AtmosphereThemeConfig {
     heightFog?: HeightFogConfig;
 
     /**
+     * Froxel volumetric fog (UE 5.8.4 volumetric settings of the same
+     * `ExponentialHeightFogComponent`): a GPU-integrated 3D fog volume that
+     * replaces the analytic fog's own contribution over its coverage and adds
+     * forward-scattered sunlight and sky SH in-scattering. Requires WebGPU;
+     * the WebGL2 fallback keeps the analytic fog only.
+     *
+     * @default false (off until enabled)
+     */
+    volumetricFog?: VolumetricFogConfig;
+
+    /**
      * Local fog volumes: bounded spherical fog volumes placed in the world,
      * each with its own radial and local height density (UE `ALocalFogVolume`
      * port, see {@link LocalFogVolumeConfig}). Rendered after the height fog
@@ -896,6 +1220,17 @@ export interface AtmosphereThemeConfig {
      * @default [] (off)
      */
     localFogVolumes?: LocalFogVolumeConfig[];
+
+    /**
+     * Declarative fog volumes (`FogVolumeConfig`), the flywave equivalent of
+     * placing MD_Volume meshes in UE's fog. Injected into the froxel medium when
+     * `volumetricFog.fogVolumes` is enabled (the default). The array replaces
+     * the previous one wholesale; at most 16 volumes / 64 vertices per polygon
+     * are kept, with a one-time console error for dropped entries.
+     *
+     * @default [] (off)
+     */
+    fogVolumes?: FogVolumeConfig[];
 
     /**
      * Whether to render the ground/atmosphere intersection band (the horizon

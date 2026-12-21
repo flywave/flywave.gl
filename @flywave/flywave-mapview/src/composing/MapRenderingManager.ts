@@ -622,6 +622,31 @@ export class MapRenderingManager implements IMapRenderingManager {
                 c.sharpen.enabled,
                 c.screenSpaceShadow.enabled,
                 c.localExposure.enabled,
+                // Volumetric fog: the froxel grid dimensions and the node's
+                // very presence are baked into the graph. Every other field
+                // (distance/phase/colors/extinction…) is a uniform written by
+                // applyUniformParams, so it must stay OUT of this fingerprint.
+                c.volumetricFog?.enabled === true,
+                c.volumetricFog?.enabled === true ? c.volumetricFog.gridPixelSize : -1,
+                c.volumetricFog?.enabled === true ? c.volumetricFog.gridSizeZ : -1,
+                c.volumetricFog?.enabled === true ? c.volumetricFog.filteringQuality : -1,
+                // UE r.LocalFogVolume.RenderIntoVolumetricFog: gates the froxel
+                // injection loop and the analytic exclusion at build time.
+                c.volumetricFog?.enabled === true
+                    ? c.volumetricFog.localFogVolumes !== false
+                    : false,
+                // Declarative fog volumes: gates the froxel shape loop at build
+                // time; instance data is fed per frame and stays out of the key.
+                c.volumetricFog?.enabled === true ? c.volumetricFog.fogVolumes !== false : false,
+                // M2a structural switches (history/jitter/conservative depth
+                // kernels are selected at build time); historyWeight is a value.
+                c.volumetricFog?.enabled === true
+                    ? c.volumetricFog.temporalReprojection !== false
+                    : false,
+                c.volumetricFog?.enabled === true ? c.volumetricFog.jitter !== false : false,
+                c.volumetricFog?.enabled === true
+                    ? c.volumetricFog.conservativeDepth !== false
+                    : false,
                 // fsr: the scene-pass resolution scale is structural, but
                 // with dynamic resolution on the heuristic moves it between
                 // frames without a rebuild — so only a FIXED ratio counts.

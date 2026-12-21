@@ -21,11 +21,12 @@ import {
 import { type NodeBuilder, type Texture, type TextureNode } from "three/webgpu";
 
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
-import { rayEllipsoidIntersection } from "../tsl/math";
+import { finiteOr, rayEllipsoidIntersection } from "../tsl/math";
 import { TempNode, type Node } from "../tsl/node";
 import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
 import { hashValues, isWebGPU } from "../tsl/utils";
 import { getAtmosphereContext } from "./AtmosphereContext";
+import { HALF_FLOAT_MAX } from "./ShadowLengthNode/common";
 import { getIndirectLuminanceToPoint, getSplitIlluminance } from "./runtime";
 import { type SkyNode, sky, skyBackdrop } from "./SkyNode";
 const CAMERA = "CAMERA";
@@ -50,7 +51,15 @@ type AerialPerspectiveNodeScope = typeof CAMERA | typeof BACKDROP;
 export const overCloudOverlay = (
     colorNode: Node<"vec3">,
     overlayNode: Node<"vec4">
-): Node<"vec3"> => colorNode.mul(overlayNode.a.oneMinus()).add(overlayNode.rgb);
+): Node<"vec3"> => {
+    // A non-finite overlay texel (a NaN or Inf left in the cloud history)
+    // would make the whole composite non-finite, which reads as pitch black
+    // over sky and ground alike and is kept by every temporal stage
+    // downstream; treat it as no cloud (see finiteOr). The coverage clamp only
+    // bites outside [0, 1]: a finite overlay composites exactly as before.
+    const overlay = finiteOr(overlayNode, vec4(HALF_FLOAT_MAX), vec4(0));
+    return colorNode.mul(overlay.a.clamp(0, 1).oneMinus()).add(overlay.rgb);
+};
 
 export class AerialPerspectiveNode extends TempNode {
     static override get type(): string {

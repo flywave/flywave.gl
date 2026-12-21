@@ -63,7 +63,9 @@ export {
 export {
     AtmosphereContext,
     getAtmosphereContext,
+    type FogVolumeInstance,
     type LocalFogVolumeInstance,
+    orderFogVolumes,
     registerAtmosphereContext,
     type AtmosphereContextNode
 } from "./atmosphere/AtmosphereContext";
@@ -83,6 +85,7 @@ export { AtmosphereLUTTexturesWebGL } from "./atmosphere/AtmosphereLUTTexturesWe
 export { AtmosphereLUTTexturesWebGPU } from "./atmosphere/AtmosphereLUTTexturesWebGPU";
 
 // Runtime scattering evaluation functions
+export { getTransmittanceToSun } from "./atmosphere/common";
 export {
     getSolarLuminance,
     getIndirectLuminance,
@@ -110,7 +113,61 @@ export {
     aerialPerspectiveBackdrop,
     overCloudOverlay
 } from "./atmosphere/AerialPerspectiveNode";
-export { HeightFogNode, heightFog } from "./atmosphere/HeightFogTsl";
+export {
+    HeightFogNode,
+    heightFog,
+    createFogShadowSampler,
+    transformUnitToShadowUV,
+    type VolumetricFogConsumer
+} from "./atmosphere/HeightFogTsl";
+export {
+    VolumetricFogNode,
+    VolumetricFogUniforms,
+    volumetricFog,
+    createManualFogShadowSampler,
+    DEFAULT_VOLUMETRIC_FOG_CONFIG,
+    VF_INJECTION_GROUP_SIZE,
+    VF_INTEGRATION_GROUP_SIZE,
+    FOG_VOLUME_MAX,
+    FOG_VOLUME_MAX_VERTICES,
+    FOG_VOLUME_STRIDE_VEC4,
+    FOG_VOLUME_SHAPE_SPHERE,
+    FOG_VOLUME_SHAPE_BOX,
+    FOG_VOLUME_SHAPE_POLYGON,
+    type VolumetricFogConfig,
+    type VolumetricFogGridState,
+    type VolumetricFogNodeOptions,
+    type FogDepthSource,
+    type FogCsmSource
+} from "./atmosphere/VolumetricFogTsl";
+export {
+    WEBGPU_MAX_3D_TEXTURE_DIMENSION,
+    FLT_EPSILON,
+    calculateGridZParams,
+    computeZSliceFromDepth,
+    computeDepthFromZSlice,
+    computeNormalizedZSliceFromDepth,
+    getVolumetricFogGridZParams,
+    getFroxelGridSize,
+    getFroxelGridUVMaxForSampling,
+    getFroxelGridPrevUVMaxForTemporalBlend,
+    getSVPosToVolumeUV,
+    getFroxelToScreenSVPosRatio,
+    getScreenToResourceUV,
+    buildGridMapping,
+    volumetricFogTemporalRandom,
+    quantizeHistoryMissSuperSampleCount,
+    volumetricFogFrameJitterOffsets,
+    createInvDeviceZToWorldZTransform,
+    createInvDeviceZToWorldZTransformOrtho,
+    invDeviceZFromThreeProjection,
+    convertToDeviceZ,
+    convertFromDeviceZ,
+    type GridZParams,
+    type FroxelGrid,
+    type GridMapping,
+    type InvDeviceZTransform
+} from "./atmosphere/VolumetricFogGrid";
 export {
     LocalFogVolumesNode,
     localFogVolumes,

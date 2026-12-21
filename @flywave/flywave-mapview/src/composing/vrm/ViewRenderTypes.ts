@@ -197,6 +197,52 @@ export interface IHeightFogConfig {
 }
 
 /**
+ * Froxel volumetric fog (theme `atmosphere.volumetricFog`). Mirrors the
+ * datasource-protocol `VolumetricFogConfig` for the VRM-side wiring. Only the
+ * structural fields live here: visual values are written as uniforms every
+ * frame by `AtmosphereSystem` from the same theme config; the reference is
+ * kept here so `ViewRenderManager` can read them without importing the
+ * protocol package.
+ */
+export interface IVolumetricFogConfig {
+    enabled: boolean;
+    /** Froxel cell size in scene-pass pixels. @default 16 */
+    gridPixelSize?: number;
+    /** Froxel slice count along view Z. @default 64 */
+    gridSizeZ?: number;
+    /** Consumer lookup quality (0..2). @default 0 */
+    filteringQuality?: number;
+    /** UE `r.LocalFogVolume.RenderIntoVolumetricFog` (default true). @default true */
+    localFogVolumes?: boolean;
+    /** Inject declarative fog volumes (theme `atmosphere.fogVolumes`). @default true */
+    fogVolumes?: boolean;
+    /** Distance (m) past `startDistance`. @default 60 */
+    distance?: number;
+    /** Grid start distance (m). @default 0 */
+    startDistance?: number;
+    /** Near fade-in distance (m). @default 0 */
+    nearFadeInDistance?: number;
+    /** HenyeyGreenstein g, clamped [-0.99, 0.99]. @default 0.2 */
+    scatteringDistribution?: number;
+    /** Albedo color (hex string). @default "#ffffff" */
+    albedo?: string;
+    /** Emissive color (hex string). @default "#000000" */
+    emissive?: string;
+    /** Extinction multiplier, >= 0. @default 1 */
+    extinctionScale?: number;
+    /** Temporal history reprojection (UE cvar default true). @default true */
+    temporalReprojection?: boolean;
+    /** Halton froxel jitter (UE cvar default true). @default true */
+    jitter?: boolean;
+    /** Valid-history blend weight (UE cvar default 0.9). @default 0.9 */
+    historyWeight?: number;
+    /** Conservative froxel depth culling (UE cvar default true). @default true */
+    conservativeDepth?: boolean;
+    /** Frames requested after history invalidation to converge on static scenes. @default 12 */
+    healingFrames?: number;
+}
+
+/**
  * Local fog volumes (theme `atmosphere.localFogVolumes`, UE
  * `ALocalFogVolume` port). `enabled` is the only structural knob — the node
  * is absent from the graph when off. The instance data (transforms, densities,
@@ -425,6 +471,7 @@ export interface IViewRenderConfig {
     taa: ITemporalAntialiasConfig;
     clouds?: ICloudsConfig;
     heightFog: IHeightFogConfig;
+    volumetricFog: IVolumetricFogConfig;
     localFogVolumes: ILocalFogVolumesConfig;
     lensFlare: ILensFlareConfig;
     toneMappingMode: ToneMappingMode;

@@ -91,3 +91,28 @@ export const raySpheresIntersections = FnVar(
     }
     /* eslint-enable @typescript-eslint/no-explicit-any */
 );
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+/**
+ * `value` with every component that is NaN or +/-Inf replaced by `fallback`;
+ * finite components pass through unchanged. `limit` must have the shape of
+ * `value` and be larger than every valid value, so that only NaN and Inf fail
+ * the test: FLOAT_MAX for a value still to be written to a half-float target
+ * (clamp it to the half-float range afterwards), HALF_FLOAT_MAX for a value read
+ * from one. `finiteScalarOr` is the float form.
+ *
+ * Every value that enters a temporal buffer has to be finite on every backend.
+ * One NaN or Inf texel is enough: the next resolve turns an Inf into NaN
+ * (vClip / maxUnit = Inf / Inf), the history weight keeps it and the bilinear
+ * history fetch hands it to the neighbouring texels frame by frame. The test is
+ * a plain comparison, which is false for NaN and Inf in every shading language.
+ * clamp(), min() and max() cannot stand in for it: GLSL ES leaves the result for
+ * a NaN operand implementation-defined and HLSL documents it as undefined, so on
+ * some GPUs clamp(NaN) survives as NaN or flips to a bound.
+ */
+export const finiteOr = (value: any, limit: any, fallback: any): any =>
+    value.abs().lessThanEqual(limit).all().select(value, fallback);
+
+export const finiteScalarOr = (value: any, limit: any, fallback: any): any =>
+    value.abs().lessThanEqual(limit).select(value, fallback);
+/* eslint-enable @typescript-eslint/no-explicit-any */

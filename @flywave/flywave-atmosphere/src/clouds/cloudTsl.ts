@@ -53,6 +53,8 @@ import {
     getSplitScalarIlluminance,
     getSplitScalarIrradiance
 } from "../atmosphere/runtime";
+import { FLOAT_MAX } from "../atmosphere/ShadowLengthNode/common";
+import { finiteOr, finiteScalarOr } from "../tsl/math";
 import { stbn, stbnFixed } from "../tsl/STBNTextureNode";
 import type { CloudUniforms } from "./CloudUniforms";
 import { MAX_SHADOW_CASCADE_COUNT } from "./QualityPresets";
@@ -577,9 +579,9 @@ const intersectStructuredPlanes = Fn(
 /* -------------------------------------------------------------------------- */
 
 const SHADOW_MAX_ITERATIONS = 64; // Static upper bound for WGSL loop; dynamic break uses uniform
-// Largest finite half-float value. The shadow targets are rgba16float, so a
-// statistic beyond it would be stored as Inf.
-const SHADOW_HALF_FLOAT_MAX = 65504;
+// Largest finite half-float value. The march targets (shadow statistics, cloud
+// colour) are rgba16float, so a value beyond it would be stored as Inf.
+const HALF_FLOAT_MAX = 65504;
 
 export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number = 0) => {
     const sampleWeather = createSampleWeatherShadow(u);
@@ -724,17 +726,41 @@ export const createShadowMarchClouds = (u: CloudUniforms, cascadeIndex: number =
         const frontDepth = min(weightedDistanceSum.div(transmittanceSum.max(1e-7)), maxRayDistance);
         const meanExtinction = extinctionSum.div(sampleCount.max(1e-7));
 
-        // The targets are rgba16float: keep the statistics finite and
-        // representable. clamp() maps NaN to 0 (no cloud) and +/-Inf to the
-        // half-float maximum. An Inf that reaches the temporal history turns
-        // into NaN on the next resolve (vClip / maxUnit = Inf / Inf), which
-        // reads as a pitch-black receiver and spreads through the history.
-        const extinctionStats = vec3(meanExtinction, maxOpticalDepth, maxOpticalDepthTail)
-            .clamp(vec3(0), vec3(SHADOW_HALF_FLOAT_MAX))
+        // The targets are rgba16float, so a statistic has to be finite and
+        // within the half-float range to be stored as computed. Anything else
+        // (a NaN step, an Inf extinction) reaches the temporal history, turns
+        // into NaN on the next resolve (vClip / maxUnit = Inf / Inf) and, kept
+        // by the 99% history weight and handed on by the bilinear history
+        // fetch, spreads to the neighbouring texels frame by frame; a receiver
+        // that samples it reads as pitch black. Such a texel is reported as one
+        // that took no samples; a finite statistic beyond 65504 stays the opaque
+        // cloud it is, at the largest value the target can keep.
+        const extinctionStats = finiteOr(
+            vec3(meanExtinction, maxOpticalDepth, maxOpticalDepthTail),
+            vec3(FLOAT_MAX),
+            vec3(0)
+        )
+            .clamp(vec3(0), vec3(HALF_FLOAT_MAX))
+            .toConst();
+
+        // r is the ray distance to the first sample. It is clipped together
+        // with the statistics, so it has to be finite as well. The far-miss
+        // distance of 1e6 does not fit a half float: stored as Inf it became
+        // NaN on the next resolve on every backend, and whether that reaches
+        // receiver depends on the GPU's NaN handling of max(). At the largest
+        // value the target can keep it still reads as "nothing in front":
+        // distanceToTop - r is negative for every receiver less than 65 km
+        // below the cloud top.
+        const frontDistance = finiteScalarOr(
+            noSamples.select(maxRayDistance, frontDepth),
+            float(FLOAT_MAX),
+            float(0)
+        )
+            .clamp(0, HALF_FLOAT_MAX)
             .toConst();
 
         return vec4(
-            noSamples.select(maxRayDistance, frontDepth),
+            frontDistance,
             noSamples.select(float(0), extinctionStats.x),
             noSamples.select(float(0), extinctionStats.y),
             noSamples.select(float(0), extinctionStats.z)
@@ -1466,7 +1492,19 @@ export const createMarchClouds = (u: CloudUniforms): any => {
             const frontDepth = transmittanceSum
                 .greaterThan(0)
                 .select(weightedDistanceSum.div(transmittanceSum), float(-1));
-            return marchCloudsResultStruct(vec4(radianceIntegral, alpha), frontDepth);
+
+            // The colour goes to an rgba16float target whose temporal resolve
+            // keeps a history and reads it bilinearly: a non-finite sample would
+            // spread to its neighbours frame by frame, and the overlay composite
+            // would then write non-finite colour over sky and ground alike (see
+            // finiteOr). A sample that is not finite reads as "no cloud" here;
+            // a radiance beyond 65504, which the target would keep as Inf,
+            // saturates at the largest value it can keep instead.
+            const finiteColor = finiteOr(vec4(radianceIntegral, alpha), vec4(FLOAT_MAX), vec4(0))
+                .clamp(vec4(0), vec4(HALF_FLOAT_MAX))
+                .toConst();
+            const finiteFrontDepth = finiteScalarOr(frontDepth, float(FLOAT_MAX), float(-1));
+            return marchCloudsResultStruct(finiteColor, finiteFrontDepth);
         }
     );
 };

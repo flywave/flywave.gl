@@ -10,8 +10,21 @@ import {
     AtmosphereLUTNode,
     AtmosphereParameters,
     type IPcssShadowUniforms,
+    type FogVolumeInstance,
+    FOG_VOLUME_MAX,
+    FOG_VOLUME_MAX_VERTICES,
+    FOG_VOLUME_STRIDE_VEC4,
+    FOG_VOLUME_SHAPE_BOX,
+    FOG_VOLUME_SHAPE_POLYGON,
+    FOG_VOLUME_SHAPE_SPHERE,
     type LocalFogVolumeInstance,
+    createInvDeviceZToWorldZTransform,
     createPcssShadowUniforms,
+    getIndirectLuminance,
+    orderFogVolumes,
+    orderLocalFogVolumes,
+    getTransmittanceToSun,
+    invDeviceZFromThreeProjection,
     pcssShadowFilter,
     registerAtmosphereContext,
     resolveResourceUrl,
@@ -24,14 +37,16 @@ import {
     type AerialPerspectiveConfig,
     type AtmosphereThemeConfig,
     type CloudConfig,
+    type FogVolumeConfig,
     type HeightFogConfig,
     type LocalFogVolumeConfig,
     type SecondHeightFogConfig,
-    type ToneMappingMode
+    type ToneMappingMode,
+    type VolumetricFogConfig
 } from "@flywave/flywave-datasource-protocol";
 import { ProjectionType } from "@flywave/flywave-geoutils";
-import { texture } from "three/tsl";
-import type { Renderer } from "three/webgpu";
+import { float, Fn, int, screenUV, select, texture, uniform, uniformArray, vec2, vec4 } from "three/tsl";
+import type { Renderer, TypedArray } from "three/webgpu";
 import * as THREE from "three/webgpu";
 
 import { TiltViewClipPlanesEvaluator } from "../ClipPlanesEvaluator";
@@ -85,6 +100,16 @@ function finiteOr(value: number | undefined, fallback: number, clampMin?: number
     }
     return clampMin !== undefined ? Math.max(value, clampMin) : value;
 }
+
+// Sky probe layout for the volumetric fog's SH sky term (AtmosphereSystem):
+// equal-area rings over the upper hemisphere, plus held-out directions. The fit
+// is a band-2 real SH (9 bases x RGB = the kernel's 9 float4 rows).
+const VF_SKY_SH_RINGS = 6;
+const VF_SKY_SH_PER_RING = 12;
+const VF_SKY_SH_SAMPLES = VF_SKY_SH_RINGS * VF_SKY_SH_PER_RING;
+const VF_SKY_SH_HELD_OUT = 24;
+const VF_SKY_SH_BASES = 9;
+const VF_SKY_PROBE_PIXELS = 1 + VF_SKY_SH_SAMPLES + VF_SKY_SH_HELD_OUT;
 
 export class AtmosphereSystem {
     private static readonly MOON_RADIUS = 1737400;
@@ -172,6 +197,103 @@ export class AtmosphereSystem {
     private m_heightFogDirectionalStartDistance: number = 1000;
     private m_heightFogSkyDistance: number = 50000;
     private m_heightFogSkyLightInfluence: number = 1;
+    // `atmosphere.volumetricFog` — UE ExponentialHeightFogComponent's
+    // volumetric settings. The density profile is the height fog above; these
+    // are the froxel-grid knobs and the albedo/emissive/extinction/phase of
+    // that same medium. Structural knobs are mirrored into the VRM config;
+    // value knobs are written through vrm.applyUniformParams().
+    private m_vfogEnabled: boolean = false;
+    private m_vfogDistance: number = 60;
+    private m_vfogStartDistance: number = 0;
+    private m_vfogNearFadeInDistance: number = 0;
+    private m_vfogScatteringDistribution: number = 0.2;
+    private m_vfogAlbedo: THREE.Color = new THREE.Color(0xffffff);
+    private m_vfogEmissive: THREE.Color = new THREE.Color(0x000000);
+    private m_vfogExtinctionScale: number = 1;
+    private m_vfogGridPixelSize: number = 16;
+    private m_vfogGridSizeZ: number = 64;
+    private m_vfogFilteringQuality: number = 0;
+    // UE r.LocalFogVolume.RenderIntoVolumetricFog (default 1): structural gate.
+    private m_vfogLocalFogVolumes: boolean = true;
+    // MD_Volume-equivalent declarative fog volumes (default on): structural gate.
+    private m_vfogFogVolumes: boolean = true;
+    // M2a cvars (card 07 defaults: temporal/jitter/conservative on, weight .9).
+    private m_vfogTemporalReprojection: boolean = true;
+    private m_vfogJitter: boolean = true;
+    private m_vfogHistoryWeight: number = 0.9;
+    private m_vfogConservativeDepth: boolean = true;
+    // The froxel node's uniforms are NOT in the atmosphere renderGroup —
+    // compute dispatches never refresh that group. Sun illuminance and sky
+    // radiance are therefore sampled from the atmosphere LUTs ONCE into a
+    // VF_SKY_PROBE_PIXELS x 1 float target: pixel 0 the sun illuminance,
+    // pixels 1..K the sky radiance in K fitted directions, the remaining ones
+    // held-out directions for the fit error. Read back on the CPU and reduced
+    // to an L1 radiance SH — UE's `SkyLightColor × GetSkySHDiffuseSimple(dir)`
+    // form (VolumetricFog.usf:991-1051) — refreshed when the sun or the camera
+    // position moves.
+    private m_vfogProbeTarget?: THREE.RenderTarget;
+    private m_vfogProbeMaterial?: THREE.NodeMaterial;
+    private m_vfogProbeQuad?: THREE.QuadMesh;
+    private m_vfogProbeUniforms?: {
+        sunDirection: ReturnType<typeof uniform>;
+        cameraUnit: ReturnType<typeof uniform>;
+        viewDirection: ReturnType<typeof uniform>;
+        sunIntensity: ReturnType<typeof uniform>;
+        probeDirs: ReturnType<typeof uniformArray>;
+    };
+    private m_vfogProbeContext?: AtmosphereContext;
+    private m_vfogProbePending: boolean = false;
+    private m_vfogProbeFailed: boolean = false;
+    private m_vfogFramesSinceLut: number = 0;
+    private m_vfogFrame: number = 0;
+    // M3: healing frames requested after a history invalidation. UE's
+    // bRealtimeUpdate gate (VolumetricFog.cpp:1617-1626) assumes a continuous
+    // rAF; this engine renders on demand, so a static scene would otherwise
+    // stop on the noisy first (no-history, 4-supersample) frame. Default 12 =
+    // (1-HistoryWeight)^12 ~ 28% residual of that frame at weight .9.
+    private m_vfogHealingFrames: number = 12;
+    // M2a history state. UE's validity test (cpp:1617-1626) relies on a
+    // continuous realtime frame loop; this engine renders on demand, so the
+    // gate is explicit: a previous frame was drawn, the camera/grid did not
+    // jump (cut), and the theme's structural generation did not change.
+    private m_vfogHistoryValid: boolean = false;
+    private m_vfogStructureGen: number = 0;
+    private m_vfogLastStructureGen: number = -1;
+    private readonly m_vfogPrevVP = new THREE.Matrix4();
+    private readonly m_vfogPrevViewToECEF = new THREE.Matrix4();
+    private readonly m_vfogPrevCameraECEF = new THREE.Vector3(NaN, NaN, NaN);
+    private readonly m_vfogPrevViewRect = new THREE.Vector2(0, 0);
+    private readonly m_vfogPrevDisplay = new THREE.Vector2(0, 0);
+    private readonly m_vfogPrevResourceGrid = new THREE.Vector2(0, 0);
+    private readonly m_vfogPrevProj = new THREE.Matrix4();
+    private readonly m_vfogScratchVP = new THREE.Matrix4();
+    private readonly m_vfogScratchRotInv = new THREE.Matrix4();
+    private readonly m_vfogScratchReprojection = new THREE.Matrix4();
+    private readonly m_vfogScratchDelta = new THREE.Vector3();
+    private readonly m_vfogScratchClipOffset = new THREE.Vector4();
+    private readonly m_vfogProbeSun = new THREE.Vector3(1, 1, 1);
+    private readonly m_vfogProbeSky = new THREE.Color(0xa8b8c8);
+    private readonly m_vfogProbeSunKey = new THREE.Vector3(NaN, NaN, NaN);
+    private readonly m_vfogProbeViewKey = new THREE.Vector3(NaN, NaN, NaN);
+    /** Camera ECEF position the sky SH was fitted at (refresh key). */
+    private readonly m_vfogProbePosKey = new THREE.Vector3(NaN, NaN, NaN);
+    /** Band-2 sky-radiance SH: row r = RGB coefficients of basis r, ENU frame. */
+    private readonly m_vfogSkyShRows = Array.from({ length: VF_SKY_SH_BASES }, () => new THREE.Vector4());
+    /** Local ENU basis (east / north / up, ECEF) the SH rows are fitted in. */
+    private readonly m_vfogSkyEast = new THREE.Vector3(1, 0, 0);
+    private readonly m_vfogSkyNorth = new THREE.Vector3(0, 1, 0);
+    private readonly m_vfogSkyUp = new THREE.Vector3(0, 0, 1);
+    private m_vfogSkyShReady = false;
+    /** Max / mean relative held-out luminance error of the last SH fit. */
+    private m_vfogSkyShError = NaN;
+    private m_vfogSkyShErrorMean = NaN;
+    private readonly m_vfogSkyScratch = new THREE.Vector3();
+    private readonly m_vfogScratchSize = new THREE.Vector2();
+    private readonly m_vfogScratchDisplay = new THREE.Vector2();
+    private readonly m_vfogScratchMatrix = new THREE.Matrix4();
+    private readonly m_vfogScratchPosition = new THREE.Vector3();
+    private readonly m_vfogScratchDirection = new THREE.Vector3();
+    private readonly m_vfogScratchUnit = new THREE.Vector3();
     // `atmosphere.heightFog.secondFog` — UE `SecondFogData` (the second line
     // integral of the same ExponentialHeightFog). Density 0 keeps it out.
     private m_heightFogSecondDensity: number = 0;
@@ -190,6 +312,13 @@ export class AtmosphereSystem {
     // read-back (`getState`) — the prepared instances lose the geographic
     // centers, rotation and original color strings.
     private m_localFogVolumesSource: LocalFogVolumeConfig[] = [];
+    // `atmosphere.fogVolumes` — declarative MD_Volume equivalents prepared as
+    // camera-relative ENU instances. The empty ↔ non-empty transition needs no
+    // rebuild (the froxel loop is count-gated); the `volumetricFog.fogVolumes`
+    // switch is the structural one.
+    private m_fogVolumeInstances: FogVolumeInstance[] = [];
+    private m_fogVolumesSource: FogVolumeConfig[] = [];
+    private m_fogVolumesWarned: boolean = false;
     // The constructor-time context cannot compute its LUTs (the renderer does
     // not exist yet); `update()` computes them once on the first ready frame.
     private m_lutBootstrapDone: boolean = false;
@@ -448,11 +577,19 @@ export class AtmosphereSystem {
             vrm.onNeedsRender = () => {
                 this.mapView.update();
             };
+            // The froxel node's uniform bundle lives outside the atmosphere
+            // renderGroup; feed it from this system every rendered frame.
+            vrm.onVolumetricFogFrame = (manager, renderCamera) => {
+                this.feedVolumetricFog(manager, renderCamera);
+            };
             this.mapView.mapRenderingManager.viewRenderManager = vrm;
             this.mapView.mapRenderingManager.syncPostEffectsToVRM();
-            // VRM now exists — push any cloud config that updateOptions()
-            // received earlier (it had no VRM to apply to at that time).
+            // VRM now exists — push any config that updateOptions() received
+            // earlier (it had no VRM to apply to at that time). Both the cloud
+            // node and the fog knobs are latched: the theme is usually loaded
+            // before init2() creates the VRM.
             this.applyCloudConfig();
+            this.syncVolumetricFogConfig();
 
             const cam = this.mapView.getRteCamera();
             this.mapView.mapRenderingManager.setTranslucentRenderer(
@@ -636,6 +773,11 @@ export class AtmosphereSystem {
                 }
             }
         }
+
+        if (this.m_vfogEnabled) {
+            this.ensureVfogProbe();
+            this.refreshVfogProbe();
+        }
     }
 
     updateOptions(options?: AtmosphereThemeConfig): void {
@@ -689,7 +831,9 @@ export class AtmosphereSystem {
             }
         }
         this.updateHeightFog(options?.heightFog);
+        this.updateVolumetricFog(options?.volumetricFog);
         this.updateLocalFogVolumes(options?.localFogVolumes);
+        this.updateFogVolumes(options?.fogVolumes);
         if (
             options?.aerialPerspective !== undefined &&
             typeof options.aerialPerspective === "object"
@@ -1041,6 +1185,7 @@ export class AtmosphereSystem {
         const vrmClouds = vrm?.config.clouds;
         const vrmHeightFog = vrm?.config.heightFog;
         const vrmLocalFog = vrm?.config.localFogVolumes;
+        const vrmFogVolumes = vrm?.config.volumetricFog?.fogVolumes;
         const colorToHex = (value: THREE.Color): string =>
             `#${value.getHexString(THREE.SRGBColorSpace)}`;
 
@@ -1116,6 +1261,14 @@ export class AtmosphereSystem {
                 volumes: JSON.parse(
                     JSON.stringify(this.m_localFogVolumesSource)
                 ) as LocalFogVolumeConfig[]
+            },
+            fogVolumes: {
+                enabled:
+                    vrmFogVolumes !== false &&
+                    effective &&
+                    this.m_vfogEnabled &&
+                    this.m_fogVolumeInstances.length > 0,
+                volumes: JSON.parse(JSON.stringify(this.m_fogVolumesSource)) as FogVolumeConfig[]
             },
             flags: {
                 showGround: this.m_showGround,
@@ -1409,6 +1562,7 @@ export class AtmosphereSystem {
         const desiredAerial = effective;
         const desiredClouds = effective && this.m_cloudsEnabled;
         const desiredHeightFog = effective && this.m_heightFogEnabled;
+        const desiredVolumetricFog = effective && this.m_vfogEnabled;
         const desiredLocalFogVolumes = effective && this.m_localFogVolumeInstances.length > 0;
 
         const vrmChanged =
@@ -1417,6 +1571,8 @@ export class AtmosphereSystem {
             vrm.config.aerialPerspective.enabled !== desiredAerial ||
             (vrm.config.clouds != null && vrm.config.clouds.enabled !== desiredClouds) ||
             (vrm.config.heightFog != null && vrm.config.heightFog.enabled !== desiredHeightFog) ||
+            (vrm.config.volumetricFog != null &&
+                vrm.config.volumetricFog.enabled !== desiredVolumetricFog) ||
             (vrm.config.localFogVolumes != null &&
                 vrm.config.localFogVolumes.enabled !== desiredLocalFogVolumes);
 
@@ -1485,6 +1641,9 @@ export class AtmosphereSystem {
             }
             if (vrm.config.heightFog != null) {
                 vrm.config.heightFog.enabled = desiredHeightFog;
+            }
+            if (vrm.config.volumetricFog != null) {
+                vrm.config.volumetricFog.enabled = desiredVolumetricFog;
             }
             if (vrm.config.localFogVolumes != null) {
                 vrm.config.localFogVolumes.enabled = desiredLocalFogVolumes;
@@ -1645,6 +1804,738 @@ export class AtmosphereSystem {
     }
 
     /**
+     * Sync `theme.atmosphere.volumetricFog` into the live state. UE values:
+     * distance 6000 cm (60 m), g 0.2, albedo white, emissive black,
+     * extinction 1, start/near-fade 0; SceneCore.cpp:418/429 clamps g into
+     * [-0.99, 0.99] and extinction to >= 0. All fields except the four
+     * structural knobs are uniform-fed (no pipeline rebuild).
+     */
+    private updateVolumetricFog(fog?: VolumetricFogConfig): void {
+        if (fog == null) return;
+        // Snapshot the structural knobs BEFORE clamping/assigning so the
+        // history-invalidation generation can detect a real change.
+        const prevGridPS = this.m_vfogGridPixelSize;
+        const prevGridZ = this.m_vfogGridSizeZ;
+        const prevFiltering = this.m_vfogFilteringQuality;
+        const prevLocalFogVolumes = this.m_vfogLocalFogVolumes;
+        const prevFogVolumes = this.m_vfogFogVolumes;
+        const prevTemporal = this.m_vfogTemporalReprojection;
+        const prevJitter = this.m_vfogJitter;
+        const prevConservative = this.m_vfogConservativeDepth;
+        const num = (v: number | undefined, fallback: number, min: number): number =>
+            Math.max(min, finiteOr(v, fallback, min));
+        if (fog.enabled !== undefined) {
+            this.m_vfogEnabled = fog.enabled === true;
+        }
+        this.m_vfogDistance = num(fog.distance, this.m_vfogDistance, 0);
+        this.m_vfogStartDistance = num(fog.startDistance, this.m_vfogStartDistance, 0);
+        this.m_vfogNearFadeInDistance = num(
+            fog.nearFadeInDistance,
+            this.m_vfogNearFadeInDistance,
+            0
+        );
+        this.m_vfogScatteringDistribution = Math.max(
+            -0.99,
+            Math.min(0.99, finiteOr(fog.scatteringDistribution, this.m_vfogScatteringDistribution))
+        );
+        this.m_vfogExtinctionScale = num(fog.extinctionScale, this.m_vfogExtinctionScale, 0);
+        this.m_vfogGridPixelSize = Math.max(
+            4,
+            Math.min(64, Math.round(finiteOr(fog.gridPixelSize, this.m_vfogGridPixelSize)))
+        );
+        this.m_vfogGridSizeZ = Math.max(
+            8,
+            Math.min(256, Math.round(finiteOr(fog.gridSizeZ, this.m_vfogGridSizeZ)))
+        );
+        this.m_vfogFilteringQuality = Math.max(
+            0,
+            Math.min(2, Math.round(finiteOr(fog.filteringQuality, this.m_vfogFilteringQuality)))
+        );
+        if (fog.localFogVolumes !== undefined) {
+            this.m_vfogLocalFogVolumes = fog.localFogVolumes === true;
+        }
+        if (fog.fogVolumes !== undefined) {
+            this.m_vfogFogVolumes = fog.fogVolumes === true;
+        }
+        // Card 07 defaults: temporal/jitter/conservative on, weight .9.
+        if (fog.temporalReprojection !== undefined) {
+            this.m_vfogTemporalReprojection = fog.temporalReprojection === true;
+        }
+        if (fog.jitter !== undefined) this.m_vfogJitter = fog.jitter === true;
+        if (fog.conservativeDepth !== undefined) {
+            this.m_vfogConservativeDepth = fog.conservativeDepth === true;
+        }
+        if (fog.historyWeight !== undefined) {
+            this.m_vfogHistoryWeight = Math.max(0, Math.min(1, finiteOr(fog.historyWeight, 0.9)));
+        }
+        if (fog.healingFrames !== undefined) {
+            this.m_vfogHealingFrames = Math.max(
+                0,
+                Math.min(120, Math.round(finiteOr(fog.healingFrames, 12)))
+            );
+        }
+        if (
+            prevGridPS !== this.m_vfogGridPixelSize ||
+            prevGridZ !== this.m_vfogGridSizeZ ||
+            prevFiltering !== this.m_vfogFilteringQuality ||
+            prevLocalFogVolumes !== this.m_vfogLocalFogVolumes ||
+            prevFogVolumes !== this.m_vfogFogVolumes ||
+            prevTemporal !== this.m_vfogTemporalReprojection ||
+            prevJitter !== this.m_vfogJitter ||
+            prevConservative !== this.m_vfogConservativeDepth
+        ) {
+            // A rebuilt froxel node has fresh, uninitialized history textures.
+            this.m_vfogStructureGen++;
+        }
+        if (typeof fog.albedo === "string") {
+            this.m_vfogAlbedo = parseThemeColor(fog.albedo, this.m_vfogAlbedo);
+        }
+        if (typeof fog.emissive === "string") {
+            this.m_vfogEmissive = parseThemeColor(fog.emissive, this.m_vfogEmissive);
+        }
+        this.syncVolumetricFogConfig();
+    }
+
+    /**
+     * Mirror the clamped state into the VRM config. Structural changes bump
+     * needsUpdate (a fresh froxel grid is allocated at build time); value
+     * changes go through applyUniformParams only. The enabled flag is also
+     * reconciled by applyAtmosphereEnabled (atmosphere/projection gating).
+     */
+    private syncVolumetricFogConfig(): void {
+        const vrm = this.mapView?.mapRenderingManager?.viewRenderManager;
+        if (vrm == null || vrm.config.volumetricFog == null) return;
+        const c = vrm.config.volumetricFog;
+        const effective = this.m_atmosphereEnabled && this.isSpherical && this.m_vfogEnabled;
+        const structuralChanged =
+            c.enabled !== effective ||
+            c.gridPixelSize !== this.m_vfogGridPixelSize ||
+            c.gridSizeZ !== this.m_vfogGridSizeZ ||
+            c.filteringQuality !== this.m_vfogFilteringQuality ||
+            c.localFogVolumes !== this.m_vfogLocalFogVolumes ||
+            c.fogVolumes !== this.m_vfogFogVolumes ||
+            c.temporalReprojection !== this.m_vfogTemporalReprojection ||
+            c.jitter !== this.m_vfogJitter ||
+            c.conservativeDepth !== this.m_vfogConservativeDepth;
+        c.enabled = effective;
+        c.gridPixelSize = this.m_vfogGridPixelSize;
+        c.gridSizeZ = this.m_vfogGridSizeZ;
+        c.filteringQuality = this.m_vfogFilteringQuality;
+        c.localFogVolumes = this.m_vfogLocalFogVolumes;
+        c.fogVolumes = this.m_vfogFogVolumes;
+        c.temporalReprojection = this.m_vfogTemporalReprojection;
+        c.jitter = this.m_vfogJitter;
+        c.conservativeDepth = this.m_vfogConservativeDepth;
+        c.historyWeight = this.m_vfogHistoryWeight;
+        c.distance = this.m_vfogDistance;
+        c.startDistance = this.m_vfogStartDistance;
+        c.nearFadeInDistance = this.m_vfogNearFadeInDistance;
+        c.scatteringDistribution = this.m_vfogScatteringDistribution;
+        c.albedo = `#${this.m_vfogAlbedo.getHexString()}`;
+        c.emissive = `#${this.m_vfogEmissive.getHexString()}`;
+        c.extinctionScale = this.m_vfogExtinctionScale;
+        if (structuralChanged) {
+            vrm.needsUpdate = true;
+            this.mapView.update();
+        }
+        vrm.applyUniformParams();
+    }
+
+    /**
+     * Plan B sky-light production: sample the atmosphere LUTs ONCE into a
+     * 2x1 float target — texel 0 = sun illuminance at the camera, texel 1 =
+     * indirect sky luminance in the representative (camera-forward)
+     * sky direction — then cache the values on the CPU. UE's SkyLightColor is a
+     * single color uniform, so this representative-direction radiance is its
+     * equivalent. A GPU-side per-froxel LUT lookup (plan A) is deferred to M3.
+     * Re-reads only when the sun or view direction changes measurably.
+     */
+    private ensureVfogProbe(): void {
+        const ctx = this.m_atmosphereContext;
+        const renderer = this.mapView.renderer as Renderer & { _initialized?: boolean };
+        if (
+            this.m_vfogProbeFailed ||
+            !this.m_vfogEnabled ||
+            !this.m_lutBootstrapDone ||
+            ctx == null ||
+            renderer == null ||
+            renderer._initialized === false
+        ) {
+            return;
+        }
+        if (this.m_vfogProbeContext === ctx && this.m_vfogProbeTarget != null) return;
+        this.m_vfogProbeTarget?.dispose();
+        this.m_vfogProbeMaterial?.dispose();
+        this.m_vfogProbeContext = ctx;
+
+        const target = new THREE.RenderTarget(VF_SKY_PROBE_PIXELS, 1, {
+            type: THREE.FloatType,
+            depthBuffer: false,
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter
+        });
+        const sunDirection = uniform(new THREE.Vector3(0, 1, 0), "vec3");
+        const cameraUnit = uniform(new THREE.Vector3(1, 0, 0), "vec3");
+        const viewDirection = uniform(new THREE.Vector3(0, 0, -1), "vec3");
+        const sunIntensity = uniform(1, "float");
+        // One pixel per probe slot: 0 = sun illuminance, the rest evaluate the
+        // sky along probeDirs[k]. A single draw — per-draw viewport/scissor
+        // changes do not take effect inside one render pass on this backend.
+        const probeDirs = uniformArray(
+            Array.from({ length: VF_SKY_PROBE_PIXELS }, () => new THREE.Vector3(0, 1, 0)),
+            "vec3"
+        );
+        const p = ctx.parametersNode;
+        const transmittance = ctx.lutNode.getTextureNode("transmittance");
+        const material = new THREE.NodeMaterial();
+        material.toneMapped = false;
+        material.fragmentNode = Fn(() => {
+            const radius = cameraUnit.length();
+            const cosLight = cameraUnit.dot(sunDirection).div(radius);
+            const sun = p.solarIrradiance
+                .mul(getTransmittanceToSun(transmittance, radius, cosLight))
+                .mul(p.sunRadianceToLuminance)
+                .mul(p.luminanceScale)
+                .mul(sunIntensity);
+            // Pixel k (top-left origin, QuadMesh.uv()) addresses slot k; dynamic
+            // indexing of a uniform array is valid in a fragment shader.
+            const slot = int(screenUV.x.mul(float(VF_SKY_PROBE_PIXELS)))
+                .clamp(0, VF_SKY_PROBE_PIXELS - 1)
+                .toVar("vfogProbeSlot");
+            const probeDir = probeDirs.element(slot).toVar("vfogProbeDir");
+            const sky = getIndirectLuminance(cameraUnit, probeDir, vec2(0), sunDirection).get(
+                "luminance"
+            );
+            return select(slot.lessThan(1), vec4(sun, 1), vec4(sky, 1));
+        })();
+        const quad = new THREE.QuadMesh();
+        quad.material = material;
+        this.m_vfogProbeTarget = target;
+        this.m_vfogProbeMaterial = material;
+        this.m_vfogProbeQuad = quad;
+        this.m_vfogProbeUniforms = { sunDirection, cameraUnit, viewDirection, sunIntensity, probeDirs };
+    }
+
+    /** Dispatch the cached LUT readback when the sun/view direction changed. */
+    private refreshVfogProbe(): void {
+        if (this.m_vfogProbePending || this.m_vfogProbeFailed) return;
+        const ctx = this.m_atmosphereContext;
+        const target = this.m_vfogProbeTarget;
+        const quad = this.m_vfogProbeQuad;
+        const uniforms = this.m_vfogProbeUniforms;
+        const renderer = this.mapView.renderer as Renderer & { _initialized?: boolean };
+        if (
+            ctx == null ||
+            target == null ||
+            quad == null ||
+            uniforms == null ||
+            renderer == null ||
+            renderer._initialized === false ||
+            this.m_vfogFramesSinceLut < 3
+        ) {
+            return;
+        }
+        const sun = ctx.sunDirectionECEF?.value as THREE.Vector3 | undefined;
+        if (sun == null) return;
+        const camera = this.mapView.camera;
+        const position = (ctx._overrideCameraPositionECEF ?? camera.position) as THREE.Vector3;
+        // The representative direction must be a bright SKY direction: the
+        // camera forward at a tilted map view points into the ground, and the
+        // zenith is much dimmer than the horizon in this atmospheric model.
+        // Project the sun onto the local horizon and tip it slightly upward:
+        // that reads as the warm hemisphere UE bakes into SkyLightColor.
+        // Local ENU basis at the camera — the SH rows are fitted in this frame.
+        const up = this.m_vfogScratchPosition.copy(position).normalize();
+        const east = this.m_vfogSkyEast.set(0, 0, 1).cross(up);
+        if (east.lengthSq() < 1e-10) east.set(1, 0, 0);
+        east.normalize();
+        const north = this.m_vfogSkyNorth.crossVectors(up, east);
+        this.m_vfogSkyUp.copy(up);
+        // Refresh keys: the sun moved, or the camera moved far enough that the
+        // local frame / LUT position changed. (The analytic fog re-evaluates its
+        // sky lookup per pixel; the fit is its band-limited equivalent.)
+        const threshold = 0.01;
+        const positionThreshold = 2000;
+        if (
+            sun.distanceToSquared(this.m_vfogProbeSunKey) < threshold * threshold &&
+            position.distanceToSquared(this.m_vfogProbePosKey) <
+                positionThreshold * positionThreshold
+        ) {
+            return;
+        }
+        const worldToUnit = ctx.parameters.worldToUnit;
+        uniforms.sunDirection.value.copy(sun);
+        uniforms.cameraUnit.value.copy(position).multiplyScalar(worldToUnit);
+        uniforms.sunIntensity.value = this.m_sunIntensity;
+        this.m_vfogProbeSunKey.copy(sun);
+        this.m_vfogProbePosKey.copy(position);
+
+        this.m_vfogProbePending = true;
+        const saved = THREE.RendererUtils.resetRendererState(renderer);
+        renderer.setRenderTarget(target);
+        // Probe slots 1..N: direction k - 1 (mirrored above the horizon) in ECEF.
+        const dirs = uniforms.probeDirs.array;
+        dirs[0].set(0, 1, 0);
+        for (let k = 1; k < VF_SKY_PROBE_PIXELS; ++k) {
+            const enu = this.vfogSkyProbeEnu(k - 1, this.m_vfogSkyScratch);
+            dirs[k]
+                .set(0, 0, 0)
+                .addScaledVector(east, enu.x)
+                .addScaledVector(north, enu.y)
+                .addScaledVector(up, enu.z)
+                .normalize();
+        }
+        quad.render(renderer);
+        renderer.setRenderTarget(null);
+        THREE.RendererUtils.restoreRendererState(renderer, saved);
+        void renderer.readRenderTargetPixelsAsync(target, 0, 0, VF_SKY_PROBE_PIXELS, 1).then(
+            (pixels: TypedArray) => {
+                this.m_vfogProbePending = false;
+                if (!(pixels instanceof Float32Array)) {
+                    console.error(
+                        "AtmosphereSystem: volumetric fog probe readback did not return a Float32Array"
+                    );
+                    this.m_vfogProbeFailed = true;
+                    return;
+                }
+                const data = pixels;
+                if (
+                    data == null ||
+                    data.length < VF_SKY_PROBE_PIXELS * 4 ||
+                    data.some((v: number) => !Number.isFinite(v) || v < 0)
+                ) {
+                    this.m_vfogProbeFailed = true;
+                    return;
+                }
+                this.m_vfogProbeSun.set(data[0], data[1], data[2]);
+                this.applyVfogSkyShFit(data);
+                this.mapView.update();
+            },
+            () => {
+                // Keep the last cached values; the next direction change
+                // retries instead of spamming a failing readback.
+                this.m_vfogProbePending = false;
+                this.m_vfogProbeFailed = true;
+            }
+        );
+    }
+
+    /**
+     * Per-frame feed of the froxel node's independent uniforms. Everything
+     * here is CPU numeric state — compute dispatches do not refresh the
+     * atmosphere renderGroup, so none of these may be read from it blindly.
+     */
+    private feedVolumetricFog(vrm: ViewRenderManager, camera: THREE.PerspectiveCamera): void {
+        const node = vrm.volumetricFogNode;
+        const ctx = this.m_atmosphereContext;
+        const renderer = this.mapView.renderer as Renderer;
+        if (node == null || ctx == null || renderer == null) return;
+        const u = node.uniforms;
+        // Same unit scale the analytic height fog uses for its CSM matrices —
+        // the compute kernel folds it into every cascade lookup (M2b).
+        u.worldToUnit.value = ctx.parameters.worldToUnit;
+        const geoCamera = this.mapView.camera;
+        const viewToEcef = this.m_vfogScratchMatrix.multiplyMatrices(
+            ctx.matrixWorldToECEF.value,
+            geoCamera.matrixWorld
+        );
+        const position = (ctx._overrideCameraPositionECEF ?? geoCamera.position) as THREE.Vector3;
+        // The projection/view matrices are captured BEFORE FSR's beginFrame
+        // jitter lands (VRM calls this hook ahead of it), so they are
+        // unjittered like UE's `UnjitteredPrevTranslatedWorldToClip`.
+
+        const start = Math.max(0, this.m_vfogStartDistance);
+        const maxDistance = Math.max(0, start + this.m_vfogDistance);
+        const viewRect = vrm.getScenePassSize(this.m_vfogScratchSize);
+        const display = renderer.getDrawingBufferSize(this.m_vfogScratchDisplay);
+
+        // ---- M2a history validity (UE cpp:1617-1626, on-demand adaptation) ----
+        const hasPrev = this.m_vfogFrame > 0 && Number.isFinite(this.m_vfogPrevCameraECEF.x);
+        // A camera cut is a DISCONTINUOUS jump, not ordinary smooth motion
+        // (reprojection handles the latter). Thresholds are deliberately wide.
+        const cameraCut =
+            hasPrev &&
+            (position.distanceToSquared(this.m_vfogPrevCameraECEF) > 50000 * 50000 ||
+                this.matrixRotationJump(viewToEcef, this.m_vfogPrevViewToECEF) > 0.5);
+        // UE cpp:2034-2045 keeps the history across view-size changes by
+        // expressing the lookup in the previous view's extent (FSR dynamic
+        // resolution moves the scene-pass rect on every step). Only a capacity
+        // change — the drawing buffer resized, which reallocates the 3D volumes
+        // and leaves the history undefined — invalidates it.
+        const capacityChanged =
+            hasPrev &&
+            (this.m_vfogPrevDisplay.x !== display.x || this.m_vfogPrevDisplay.y !== display.y);
+        const structureChanged = this.m_vfogLastStructureGen !== this.m_vfogStructureGen;
+        this.m_vfogHistoryValid =
+            this.m_vfogTemporalReprojection &&
+            hasPrev &&
+            !cameraCut &&
+            !capacityChanged &&
+            !structureChanged;
+        u.historyValid.value = this.m_vfogHistoryValid ? 1 : 0;
+
+        // M3 engine adaptation of UE's continuous-realtime history gate:
+        // on-demand rendering stops the rAF loop as soon as the scene is
+        // static, which would freeze the noisy 4-supersample, no-history
+        // frame after a cut/resize/rebuild. Camera motion is a softer reset
+        // (reprojection handles it) but explicit healing still guarantees
+        // convergence after the user lets go. The hook is the same one the
+        // LUT / cloud async paths use: mapView.update() sets updatePending so
+        // isDynamicFrame keeps requesting frames until the counter is full.
+        const cameraMoved =
+            hasPrev &&
+            (position.distanceToSquared(this.m_vfogPrevCameraECEF) > 0.01 * 0.01 ||
+                this.matrixRotationJump(viewToEcef, this.m_vfogPrevViewToECEF) > 1e-4);
+        if (this.m_vfogTemporalReprojection) {
+            if (!this.m_vfogHistoryValid || cameraMoved) {
+                node.framesSinceHistoryInvalid = 0;
+            } else {
+                node.framesSinceHistoryInvalid++;
+            }
+            if (node.framesSinceHistoryInvalid < this.m_vfogHealingFrames) {
+                vrm.onNeedsRender?.();
+            }
+        }
+
+        // Fold P_prev × R_prev⁻¹ × R_current into one mat4 and the ECEF camera
+        // delta into a clip offset. No 6.4e6 m ECEF subtraction in the shader.
+        if (this.m_vfogTemporalReprojection) {
+            this.m_vfogScratchRotInv.copy(this.m_vfogPrevViewToECEF).invert();
+            this.m_vfogScratchReprojection
+                .multiplyMatrices(this.m_vfogPrevProj, this.m_vfogScratchRotInv)
+                .multiply(viewToEcef);
+            if (hasPrev) {
+                this.m_vfogScratchDelta.copy(position).sub(this.m_vfogPrevCameraECEF);
+                this.m_vfogScratchClipOffset
+                    .set(
+                        this.m_vfogScratchDelta.x,
+                        this.m_vfogScratchDelta.y,
+                        this.m_vfogScratchDelta.z,
+                        0
+                    )
+                    .applyMatrix4(
+                        this.m_vfogScratchVP.multiplyMatrices(
+                            this.m_vfogPrevProj,
+                            this.m_vfogScratchRotInv
+                        )
+                    );
+            } else {
+                this.m_vfogScratchClipOffset.set(0, 0, 0, 0);
+            }
+            u.prevReprojectionMatrix.value.copy(this.m_vfogScratchReprojection);
+            u.prevReprojectionOffset.value.copy(this.m_vfogScratchClipOffset);
+        }
+
+        u.matrixViewToECEF.value.copy(viewToEcef);
+        u.matrixECEFToView.value.copy(viewToEcef).invert();
+        u.projectionMatrix.value.copy(camera.projectionMatrix);
+        u.inverseProjectionMatrix.value.copy(camera.projectionMatrixInverse);
+        const d = invDeviceZFromThreeProjection(camera.projectionMatrix);
+        const inv = createInvDeviceZToWorldZTransform(d.depthMul, d.depthAdd);
+        u.invDeviceZToWorldZTransform.value.set(inv.c0, inv.c1, inv.c2, inv.c3);
+
+        u.cameraPositionECEF.value.copy(position);
+
+        // ---- P2: froxel LFV injection uniforms ----
+        // Same ordered instance set the analytic LFV pass consumes (UE's
+        // per-view priority/distance sort with the engine's 16-slot capacity).
+        // The centre is subtracted in JS double precision and only then stored
+        // into f32 uniforms: an ECEF absolute value has ~0.5 m f32 ulp.
+        const orderedLfvs = orderLocalFogVolumes(this.m_localFogVolumeInstances, position);
+        u.lfvCount.value = orderedLfvs.length;
+        for (let i = 0; i < orderedLfvs.length; ++i) {
+            const instance = orderedLfvs[i];
+            (u.lfvCenterRel.array[i] as THREE.Vector3).copy(instance.centerECEF).sub(position);
+            (u.lfvInvTransform.array[i] as THREE.Matrix4).copy(instance.invTransform);
+            (u.lfvParams.array[i] as THREE.Vector4).set(
+                instance.radialFogDensity,
+                instance.heightFogDensity,
+                instance.safeFalloff,
+                instance.heightFogOffset
+            );
+            (u.lfvParams2.array[i] as THREE.Vector4).set(
+                instance.startDistance,
+                instance.radius,
+                instance.phaseG,
+                0
+            );
+            (u.lfvAlbedo.array[i] as THREE.Vector3).copy(instance.albedo);
+            (u.lfvEmissive.array[i] as THREE.Vector3).copy(instance.emissive);
+        }
+
+        // ---- P3: declarative fog volume injection uniforms (MD_Volume) ----
+        // Same priority/distance packing as LFV (UE's packing key). The centre
+        // is subtracted in JS double precision before the f32 upload. All
+        // per-volume fields share ONE vec4 array (WebGPU caps a shader stage at
+        // 12 uniform buffers); polygon vertices are re-packed in the SAME order
+        // so the kernel's slot-5 zw range always matches the instance.
+        const orderedFvs = orderFogVolumes(this.m_fogVolumeInstances, position, FOG_VOLUME_MAX);
+        const packed = u.fvPacked.array as THREE.Vector4[];
+        let vertexCursor = 0;
+        let fvWritten = 0;
+        const fvVertexCapacity = FOG_VOLUME_MAX * FOG_VOLUME_MAX_VERTICES;
+        for (let i = 0; i < orderedFvs.length; ++i) {
+            const instance = orderedFvs[i];
+            const vertexCount = instance.vertices.length;
+            if (vertexCursor + vertexCount > fvVertexCapacity) break;
+            const base = i * FOG_VOLUME_STRIDE_VEC4;
+            const e = instance.toLocal.elements;
+            packed[base].set(
+                instance.centerECEF.x - position.x,
+                instance.centerECEF.y - position.y,
+                instance.centerECEF.z - position.z,
+                instance.shapeCode
+            );
+            // Column-major mat4: columns 0..2 are the rotation; column 3 is
+            // translation-free and never referenced (kernel input w = 0).
+            packed[base + 1].set(e[0], e[1], e[2], e[3]);
+            packed[base + 2].set(e[4], e[5], e[6], e[7]);
+            packed[base + 3].set(e[8], e[9], e[10], e[11]);
+            packed[base + 4].set(
+                instance.boundsRadius,
+                instance.minAltitude,
+                instance.maxAltitude,
+                0
+            );
+            packed[base + 5].set(
+                instance.extinction,
+                instance.invert ? 1 : 0,
+                vertexCursor,
+                vertexCount
+            );
+            packed[base + 6].set(instance.halfSize.x, instance.halfSize.y, instance.halfSize.z, 0);
+            packed[base + 7].set(instance.albedo.x, instance.albedo.y, instance.albedo.z, 0);
+            packed[base + 8].set(instance.emissive.x, instance.emissive.y, instance.emissive.z, 0);
+            for (let v = 0; v < vertexCount; ++v) {
+                (u.fvVertices.array[vertexCursor + v] as THREE.Vector2).copy(
+                    instance.vertices[v]
+                );
+            }
+            vertexCursor += vertexCount;
+            fvWritten++;
+        }
+        u.fvCount.value = fvWritten;
+
+        let height = ctx.cameraHeight?.value ?? 0;
+        if (!Number.isFinite(height) || Math.abs(height) < 1e-6) {
+            // The context's onRenderUpdate value is one frame behind on the
+            // first render; fall back to the geocentric radius difference.
+            height = Math.max(0, position.length() - ctx.parameters.bottomRadius);
+        }
+        u.cameraHeight.value = height;
+
+        // Reversed-depth linearization: deviceZ = A + B/viewZ with
+        // A = -projection[10], B = projection[14]; linear = B/(deviceZ - A).
+        const e = camera.projectionMatrix.elements;
+        const depthUniforms = vrm.volumetricFogDepthUniforms;
+        if (depthUniforms != null) {
+            depthUniforms.a.value = e[14];
+            depthUniforms.b.value = -e[10];
+        }
+
+        const fog = ctx.heightFogParams.value;
+        const second = ctx.heightFogSecondParams.value;
+        u.fogDensity0.value = fog.x;
+        u.fogFalloff0.value = fog.y;
+        u.fogHeight0.value = fog.z;
+        u.fogDensity1.value = second.x;
+        u.fogFalloff1.value = second.y;
+        u.fogHeight1.value = second.z;
+
+        const sun = ctx.sunDirectionECEF?.value as THREE.Vector3 | undefined;
+        if (sun != null) u.sunDirection.value.copy(sun);
+        u.sunIlluminance.value.copy(this.m_vfogProbeSun);
+        // UE sky term `SkyLightColor × GetSkySHDiffuseSimple(CV × -g)`
+        // (VolumetricFog.usf:991-1051). Once the sky probe has been read back,
+        // the skySh rows carry an L1 fit of the LUT sky radiance in the local
+        // ENU frame and skyLight is 1. Before the first readback the neutral
+        // fallback applies: unit SH (row 0 = (1,1,1)) × a single color, which is
+        // UE's literal single-SkyLightColor form.
+        const fitted = this.m_vfogSkyShReady;
+        u.skyLight.value.set(
+            fitted ? 1 : this.m_vfogProbeSky.r,
+            fitted ? 1 : this.m_vfogProbeSky.g,
+            fitted ? 1 : this.m_vfogProbeSky.b
+        );
+        u.skyShEast.value.copy(this.m_vfogSkyEast);
+        u.skyShNorth.value.copy(this.m_vfogSkyNorth);
+        u.skyShUp.value.copy(this.m_vfogSkyUp);
+        u.skyVolumetricIntensity.value = this.m_heightFogSkyLightInfluence;
+        u.skyVisibility.value = 1;
+        for (let i = 0; i < 9; ++i) {
+            const row = u.skySh.array[i] as THREE.Vector4;
+            // Basis 0 is the constant term, so the fallback is a unit sky.
+            if (i === 0) row.set(1, 1, 1, 0);
+            else row.set(0, 0, 0, 0);
+            if (fitted) row.copy(this.m_vfogSkyShRows[i]);
+        }
+        node.skyShFitError = this.m_vfogSkyShError;
+        node.skyShFitErrorMean = this.m_vfogSkyShErrorMean;
+
+        node.prepare({
+            viewRectSize: { x: viewRect.x, y: viewRect.y },
+            displaySize: { x: display.x, y: display.y },
+            prevViewRectSize: hasPrev
+                ? { x: this.m_vfogPrevViewRect.x, y: this.m_vfogPrevViewRect.y }
+                : { x: viewRect.x, y: viewRect.y },
+            nearPlane: camera.near,
+            // Grid Z spans the FOG range, not the 4000 km camera far plane
+            // (same convention as the kernel bench).
+            farPlane: maxDistance,
+            startDistance: start,
+            maxDistance,
+            frameNumber: this.m_vfogFrame++,
+            // M2a cvars — the bench omits these and keeps M1's jitter/history off.
+            jitter: this.m_vfogJitter,
+            temporalReprojection: this.m_vfogTemporalReprojection,
+            historyWeight: this.m_vfogHistoryWeight,
+            conservativeDepth: this.m_vfogConservativeDepth
+        });
+        // `prepare()` seeds prevResourceGridSize with the CURRENT grid; restore
+        // the previous frame's value for FixupHistoryUV's gather (card 04 :14).
+        if (hasPrev) {
+            u.prevResourceGridSize.value.copy(this.m_vfogPrevResourceGrid);
+        }
+        const mapping = node.gridMapping;
+        if (mapping != null) {
+            this.m_vfogPrevResourceGrid.set(mapping.resourceGrid.x, mapping.resourceGrid.y);
+        }
+
+        // Latch this frame's transforms for the next frame's reprojection.
+        this.m_vfogPrevProj.copy(camera.projectionMatrix);
+        this.m_vfogPrevViewToECEF.copy(viewToEcef);
+        this.m_vfogPrevCameraECEF.copy(position);
+        this.m_vfogPrevViewRect.set(viewRect.x, viewRect.y);
+        this.m_vfogPrevDisplay.set(display.x, display.y);
+        this.m_vfogLastStructureGen = this.m_vfogStructureGen;
+        this.m_vfogFramesSinceLut++;
+    }
+
+    /**
+     * Probe direction k in the camera's local ENU frame, on an equal-area ring
+     * grid over the UPPER hemisphere: a below-horizon lookup of the analytic
+     * fog is mirrored above the horizon (HeightFogTsl.ts `skyRay`), so the
+     * fitted function only lives there. Held-out directions (k ≥ the fitted
+     * count) sit half a ring step off the fitted grid.
+     */
+    private vfogSkyProbeEnu(k: number, out: THREE.Vector3): THREE.Vector3 {
+        const heldOut = k >= VF_SKY_SH_SAMPLES;
+        const i = heldOut ? k - VF_SKY_SH_SAMPLES : k;
+        const ring = Math.floor(i / VF_SKY_SH_PER_RING);
+        const col = i % VF_SKY_SH_PER_RING;
+        // Equal-area rings: sin(elevation) uniformly spaced on (0, 1).
+        const z = (ring + 0.5) / VF_SKY_SH_RINGS;
+        const r = Math.sqrt(Math.max(0, 1 - z * z));
+        const az = ((col + (heldOut ? 0.5 : 0) + ring * 0.5) / VF_SKY_SH_PER_RING) * Math.PI * 2;
+        return out.set(Math.cos(az) * r, Math.sin(az) * r, z);
+    }
+
+    /** Real SH bases up to band 2 of a unit direction, unnormalized. */
+    private vfogSkyBasis(d: THREE.Vector3, out: number[]): number[] {
+        const { x, y, z } = d;
+        out[0] = 1;
+        out[1] = x;
+        out[2] = y;
+        out[3] = z;
+        out[4] = x * y;
+        out[5] = y * z;
+        out[6] = z * x;
+        out[7] = x * x - y * y;
+        out[8] = 3 * z * z - 1;
+        return out;
+    }
+
+    /**
+     * Reduce the sky probe to UE's `SkyLightColor × GetSkySHDiffuseSimple(dir)`
+     * form: a least-squares band-2 SH fit of the sampled radiance in the local
+     * ENU frame. Row r holds the RGB coefficients of basis r, which the kernel
+     * sums against the same bases of `CV × -g`. The held-out samples give the
+     * fit error (the fit is band-limited, so this is the model error, not noise).
+     */
+    private applyVfogSkyShFit(data: Float32Array): void {
+        const nB = VF_SKY_SH_BASES;
+        // Normal equations of the SH bases over the fitted samples.
+        const a = Array.from({ length: nB }, () => new Array<number>(nB).fill(0));
+        const b = Array.from({ length: nB }, () => [0, 0, 0]);
+        const phi = new Array<number>(nB).fill(0);
+        for (let k = 0; k < VF_SKY_SH_SAMPLES; ++k) {
+            this.vfogSkyBasis(this.vfogSkyProbeEnu(k, this.m_vfogSkyScratch), phi);
+            const o = (k + 1) * 4;
+            for (let i = 0; i < nB; ++i) {
+                for (let j = 0; j < nB; ++j) a[i][j] += phi[i] * phi[j];
+                for (let c = 0; c < 3; ++c) b[i][c] += phi[i] * data[o + c];
+            }
+        }
+        const coeff = this.solveLinear(a, b); // coeff[basis][channel]
+        if (coeff == null) return;
+        for (let r = 0; r < nB; ++r) {
+            this.m_vfogSkyShRows[r].set(coeff[r][0], coeff[r][1], coeff[r][2], 0);
+        }
+        // Held-out error on luminance (Rec. 709).
+        let max = 0;
+        let sum = 0;
+        let count = 0;
+        for (let k = VF_SKY_SH_SAMPLES; k < VF_SKY_SH_SAMPLES + VF_SKY_SH_HELD_OUT; ++k) {
+            this.vfogSkyBasis(this.vfogSkyProbeEnu(k, this.m_vfogSkyScratch), phi);
+            const o = (k + 1) * 4;
+            let predicted = 0;
+            let reference = 0;
+            for (let c = 0; c < 3; ++c) {
+                const w = c === 0 ? 0.2126 : c === 1 ? 0.7152 : 0.0722;
+                let v = 0;
+                for (let r = 0; r < nB; ++r) v += coeff[r][c] * phi[r];
+                predicted += w * v;
+                reference += w * data[o + c];
+            }
+            const rel = Math.abs(predicted - reference) / Math.max(reference, 1e-6);
+            max = Math.max(max, rel);
+            sum += rel;
+            count++;
+        }
+        this.m_vfogSkyShError = max;
+        this.m_vfogSkyShErrorMean = sum / Math.max(1, count);
+        this.m_vfogSkyShReady = true;
+    }
+
+    /** Gaussian elimination with partial pivoting on an n x n system, 3 RHS. */
+    private solveLinear(a: number[][], b: number[][]): number[][] | null {
+        const n = a.length;
+        const m = a.map((row, i) => [...row, ...b[i]]);
+        for (let col = 0; col < n; ++col) {
+            let pivot = col;
+            for (let r = col + 1; r < n; ++r) {
+                if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+            }
+            if (Math.abs(m[pivot][col]) < 1e-12) return null;
+            if (pivot !== col) {
+                const t = m[pivot];
+                m[pivot] = m[col];
+                m[col] = t;
+            }
+            const d = m[col][col];
+            for (let c = col; c < n + 3; ++c) m[col][c] /= d;
+            for (let r = 0; r < n; ++r) {
+                if (r === col) continue;
+                const f = m[r][col];
+                if (f === 0) continue;
+                for (let c = col; c < n + 3; ++c) m[r][c] -= f * m[col][c];
+            }
+        }
+        return m.map((row) => row.slice(n));
+    }
+
+    /** Max absolute 3×3 rotation-element jump — a coarse camera-cut detector. */
+    private matrixRotationJump(a: THREE.Matrix4, b: THREE.Matrix4): number {
+        const ea = a.elements;
+        const eb = b.elements;
+        let max = 0;
+        for (const c of [0, 1, 2, 4, 5, 6, 8, 9, 10]) {
+            max = Math.max(max, Math.abs(ea[c] - eb[c]));
+        }
+        return max;
+    }
+
+    /**
      * Rebuild the CPU-side local fog volume instances from the theme
      * (`atmosphere.localFogVolumes`) — the port of UE's
      * `GetLocalFogVolumeViewSortingData` preparation: drop volumes whose
@@ -1757,6 +2648,184 @@ export class AtmosphereSystem {
         this.m_localFogVolumeInstances = instances;
         if (this.m_atmosphereContext != null) {
             this.m_atmosphereContext.localFogVolumeInstances = instances;
+        }
+    }
+
+    /**
+     * Rebuild the CPU-side declarative fog volumes from the theme
+     * (`atmosphere.fogVolumes`). UE's MD_Volume primitive contributes a bounding
+     * sphere plus a material evaluated at each froxel; here the shape is declared
+     * on the theme and projected into ENU meters around its origin. All ECEF
+     * subtraction happens here in JS double precision (an absolute ECEF f32 has
+     * ~0.5 m ulp). Overflow of the fixed uniform arrays is reported once and
+     * the extra entries are dropped — UE itself has no volume-count limit.
+     */
+    private updateFogVolumes(volumes?: FogVolumeConfig[]): void {
+        if (volumes === undefined) return;
+        this.m_fogVolumesSource = JSON.parse(JSON.stringify(volumes)) as FogVolumeConfig[];
+        const instances: FogVolumeInstance[] = [];
+        const projection = this.mapView?.projection;
+        let dropped = Math.max(0, volumes.length - FOG_VOLUME_MAX);
+        if (projection != null && projection.type === ProjectionType.Spherical) {
+            const albedoFallback = new THREE.Color(0xffffff);
+            const emissiveFallback = new THREE.Color(0x000000);
+            for (let vi = 0; vi < Math.min(volumes.length, FOG_VOLUME_MAX); ++vi) {
+                const volume = volumes[vi];
+                const shape = volume?.shape;
+                if (shape == null) continue;
+
+                let longitude = 0;
+                let latitude = 0;
+                let altitude = 0;
+                let minAltitude = 0;
+                let maxAltitude = 0;
+                let shapeCode = FOG_VOLUME_SHAPE_SPHERE;
+                let boundsRadius = 0;
+                const halfSize = new THREE.Vector3();
+                const vertices: THREE.Vector2[] = [];
+
+                if (shape.type === "polygon") {
+                    const ring = shape.coordinates;
+                    if (ring.length < 3) continue;
+                    // Last slot repeats vertex 0 (the closing edge in the kernel).
+                    const maxVertices = FOG_VOLUME_MAX_VERTICES - 1;
+                    dropped += Math.max(0, ring.length - maxVertices);
+                    const count = Math.min(ring.length, maxVertices);
+                    for (let i = 0; i < count; ++i) {
+                        longitude += ring[i].longitude;
+                        latitude += ring[i].latitude;
+                    }
+                    longitude /= count;
+                    latitude /= count;
+                    minAltitude = finiteOr(shape.minAltitude, 0);
+                    maxAltitude = Math.max(minAltitude, finiteOr(shape.maxAltitude, minAltitude));
+                    // Put the origin at the vertical centre of the prism: the
+                    // local altitude range is then symmetric and the default
+                    // bounding sphere is max(horizontal reach, altitude half-width).
+                    altitude = (minAltitude + maxAltitude) / 2;
+                } else {
+                    if (shape.center == null) continue;
+                    longitude = shape.center.longitude;
+                    latitude = shape.center.latitude;
+                    altitude = Number.isFinite(shape.center.altitude)
+                        ? (shape.center.altitude as number)
+                        : 0;
+                    if (shape.type === "sphere") {
+                        // UE PRIMITIVE_SPHERE_MODE: bounds sphere == the shape.
+                        boundsRadius = Math.max(finiteOr(shape.radius, 100), 1e-3);
+                    } else {
+                        shapeCode = FOG_VOLUME_SHAPE_BOX;
+                        halfSize.set(
+                            Math.max(finiteOr(shape.size?.x, 1), 1e-3) / 2,
+                            Math.max(finiteOr(shape.size?.y, 1), 1e-3) / 2,
+                            Math.max(finiteOr(shape.size?.z, 1), 1e-3) / 2
+                        );
+                        // UE OBJECT_BOX_MODE: the sphere bound must contain the
+                        // whole OBB (its half-diagonal).
+                        boundsRadius = halfSize.length();
+                    }
+                }
+                if (!Number.isFinite(longitude) || !Number.isFinite(latitude)) continue;
+
+                const center = projection.projectPoint(
+                    { longitude, latitude, altitude },
+                    new THREE.Vector3()
+                ) as THREE.Vector3;
+                // Same ENU construction the LFV path uses (surface normal, not
+                // ECEF Z), so a volume on a slope keeps a level local frame.
+                const normal = projection.surfaceNormal(center);
+                const up = new THREE.Vector3(normal.x, normal.y, normal.z);
+                if (up.lengthSq() < 1e-12) up.copy(center);
+                up.normalize();
+                const east = new THREE.Vector3(0, 0, 1).cross(up);
+                if (east.lengthSq() < 1e-12) east.set(1, 0, 0).addScaledVector(up, -up.x);
+                east.normalize();
+                const north = new THREE.Vector3().crossVectors(up, east).normalize();
+                // makeBasis stores east/north/up as COLUMNS; transposing makes
+                // them the rows, i.e. an ECEF-direction -> ENU rotation.
+                const toEnu = new THREE.Matrix4().makeBasis(east, north, up).transpose();
+                const toLocal = toEnu.clone();
+
+                if (shape.type === "box") {
+                    const headingRad = THREE.MathUtils.degToRad(finiteOr(shape.heading, 0));
+                    if (headingRad !== 0) {
+                        // Rotate the box axes by heading about Up; the inverse
+                        // rotation takes a world direction into box-local space.
+                        toLocal.premultiply(new THREE.Matrix4().makeRotationZ(-headingRad));
+                    }
+                } else if (shape.type === "polygon") {
+                    shapeCode = FOG_VOLUME_SHAPE_POLYGON;
+                    for (const geo of shape.coordinates.slice(0, FOG_VOLUME_MAX_VERTICES - 1)) {
+                        const ecef = projection.projectPoint(
+                            {
+                                longitude: geo.longitude,
+                                latitude: geo.latitude,
+                                altitude
+                            },
+                            new THREE.Vector3()
+                        ) as THREE.Vector3;
+                        const local = ecef.sub(center).applyMatrix4(toEnu);
+                        vertices.push(new THREE.Vector2(local.x, local.y));
+                    }
+                    if (vertices.length > 0) vertices.push(vertices[0].clone());
+                    let maxHorizontalSq = 0;
+                    for (const vertex of vertices) {
+                        maxHorizontalSq = Math.max(maxHorizontalSq, vertex.lengthSq());
+                    }
+                    const altitudeHalfWidth = (maxAltitude - minAltitude) / 2;
+                    boundsRadius = finiteOr(
+                        shape.boundsRadius,
+                        Math.sqrt(maxHorizontalSq + altitudeHalfWidth * altitudeHalfWidth),
+                        1e-3
+                    );
+                    minAltitude -= altitude;
+                    maxAltitude -= altitude;
+                }
+
+                const albedoColor =
+                    typeof volume.albedo === "string"
+                        ? parseThemeColor(volume.albedo, albedoFallback)
+                        : albedoFallback;
+                const emissiveColor =
+                    typeof volume.emissive === "string"
+                        ? parseThemeColor(volume.emissive, emissiveFallback)
+                        : emissiveFallback;
+                instances.push({
+                    centerECEF: center,
+                    toLocal,
+                    shapeCode,
+                    boundsRadius,
+                    minAltitude,
+                    maxAltitude,
+                    halfSize,
+                    extinction: Math.max(0, finiteOr(volume.extinction, 0)),
+                    invert: volume.invert === true,
+                    vertices,
+                    sortPriority: THREE.MathUtils.clamp(
+                        Math.round(finiteOr(volume.sortPriority, 0)),
+                        -127,
+                        127
+                    ),
+                    albedo: new THREE.Vector3(albedoColor.r, albedoColor.g, albedoColor.b),
+                    emissive: new THREE.Vector3(emissiveColor.r, emissiveColor.g, emissiveColor.b)
+                });
+            }
+        }
+        if (dropped > 0) {
+            if (!this.m_fogVolumesWarned) {
+                console.error(
+                    `AtmosphereSystem: dropped ${dropped} fog volume(s)/polygon vertex(ies) ` +
+                        `beyond the platform capacity (${FOG_VOLUME_MAX} volumes, ` +
+                        `${FOG_VOLUME_MAX_VERTICES} vertices each).`
+                );
+                this.m_fogVolumesWarned = true;
+            }
+        } else {
+            this.m_fogVolumesWarned = false;
+        }
+        this.m_fogVolumeInstances = instances;
+        if (this.m_atmosphereContext != null) {
+            this.m_atmosphereContext.fogVolumeInstances = instances;
         }
     }
 }

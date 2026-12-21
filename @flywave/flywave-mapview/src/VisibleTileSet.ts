@@ -161,7 +161,7 @@ class DataSourceCache {
      *
      * @param tile - The tile for which key is generated.
      */
-    private getKeyForTile(tile: Tile): TileCacheId {
+    public getKeyForTile(tile: Tile): TileCacheId {
         return this.getKey(
             tile.tileKey.mortonCode(tile.dataSource.getTilingScheme().mortonTileEncoding),
             tile.offset,

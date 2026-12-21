@@ -74,13 +74,15 @@ import {
 } from "../clouds/viewReprojection";
 import { resolveResourceUrl } from "../resourceResolver";
 import { inverseProjectionMatrix } from "../tsl/accessors";
+import { finiteOr, finiteScalarOr } from "../tsl/math";
 import { TempNode, type Node } from "../tsl/node";
 import { outputTexture } from "../tsl/OutputTextureNode";
 import { convertToTexture } from "../tsl/RenderTargetNode";
 import { stbn, stbnFrameUniform, stbnTexture } from "../tsl/STBNTextureNode";
 import { depthToViewZ } from "../tsl/transformations";
+import { isWebGPU } from "../tsl/utils";
 import { getAtmosphereContext } from "./AtmosphereContext";
-import { HALF_FLOAT_MAX } from "./ShadowLengthNode/common";
+import { FLOAT_MAX, HALF_FLOAT_MAX } from "./ShadowLengthNode/common";
 
 const SHADOW_CASCADE_COUNT = 3;
 const SHADOW_MAX_FAR = 100000;
@@ -225,20 +227,34 @@ export const createCloudResolveNodes = (
                     vec4(historyShadowLen, float(0), float(0), float(1))
                 );
 
+                // The history is a persistent buffer read bilinearly: one
+                // non-finite texel in it turns into NaN here (an Inf history
+                // gives vClip / maxUnit = Inf / Inf) and is handed on to the
+                // neighbours frame by frame; the overlay composite would then
+                // write non-finite colour over sky and ground alike. Fall back
+                // to the current sample, which rewrites the texel with a finite
+                // value. Finite history resolves exactly as before.
+                const colorResolved = finiteOr(clipped, vec4(HALF_FLOAT_MAX), currentColor);
+                const shadowLenResolved = finiteScalarOr(
+                    shadowClipped.r,
+                    float(HALF_FLOAT_MAX),
+                    currentShadowLen
+                );
+
                 if (block > 1) {
                     // Reference cloudsResolve.frag `temporalUpscale`: the
                     // clipped history as it is. A blend toward `currentColor`
                     // here folds part of the block's ONE current texel —
                     // sampled up to a block diagonal away from the pixel it
-                    // lands in — into the other pixels every frame.
-                    result.assign(clipped);
-                    resultShadowLen.assign(shadowClipped.r);
+                    // lands on — into the other pixels every frame.
+                    result.assign(colorResolved);
+                    resultShadowLen.assign(shadowLenResolved);
                 } else {
                     // Full-resolution render: every pixel is current, light
                     // temporal accumulation (reference `temporalAntialiasing`).
                     const temporalAlpha = float(0.1);
-                    result.assign(mix(clipped, currentColor, temporalAlpha));
-                    resultShadowLen.assign(mix(shadowClipped.r, currentShadowLen, temporalAlpha));
+                    result.assign(mix(colorResolved, currentColor, temporalAlpha));
+                    resultShadowLen.assign(mix(shadowLenResolved, currentShadowLen, temporalAlpha));
                 }
             });
         };
@@ -1346,9 +1362,22 @@ export class CloudRenderNode extends TempNode {
                     this._shadowResolveFrameCount++;
                 }
 
-                // Copy resolved to atlas for AtmosphereLightNode
+                // Copy resolved to atlas for AtmosphereLightNode. The light
+                // reads slice i at v in [i / count, (i + 1) / count] counted from
+                // the top: three samples render targets top-down on every
+                // backend. copyTextureToTexture takes the destination from the
+                // top-left corner on WebGPU, but its WebGL path is
+                // gl.copyTexSubImage2D, whose origin is the bottom-left corner
+                // (three WebGLTextureUtils.copyTextureToTexture), so there the
+                // slices have to be written in reverse order. Uncompensated,
+                // WebGL swaps the first and the last cascade and every receiver
+                // in them reads another cascade's map: the shadows land in the
+                // wrong place and, the cascades being re-centred on the camera
+                // every frame, travel with it.
+                const webgl = !isWebGPU(renderer);
                 for (let i = 0; i < SHADOW_CASCADE_COUNT; i++) {
-                    this._tmpAtlasOffset.set(0, i * mapSize, 0);
+                    const sliceRow = webgl ? SHADOW_CASCADE_COUNT - 1 - i : i;
+                    this._tmpAtlasOffset.set(0, sliceRow * mapSize, 0);
                     renderer.copyTextureToTexture(
                         this.shadowResolvedMRT.textures[i],
                         this.shadowArrayTexture.texture,
@@ -1656,10 +1685,21 @@ export class CloudRenderNode extends TempNode {
                 );
             })();
 
+            // The shadow length feeds a temporal history of its own: a
+            // non-finite value would spread through it (see finiteOr) and is
+            // stored as "no light shaft"; one beyond 65504 saturates at the
+            // largest value the target can keep instead of turning into Inf.
+            const shadowLength = finiteScalarOr(
+                lowResData.get("shadowLength").mul(u.worldToUnit),
+                float(FLOAT_MAX),
+                float(0)
+            )
+                .clamp(0, HALF_FLOAT_MAX)
+                .toConst();
             this.lowResMaterial.fragmentNode = mrt({
                 color: lowResData.get("color"),
                 velocity: lowResData.get("velocity"),
-                shadowLength: vec4(lowResData.get("shadowLength").mul(u.worldToUnit), 0, 0, 0)
+                shadowLength: vec4(shadowLength, 0, 0, 0)
             });
             this.lowResMaterial.needsUpdate = true;
         }
