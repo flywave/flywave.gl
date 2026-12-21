@@ -143,6 +143,7 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
     private distory: boolean = false;
     private m_animationFrameHandle: number | undefined;
     private handleRequestAnimationFrame: () => void;
+    private m_lastUpdateTime: number = 0;
 
     private readonly mouseState: MouseState = {
         x: 0,
@@ -155,6 +156,19 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
     private tiltLimit: number = Math.PI * 0.01;
     private readonly distanceLimit: number = 3;
     private limitZoomOut: number = 1.5;
+
+    /** Zoom factor cap per zoom call; lower for gentler zoom, raise for faster zoom. */
+    private readonly MAX_ZOOM_FACTOR = 0.3;
+    /** Max smoothZoom catch-up units per reference frame; raise for faster backlog drain. */
+    private readonly MAX_ZOOM_RATE_PER_FRAME = 4;
+    /**
+     * Frame gap (ms) that drops wheel backlog and inertia. Kept high so sustained
+     * heavy lag still zooms via the bounded catch-up below; only truly stale input
+     * (e.g. returning from a hidden tab) is dropped.
+     */
+    private readonly LONG_FRAME_MS = 1000;
+    /** Max pivot distance per unit camera height; lower to reject grazing picks sooner. */
+    private readonly MAX_PIVOT_HEIGHT_RATIO = 10;
 
     private _zoomEnabled: boolean = true;
     public get zoomEnabled() {
@@ -223,6 +237,7 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
 
     constructor(public mapView: MapView, options?: BaseMapControlsOptions) {
         super();
+        this.m_lastUpdateTime = performance.now();
         this.windowEventHandler = new WindowEventHandler(this.mapView.canvas);
 
         if (options) {
@@ -302,6 +317,11 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
     private m_interactionActive: boolean = false;
 
     protected update(): boolean {
+        const now = performance.now();
+        const dt = now - this.m_lastUpdateTime;
+        this.m_lastUpdateTime = now;
+        const longFrame = dt > this.LONG_FRAME_MS;
+
         if (!this.enabled) {
             this.windowEventHandler.lastMouseZ = this.mouseState.z;
             // Drop pending twist the same way wheel input is dropped above,
@@ -314,6 +334,14 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         const mouseY = this.canvasHeight - this.windowEventHandler.lastMouseY;
         const mouseDown = this.windowEventHandler.mouseDown;
         const mouseZ = this.windowEventHandler.lastMouseZ;
+
+        if (longFrame) {
+            // A stalled frame must not cash in the whole wheel backlog as one
+            // jump, nor replay rotation inertia that decayed in the meantime.
+            this.smoothZoom = mouseZ;
+            this.inertialDeltaX = 0;
+            this.inertialDeltaY = 0;
+        }
 
         const isMoving =
             Math.abs(mouseX - this.mouseState.x) > 1 || Math.abs(mouseY - this.mouseState.y) > 1;
@@ -362,7 +390,7 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
 
         this.updateCenter();
 
-        this.handleZoomOperations(mouseZ, hitDistance, cameraPos);
+        this.handleZoomOperations(mouseZ, hitDistance, cameraPos, dt);
         this.cameraTransform.getOrigin(cameraPos);
 
         // First-person rotation once the view rises to the orbit-mode tilt
@@ -522,6 +550,23 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         }
     }
 
+    /**
+     * Camera clearance above the terrain, used to bound how far a zoom pivot
+     * may sit from the camera. Mirrors the terrain guard's elevation source and
+     * falls back to the ellipsoid ground distance when it is unavailable.
+     */
+    private getCameraHeightAboveGround(cameraPos: Vector3): number {
+        const terrainAltitude = MapViewUtils.getCameraGroundElevation(this.mapView);
+        if (terrainAltitude === undefined || !Number.isFinite(terrainAltitude)) {
+            return this.mapView.projection.groundDistance(this.mapView.camera.position);
+        }
+        const geoCoords = this.mapView.projection.unprojectPoint(cameraPos);
+        const clearance = geoCoords.altitude - terrainAltitude;
+        return Number.isFinite(clearance)
+            ? clearance
+            : this.mapView.projection.groundDistance(this.mapView.camera.position);
+    }
+
     private handleMouseInteractions(
         mouseX: number,
         mouseY: number,
@@ -534,7 +579,7 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         const isClick = mouseDown[0] && !this.mouseState.prevDown[0];
         const isWheel = mouseZ !== this.mouseState.z;
 
-        if (isWheel || isClick) {
+        if (isWheel || isClick || this.smoothZoom !== mouseZ) {
             if (isClick) {
                 // Left-button gestures must not inherit the stale pivot of right-button rotation
                 this.m_rotatePivotDistance = -1;
@@ -543,6 +588,17 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
             this.cameraTransform.unprojectToWorld(target, mouseX, mouseY, -1);
 
             let hitDistance = this.rayCastZoomPoint(hitPoint, cameraPos, target, isWheel);
+
+            // A grazing or sky pick can sit far above the terrain; zooming around
+            // such a pivot translates the camera by a huge distance. Treat it as
+            // a miss so the stale near pivot stays in use.
+            const pivotCap =
+                this.MAX_PIVOT_HEIGHT_RATIO *
+                Math.max(this.getCameraHeightAboveGround(cameraPos), 1);
+            if (hitDistance > pivotCap) {
+                this.isPanHit = false;
+                return -1;
+            }
 
             // A camera resting on the surface has its ray origin on the
             // ellipsoid, so the picked point is the camera itself and the
@@ -614,39 +670,66 @@ export abstract class BaseMapControls extends EventDispatcher<EventMap> {
         }
     }
 
-    private handleZoomOperations(mouseZ: number, hitDistance: number, cameraPos: Vector3): void {
+    private handleZoomOperations(
+        mouseZ: number,
+        hitDistance: number,
+        cameraPos: Vector3,
+        dt: number
+    ): void {
         if (!this._zoomEnabled) {
             return;
         }
 
         const prevSmoothZoom = this.smoothZoom;
-        this.smoothZoom += (mouseZ - this.smoothZoom) * 0.3;
+        const dtCredit = Math.min(Math.max(dt / 16.7, 1), 3);
+        const maxCatchUp = this.MAX_ZOOM_RATE_PER_FRAME * dtCredit;
+        this.smoothZoom += Math.max(
+            -maxCatchUp,
+            Math.min(maxCatchUp, (mouseZ - this.smoothZoom) * 0.3)
+        );
 
         if (this.smoothZoom !== prevSmoothZoom) {
-            if (hitDistance > 0 || (mouseZ === this.mouseState.z && this.lastHitDistance > 0)) {
+            if (hitDistance > 0) {
                 const zoomDelta = (this.smoothZoom - prevSmoothZoom) * 0.08;
                 const distanceRatio =
                     this.lastHit.distanceTo(cameraPos) / this.mapView.projection.unitScale;
 
                 let damping = 1;
                 if (zoomDelta < 0 && distanceRatio > this.limitZoomOut) {
-                    damping = (this.limitZoomOut * 2 - distanceRatio) / this.limitZoomOut;
+                    damping = Math.max(
+                        0,
+                        (this.limitZoomOut * 2 - distanceRatio) / this.limitZoomOut
+                    );
                 }
 
-                this.cameraTransform.zoom(this.lastHit, zoomDelta * damping);
+                const factor = Math.max(
+                    -this.MAX_ZOOM_FACTOR,
+                    Math.min(this.MAX_ZOOM_FACTOR, zoomDelta * damping)
+                );
+                this.cameraTransform.zoom(this.lastHit, factor);
             }
         }
 
         if (this.zoomVelocity !== 0 && this.lastHitCenterDistance > 0) {
-            const zoomDelta = this.zoomVelocity * 0.03;
-            const distance = this.lastHitCenter.distanceTo(cameraPos);
+            const centerDistance = this.lastHitCenter.distanceTo(cameraPos);
+            const pivotCap =
+                this.MAX_PIVOT_HEIGHT_RATIO *
+                Math.max(this.getCameraHeightAboveGround(cameraPos), 1);
+            if (centerDistance <= pivotCap) {
+                const zoomDelta = this.zoomVelocity * 0.03;
+                const distance = centerDistance / this.mapView.projection.unitScale;
 
-            let damping = 1;
-            if (zoomDelta < 0 && distance > this.limitZoomOut) {
-                damping = (this.limitZoomOut * 2 - distance) / this.limitZoomOut;
+                let damping = 1;
+                if (zoomDelta < 0 && distance > this.limitZoomOut) {
+                    damping = Math.max(0, (this.limitZoomOut * 2 - distance) / this.limitZoomOut);
+                }
+
+                const factor = Math.max(
+                    -this.MAX_ZOOM_FACTOR,
+                    Math.min(this.MAX_ZOOM_FACTOR, zoomDelta * damping)
+                );
+                this.cameraTransform.zoom(this.lastHitCenter, factor);
             }
-
-            this.cameraTransform.zoom(this.lastHitCenter, zoomDelta * damping);
         }
     }
 
