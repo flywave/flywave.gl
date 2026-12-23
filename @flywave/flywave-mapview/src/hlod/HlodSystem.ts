@@ -5,31 +5,32 @@ import type { Frustum, Object3D } from "three/webgpu";
 
 import type { NaniteSystem } from "../composing/nanite/NaniteSystem";
 import { type DispatcherEvent, EventDispatcher } from "../EventDispatcher";
+import type { BillboardAtlasLoader } from "./BillboardAtlasLoader";
 import { HlodLevel } from "./HlodLevel";
 import {
+    type HlodLevelType,
+    type HlodManifest,
     HlodManifestError,
     parseHlodManifest,
-    resolveHlodAssetUrl,
-    type HlodLevelType,
-    type HlodManifest
+    resolveHlodAssetUrl
 } from "./HlodManifest";
 import {
-    HlodProxyRegistry,
-    createDefaultHlodProxyFactories,
     type HlodProxy,
-    type HlodProxyFactory
+    type HlodProxyFactory,
+    createDefaultHlodProxyFactories,
+    HlodProxyRegistry
 } from "./HlodProxyFactory";
-import {
-    HlodTile,
-    distanceToBox,
-    type HlodSourceState,
-    type HlodTileHost,
-    type HlodTileLoadRequest
-} from "./HlodTile";
 import { HlodTemporalLodState } from "./HlodTemporalLod";
 import {
-    calculateHlodFovDistanceScale,
-    type HlodViewDistanceScaleConfig
+    type HlodSourceState,
+    type HlodTileHost,
+    type HlodTileLoadRequest,
+    distanceToBox,
+    HlodTile
+} from "./HlodTile";
+import {
+    type HlodViewDistanceScaleConfig,
+    calculateHlodFovDistanceScale
 } from "./HlodViewDistanceScale";
 
 /** Events emitted by {@link HlodSystem}. */
@@ -110,6 +111,8 @@ export interface HlodSystemOptions {
     /** UE impostor static switch overrides (attribution / diagnostics). */
     impostorBlendMultipleFrames?: boolean;
     impostorClampFrameUVs?: boolean;
+    /** Injectable billboard atlas loader (default `new BillboardAtlasLoader()`). */
+    billboardAtlasLoader?: BillboardAtlasLoader;
     /** Live Nanite system used for per-asset opacity (HLOD cross-fades). */
     naniteSystem?: () => NaniteSystem | undefined;
     /** Called when an async load changes something; the host should request a frame. */
@@ -201,7 +204,8 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
                 naniteSystem: options.naniteSystem,
                 impostorDepthMode: options.impostorDepthMode,
                 impostorBlendMultipleFrames: options.impostorBlendMultipleFrames,
-                impostorClampFrameUVs: options.impostorClampFrameUVs
+                impostorClampFrameUVs: options.impostorClampFrameUVs,
+                billboardAtlasLoader: options.billboardAtlasLoader
             });
         this.m_registry = new HlodProxyRegistry(factories);
         this.m_sceneAdapter = options.sceneAdapter ?? {};

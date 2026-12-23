@@ -2,25 +2,29 @@
 
 import { float } from "three/tsl";
 import {
-    BufferGeometry,
-    Group,
     type Material,
     type Mesh,
     type Object3D,
-    type Texture
+    type Texture,
+    BufferGeometry,
+    Group
 } from "three/webgpu";
 
-import { NaniteLoader, type NaniteAsset } from "../composing/nanite/NaniteLoader";
+import { type NaniteAsset, NaniteLoader } from "../composing/nanite/NaniteLoader";
 import { NaniteMesh } from "../composing/nanite/NaniteMesh";
 import type { NaniteSystem } from "../composing/nanite/NaniteSystem";
-import type { HlodLevelType } from "./HlodManifest";
 import {
-    ImpostorInstancedHlodProxyFactory,
-    type ImpostorInstancedHlodProxyFactoryOptions
+    type BillboardInstancedHlodProxyFactoryOptions,
+    BillboardInstancedHlodProxyFactory
+} from "./BillboardHlodProxy";
+import type { HlodLevelType } from "./HlodManifest";
+import { applyHlodShadowFlags } from "./HlodShadowFlags";
+import {
+    type ImpostorInstancedHlodProxyFactoryOptions,
+    ImpostorInstancedHlodProxyFactory
 } from "./ImpostorHlodProxy";
 import type { ImpostorDepthMode } from "./ImpostorMaterialFactory";
-import { applyHlodShadowFlags } from "./HlodShadowFlags";
-import { createScreenDoorFade, type ScreenDoorFade } from "./screenDoorFade";
+import { type ScreenDoorFade, createScreenDoorFade } from "./screenDoorFade";
 
 /** A manifest tile resolved to a URL, ready for a proxy factory. */
 export interface HlodProxyLoadRequest {
@@ -370,13 +374,17 @@ class NaniteInstancedHlodProxy implements HlodProxy {
 
 export interface DefaultHlodProxyFactoryOptions
     extends NaniteHlodProxyFactoryOptions,
-        ImpostorInstancedHlodProxyFactoryOptions {
+        ImpostorInstancedHlodProxyFactoryOptions,
+        BillboardInstancedHlodProxyFactoryOptions {
     glbUpAxis?: "x" | "y" | "z";
     /** Depth output strategy for `impostor-instanced` (default `frag-depth`). */
     impostorDepthMode?: ImpostorDepthMode;
 }
 
-/** `glb` + `nanite` + `nanite-instanced` + `impostor-instanced`, the complete set. */
+/**
+ * `glb` + `nanite` + `nanite-instanced` + `impostor-instanced` +
+ * `billboard-instanced`, the complete set.
+ */
 export function createDefaultHlodProxyFactories(
     options: DefaultHlodProxyFactoryOptions = {}
 ): HlodProxyFactory[] {
@@ -388,7 +396,11 @@ export function createDefaultHlodProxyFactories(
             depthMode: options.impostorDepthMode,
             cameraPush: options.cameraPush,
             impostorBlendMultipleFrames: options.impostorBlendMultipleFrames,
-            impostorClampFrameUVs: options.impostorClampFrameUVs
+            impostorClampFrameUVs: options.impostorClampFrameUVs,
+            traditionalBillboards: options.traditionalBillboards
+        }),
+        new BillboardInstancedHlodProxyFactory({
+            billboardAtlasLoader: options.billboardAtlasLoader
         })
     ];
 }

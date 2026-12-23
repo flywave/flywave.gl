@@ -5,6 +5,7 @@ import {
     LinearFilter,
     LinearMipmapLinearFilter,
     NoColorSpace,
+    RepeatWrapping,
     SRGBColorSpace,
     Texture
 } from "three/webgpu";
@@ -126,9 +127,15 @@ export class ImpostorAtlasLoader {
         try {
             const baseColorUrl = resolveRelativeAssetUrl(baseUrl, meta.textures.baseColor.url);
             const normalUrl = resolveRelativeAssetUrl(baseUrl, meta.textures.normal.url);
+            // UE 5.9 T_Impostor_* textures use TA_WRAP (T5-progress.md §1);
+            // traditional-billboards relies on wrap for the top-view card +2 UV
+            // offset to alias back into frame cell (1,1). Octahedral impostor
+            // atlases stay clamp-to-edge (unchanged behaviour).
+            const wrap =
+                meta.impostorType === "traditional-billboards" ? RepeatWrapping : undefined;
             const [baseColorTex, normalTex] = await Promise.all([
-                this.loadTexture(baseColorUrl, true, signal),
-                this.loadTexture(normalUrl, false, signal)
+                this.loadTexture(baseColorUrl, true, signal, wrap),
+                this.loadTexture(normalUrl, false, signal, wrap)
             ]);
             baseColor = baseColorTex;
             normalDepth = normalTex;
@@ -143,7 +150,8 @@ export class ImpostorAtlasLoader {
     private async loadTexture(
         url: string,
         srgbRgb: boolean,
-        signal?: AbortSignal
+        signal?: AbortSignal,
+        wrap?: typeof RepeatWrapping
     ): Promise<Texture> {
         const response = await fetch(url, { signal });
         if (!response.ok) {
@@ -161,8 +169,8 @@ export class ImpostorAtlasLoader {
         // from SRGBColorSpace) decodes RGB only and keeps A linear.
         // Normal-Depth is fully linear (NoColorSpace).
         texture.colorSpace = srgbRgb ? SRGBColorSpace : NoColorSpace;
-        texture.wrapS = ClampToEdgeWrapping;
-        texture.wrapT = ClampToEdgeWrapping;
+        texture.wrapS = wrap ?? ClampToEdgeWrapping;
+        texture.wrapT = wrap ?? ClampToEdgeWrapping;
         texture.magFilter = LinearFilter;
         texture.minFilter = LinearMipmapLinearFilter;
         texture.generateMipmaps = true;

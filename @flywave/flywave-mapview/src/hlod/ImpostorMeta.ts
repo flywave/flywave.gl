@@ -10,11 +10,17 @@
  * are rejected with the JSON path of the offending value.
  */
 
-export type ImpostorType = "full-sphere" | "upper-hemisphere";
+import {
+    type TraditionalBillboardsConfig,
+    parseTraditionalBillboardsConfig
+} from "./TraditionalBillboardsMeta";
+
+export type ImpostorType = "full-sphere" | "upper-hemisphere" | "traditional-billboards";
 export type ImpostorDepthConvention = "ue-frame-depth";
 export type ImpostorNormalSpace = "object-z-up";
 export type ImpostorUpAxis = "z";
-export type ImpostorParallaxMode = "single-sample" | "none";
+/** "iterative" is exclusive to the `traditional-billboards` third tier. */
+export type ImpostorParallaxMode = "single-sample" | "none" | "iterative";
 
 export interface ImpostorTextureRef {
     readonly url: string;
@@ -65,6 +71,7 @@ export interface ImpostorMeta {
     readonly material: ImpostorMaterialParams;
     readonly bake?: ImpostorBakeParams;
     readonly frameDirections?: readonly (readonly [number, number, number])[];
+    readonly traditionalBillboards?: TraditionalBillboardsConfig;
 }
 
 export interface ImpostorInstance {
@@ -232,8 +239,19 @@ export function parseImpostorMeta(value: unknown, path = "impostor.json"): Impos
     }
     const impostorType = requireEnum(root.impostorType, `${path}.impostorType`, [
         "full-sphere",
-        "upper-hemisphere"
+        "upper-hemisphere",
+        "traditional-billboards"
     ]);
+    if (impostorType === "traditional-billboards") {
+        if (framesXY !== 3) {
+            fail(`${path}.framesXY`, `expected 3 for traditional-billboards, got ${framesXY}`);
+        }
+        if (root.traditionalBillboards === undefined) {
+            fail(`${path}.traditionalBillboards`, "required for traditional-billboards");
+        }
+    } else if (root.traditionalBillboards !== undefined) {
+        fail(`${path}.traditionalBillboards`, "only allowed for traditional-billboards");
+    }
 
     const pivot = object(root.pivot, `${path}.pivot`);
     const origin = vec3(pivot.origin, `${path}.pivot.origin`);
@@ -253,13 +271,21 @@ export function parseImpostorMeta(value: unknown, path = "impostor.json"): Impos
 
     const depth = object(root.depth, `${path}.depth`);
     requireEnum(depth.channel, `${path}.depth.channel`, ["normal.a"]);
-    const depthParallaxMode = requireEnum(
-        depth.parallaxMode ?? "single-sample",
-        `${path}.depth.parallaxMode`,
-        ["single-sample", "none"]
-    );
-
     const material = object(root.material, `${path}.material`);
+    const traditional = impostorType === "traditional-billboards";
+    // Contract anchor: UE 5.9 third tier writes `material.parallaxMode` (none /
+    // single-sample / iterative) and omits `depth.parallaxMode`; the legacy two
+    // tiers carry `depth.parallaxMode` defaulting to "single-sample" and require
+    // both fields to agree. Resolve the depth default from the third-tier
+    // material block before the consistency check.
+    const parallaxChoices: readonly ImpostorParallaxMode[] = traditional
+        ? ["single-sample", "none", "iterative"]
+        : ["single-sample", "none"];
+    const depthParallaxMode = requireEnum(
+        depth.parallaxMode ?? (traditional ? (material.parallaxMode ?? "none") : "single-sample"),
+        `${path}.depth.parallaxMode`,
+        parallaxChoices
+    );
     const opacityMaskClipValue = optionalNumber(
         material.opacityMaskClipValue,
         `${path}.material.opacityMaskClipValue`,
@@ -289,7 +315,7 @@ export function parseImpostorMeta(value: unknown, path = "impostor.json"): Impos
     const parallaxMode = requireEnum(
         material.parallaxMode ?? depthParallaxMode,
         `${path}.material.parallaxMode`,
-        ["single-sample", "none"]
+        parallaxChoices
     );
     if (parallaxMode !== depthParallaxMode) {
         fail(`${path}.material.parallaxMode`, `conflicts with depth.parallaxMode`);
@@ -324,6 +350,14 @@ export function parseImpostorMeta(value: unknown, path = "impostor.json"): Impos
         );
     }
 
+    const traditionalBillboards =
+        impostorType === "traditional-billboards"
+            ? parseTraditionalBillboardsConfig(
+                  root.traditionalBillboards,
+                  `${path}.traditionalBillboards`
+              )
+            : undefined;
+
     return {
         version: 1,
         schema,
@@ -352,7 +386,8 @@ export function parseImpostorMeta(value: unknown, path = "impostor.json"): Impos
             parallaxMode
         },
         bake,
-        frameDirections
+        frameDirections,
+        traditionalBillboards
     };
 }
 

@@ -5,7 +5,7 @@
 // TwoSidedFoliageLightingModel. No `any`/`unknown` is introduced here.
 // @ts-nocheck
 
-import { FlywaveStandardMaterial } from "@flywave/flywave-materials";
+import type { FlywaveStandardMaterial } from "@flywave/flywave-materials";
 import {
     abs,
     cameraPosition,
@@ -21,9 +21,8 @@ import {
     faceDirection,
     float,
     floor,
-    fract,
     Fn,
-    interleavedGradientNoise,
+    fract,
     inverse,
     mat3,
     max,
@@ -35,9 +34,7 @@ import {
     positionWorld,
     referenceAttribute,
     saturate,
-    screenCoordinate,
     select,
-    step,
     texture,
     transpose,
     uniform,
@@ -49,8 +46,12 @@ import {
     viewZToReversedOrthographicDepth,
     viewZToReversedPerspectiveDepth
 } from "three/tsl";
-import { Color, DoubleSide, type Texture, Vector3 } from "three/webgpu";
+import { type Texture, Vector3 } from "three/webgpu";
 
+import {
+    createHlodScreenDoorFadeMask,
+    createHlodTwoSidedFoliageMaterial
+} from "./HlodFoliageMaterial";
 import type { ImpostorMeta } from "./ImpostorMeta";
 
 /**
@@ -88,7 +89,7 @@ export interface ImpostorMaterialBundle {
     readonly dispose: () => void;
 }
 
-const MIP_UV_SCALE = 0.6; // Impostor.ScalarParameter_90 (`RPS` fact 12)
+const MIP_UV_SCALE = 0.6; // Impostor.ScalarParameter_90 ("Mip UV Scale", DefaultValue=0.6)
 const PARALLAX_EPS = 1e-5; // VirtualPlaneCoordinates_Imposter.If_1
 const POLE_EPS = 1e-6; // C++ §5.3 frameBasis.poleFallback
 // `Impostor_UVs_and_WPO.ScalarParameter_47` "Depth Modulation Bias" (raw uasset DefaultValue=0)
@@ -192,15 +193,26 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
     const scaledSize = float(meta.pivot.scaledSize);
     const offsetVector = vec3(...meta.pivot.offsetVector);
 
-    // `FrameBlendWeights_TextureObject` `MipValueMode=TMVM_Derivative` with
-    // `Mip UV Scale = 0.6` (`RPS` B/F/X): derivatives are taken from the FINAL
-    // atlas UV (cell + panel)/FramesXY, not the unscaled quad UV. Using quad UV
-    // overestimates the gradient by FramesXY and selects mips that are far too
-    // coarse on 16x16 atlases (measured 0.236 -> see final verification).
-    const sampleAtlas = (tex: Texture, atlasUv: Node) => {
-        const mipUv = atlasUv.mul(MIP_UV_SCALE);
-        return texture(tex, atlasUv).grad(dFdx(mipUv), dFdy(mipUv));
-    };
+    const quadUv = uv();
+    // Aligned with UE 5.9, verified on UE hardware (`mip-truth/`):
+    // `Impostor_MeshCutout.uasset.txt:1051-1054,1492,1502,950-954,937-943`
+    // builds impostor quad UV0 = (saturate(p)+0.001)*0.995/(FramesXY*10),
+    // NOT 0..1; `CoordinateIndex=0`. `Impostor.TextureCoordinate_10` (10x) *
+    // `ScalarParameter_90` ("Mip UV Scale", 0.6) is the `Derivative UVs` input
+    // of `FrameBlendWeights_TextureObject.TextureSample_0/1/2`
+    // (`TMVM_Derivative`, `Impostor.uasset.txt:65-76`,
+    // `FrameBlendWeights_TextureObject.uasset.txt:64-97`): compiled HLSL
+    // (`mip-truth/hlsl/BasePassPixelShader.usf:6588-6589,6619-6623,6676-6708`)
+    // uses `Texture2DSampleGrad(..., DDX/DDY(TexCoords[0]*10*0.6))` for the
+    // three-frame blend, and `Texture2DSampleBias(..., View_MaterialTextureMipBias)`
+    // (implicit derivatives) for the pre-parallax depth sample. Therefore
+    // mipUv = quadUv.add(0.001)*0.995*0.6/FramesXY = 0.6 * (atlas UV gradient),
+    // about 0.74 mip finer than implicit; UE hardware at 256/800 px quad with
+    // scale 0.6 samples mip 0 (`mip-truth/renders/tree_256px_scale0_6_rgb.png`).
+    const mipUv = quadUv.add(0.001).mul(0.995).mul(MIP_UV_SCALE).div(framesXY);
+    const mipDx = dFdx(mipUv);
+    const mipDy = dFdy(mipUv);
+    const sampleAtlas = (tex: Texture, atlasUv: Node) => texture(tex, atlasUv).grad(mipDx, mipDy);
 
     const shadowPass = uniform(0);
     const isOrthoPass = uniform(0);
@@ -231,7 +243,6 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
         const Y = normalize(cross(viewDir, X));
         return { X, Y };
     };
-    const quadUv = uv();
 
     const mainViewDir = normalize(camLocal.sub(offsetVector));
     const mainBasis = spriteBasis(mainViewDir);
@@ -327,7 +338,9 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
         // C++ §5.3 atlasCellUV: origin top-left, v down; flipY=false keeps
         // WebGPU texture v aligned with Y_bake.
         const uv0 = frameIdx.add(panel).div(framesXY);
-        const d0 = sampleAtlas(normalDepth, uv0).a;
+        // `Impostor_Find_Intersection.TextureSample_0` (UseDepthTexture branch)
+        // has `MipValueMode=TMVM_None`: implicit hardware derivatives on uv0.
+        const d0 = texture(normalDepth, uv0).a;
         // `Impostor_UVs_and_WPO` NamedRerouteDeclaration_18/22/26 ("Ray Dir Plane R/G/B")
         // <- `ImposterFrameTransform` Call_37 InverseTransformMatrix(-RayDir, X_i, Y_i, Z_i):
         // RayDir_i = (dot(dLocal, X_i), dot(dLocal, Y_i), dot(dLocal, Z_i)), where
@@ -340,7 +353,8 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
                 ? vec2(d0.sub(0.5)).mul(rayDirPlane).div(framesXY)
                 : vec2(0, 0);
         // `Internal/ClampImpostorFrameUVs` default False (`StaticSwitchParameter_0`);
-        // only the debug URL switch `impostorNoUvClamp=0` enables the clamp path.
+        // the example debug switches `impostorClampFrameUVs=1` enable the clamp path
+        // (`impostorNoUvClamp=1` forces it back off).
         const rawUvFinal = uv0.add(parallax);
         const uvFinal = clampFrameUVs
             ? clamp(rawUvFinal, frameIdx.div(framesXY), frameIdx.add(1).div(framesXY))
@@ -383,11 +397,7 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
         select(
             a.greaterThan(DEPTH_EQUALS_THRESHOLD),
             onGreater,
-            select(
-                a.lessThan(-DEPTH_EQUALS_THRESHOLD),
-                onLess,
-                vec3(0, 0, 0)
-            )
+            select(a.lessThan(-DEPTH_EQUALS_THRESHOLD), onLess, vec3(0, 0, 0))
         );
     const depthDerivedWeights = depthIf(
         camDist[2].sub(max(camDist[0], camDist[1])).sub(DEPTH_MODULATION_BIAS),
@@ -473,21 +483,12 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
             : float(0);
 
     // ---- Material ----
-    const material = new FlywaveStandardMaterial({
-        foliage: true,
-        // TSL `color()` needs a THREE.Color: a plain number array produces
-        // `vec3(undefined)` in the two-sided foliage direct() branch under
-        // directional lighting, which fails WebGPU pipeline validation and
-        // silently skips the main pass draw.
-        foliageSubsurfaceColor: new Color(1, 1, 1),
-        side: DoubleSide,
-        transparent: false,
+    const material = createHlodTwoSidedFoliageMaterial({
+        name: `hlod-impostor-${meta.species}`,
         roughness: meta.material.constantRoughness,
-        metalness: 0
+        specular: meta.material.constantSpecular,
+        opacity: meta.material.constantOpacity
     });
-    material.name = `hlod-impostor-${meta.species}`;
-    material.specular = meta.material.constantSpecular;
-    material.opacity = meta.material.constantOpacity;
     material.positionNode = mainComposedPosition;
     material.castShadowPositionNode = shadowComposedPosition;
 
@@ -495,12 +496,7 @@ export function createImpostorMaterial(options: ImpostorMaterialOptions): Impost
     // the HLOD screen-door cross-fade (same pattern as screenDoorFade.ts).
     const fadeCoverage = uniform(1);
     const fadeInvert = uniform(0);
-    const noise = interleavedGradientNoise(screenCoordinate);
-    const fadeMask = select(
-        fadeInvert.greaterThan(0.5),
-        step(fadeCoverage.oneMinus(), noise),
-        step(noise, fadeCoverage)
-    );
+    const fadeMask = createHlodScreenDoorFadeMask(fadeCoverage, fadeInvert);
     const opacityMask = blendedBaseColor.a.add(meta.material.maskOffset);
     material.opacityNode = select(
         opacityMask.greaterThan(meta.material.opacityMaskClipValue),

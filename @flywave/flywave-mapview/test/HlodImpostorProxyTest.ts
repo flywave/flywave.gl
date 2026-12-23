@@ -2,10 +2,10 @@
 
 import { assert } from "chai";
 import { float, vec3 } from "three/tsl";
-import { EqualDepth, MeshStandardNodeMaterial, type Renderer } from "three/webgpu";
+import { type Renderer, EqualDepth, MeshStandardNodeMaterial } from "three/webgpu";
 
-import { createDepthPrePassMaterial } from "../src/DepthPrePass";
 import { VsmDepthPrepass } from "../src/composing/vsm/VsmDepthPrepass";
+import { createDepthPrePassMaterial } from "../src/DepthPrePass";
 import { parseHlodManifest } from "../src/hlod/HlodManifest";
 import { createDefaultHlodProxyFactories } from "../src/hlod/HlodProxyFactory";
 
@@ -45,7 +45,7 @@ describe("HLOD impostor-instanced integration", () => {
         const factories = createDefaultHlodProxyFactories();
         const types = factories.map(f => f.type);
         assert.include(types, "impostor-instanced");
-        assert.equal(types.length, 4);
+        assert.equal(types.length, 5);
         const factory = factories.find(f => f.type === "impostor-instanced");
         assert.isDefined(factory);
     });

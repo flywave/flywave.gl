@@ -2,9 +2,13 @@
 
 /**
  * End-to-end demo of the editor -> flywave-hlod build -> engine render pipeline:
- * 2000 instanced trees over a 150 m disk, published as L0 Nanite instances. The
- * panel reads the live HLOD selection together with the Nanite cut-report
- * counters; no engine source is changed.
+ * 2000 instanced trees over a 150 m disk, published as two HLOD levels —
+ * `veg-l0` (Nanite instances) and `veg-impostor` (impostor cards ported line by
+ * line from UE 5.9 ImpostorBaker). The default view loads the hybrid
+ * `published-impostor` manifest; `?manifest=` can load the Nanite-only
+ * `published/hlod.manifest.json` or the UE 5.9 SpeedTree billboard
+ * `published-billboard/hlod.manifest.json`. The panel reads the live HLOD
+ * selection together with the Nanite cut-report counters; no engine source is changed.
  */
 
 import {
@@ -22,7 +26,8 @@ import { Group, Mesh, MeshStandardNodeMaterial, PlaneGeometry } from "three/webg
 
 import { createExampleMap, logExampleInfo } from "../common";
 
-const DEFAULT_MANIFEST = "http://127.0.0.1/植被/nanite-hlod-forest/published/hlod.manifest.json";
+const DEFAULT_MANIFEST =
+    "http://127.0.0.1/植被/nanite-hlod-forest/published-impostor/hlod.manifest.json";
 const PARAMS = new URLSearchParams(window.location.search);
 const SHOT = PARAMS.get("shot") === "far" ? "far" : "near";
 // HLOD tiles live in a flat world-Cartesian metre frame centred on (0,0,0): the

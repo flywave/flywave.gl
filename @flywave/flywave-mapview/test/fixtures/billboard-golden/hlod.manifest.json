@@ -1,0 +1,47 @@
+{
+  "frame": {
+    "type": "cartesian",
+    "unit": "meter"
+  },
+  "levels": [
+    {
+      "fadeRange": 20,
+      "id": "bb",
+      "minVisibleDistance": 170,
+      "parent": null,
+      "tileSize": 250
+    }
+  ],
+  "tileSize": 250,
+  "tiles": [
+    {
+      "anchor": [
+        0,
+        0,
+        0
+      ],
+      "asset": "veg-bb/tile.instances.json",
+      "bounds": {
+        "max": [
+          1.4142135391923283,
+          1.4142135391923283,
+          1.7999999523162842
+        ],
+        "min": [
+          -1.4142135391923283,
+          -1.4142135391923283,
+          0.0
+        ]
+      },
+      "bytes": 723,
+      "children": [],
+      "id": "tile",
+      "levelId": "bb",
+      "materials": 1,
+      "parentId": null,
+      "triangles": 2,
+      "type": "billboard-instanced"
+    }
+  ],
+  "version": 1
+}

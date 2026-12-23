@@ -15,11 +15,12 @@ import {
 } from "three/webgpu";
 
 import {
-    createImpostorMaterial,
-    type ImpostorShadowCamera
+    type ImpostorShadowCamera,
+    createImpostorMaterial
 } from "../src/hlod/ImpostorMaterialFactory";
 import { imposterFrameTransformSetup } from "../src/hlod/ImpostorMath";
 import { parseImpostorMeta } from "../src/hlod/ImpostorMeta";
+import { type WgslValue, asVec, WgslEvaluator } from "./HlodWgslEvaluator";
 
 function metaJson(): Record<string, unknown> {
     return {
@@ -110,10 +111,10 @@ function compileImpostorShaders(depthMode: "frag-depth" | "no-pdo"): {
 }
 
 describe("HlodImpostorShader", () => {
-    it("compiles frag-depth WGSL with @builtin(frag_depth), grad mip and mask clip", () => {
+    it("compiles frag-depth WGSL with @builtin(frag_depth), atlas sample and mask clip", () => {
         const { vertexShader, fragmentShader } = compileImpostorShaders("frag-depth");
         assert.match(fragmentShader, /@builtin\(\s*frag_depth\s*\)/);
-        assert.include(fragmentShader, "textureSampleGrad");
+        assert.include(fragmentShader, "textureSample(");
         assert.include(fragmentShader, "discard");
         assert.include(fragmentShader, "52.9829189"); // interleavedGradientNoise
         assert.notMatch(vertexShader, /@builtin\(\s*frag_depth\s*\)/);
@@ -173,7 +174,7 @@ describe("HlodImpostorShader", () => {
     it("omits frag_depth in the NoPDO fallback", () => {
         const { fragmentShader } = compileImpostorShaders("no-pdo");
         assert.notMatch(fragmentShader, /@builtin\(\s*frag_depth\s*\)/);
-        assert.include(fragmentShader, "textureSampleGrad");
+        assert.include(fragmentShader, "textureSample(");
         assert.include(fragmentShader, "discard");
     });
 
@@ -198,183 +199,6 @@ describe("HlodImpostorShader", () => {
     });
 });
 
-// ---- Numerical evaluation of the generated WGSL fragment shader ----
-// A minimal WGSL scalar/vector expression evaluator used to evaluate the
-// *compiled* parallax and depth-derived-weight statements rather than a
-// hand-written replica of the formula.
-type WgslValue = number | number[];
-
-class WgslEvaluator {
-    private m_pos = 0;
-    private m_tokens: string[] = [];
-    private readonly m_env: Map<string, WgslValue>;
-
-    constructor(env: Map<string, WgslValue>) {
-        this.m_env = env;
-    }
-
-    evaluate(expr: string): WgslValue {
-        this.m_tokens =
-            expr.match(/vec[234]<f32>|\d*\.?\d+(?:e[-+]?\d+)?u?|[A-Za-z_]\w*(?:\.[xyzw]+)?|\[|\]|\(|\)|,|[+\-*/]/g) ??
-            [];
-        this.m_pos = 0;
-        const value = this.additive();
-        if (this.m_pos !== this.m_tokens.length) {
-            throw new Error(`unparsed WGSL tail in "${expr}": ${this.m_tokens.slice(this.m_pos)}`);
-        }
-        return value;
-    }
-
-    private peek(): string | undefined {
-        return this.m_tokens[this.m_pos];
-    }
-
-    private take(): string {
-        const token = this.m_tokens[this.m_pos++];
-        if (token === undefined) throw new Error("unexpected end of WGSL expression");
-        return token;
-    }
-
-    private additive(): WgslValue {
-        let left = this.multiplicative();
-        while (this.peek() === "+" || this.peek() === "-") {
-            const op = this.take();
-            const right = this.multiplicative();
-            left = this.binary(left, right, op);
-        }
-        return left;
-    }
-
-    private multiplicative(): WgslValue {
-        let left = this.unary();
-        while (this.peek() === "*" || this.peek() === "/") {
-            const op = this.take();
-            const right = this.unary();
-            left = this.binary(left, right, op);
-        }
-        return left;
-    }
-
-    private unary(): WgslValue {
-        if (this.peek() === "-") {
-            this.take();
-            return this.negate(this.unary());
-        }
-        return this.primary();
-    }
-
-    private primary(): WgslValue {
-        const token = this.take();
-        if (token === "(") {
-            const value = this.additive();
-            if (this.take() !== ")") throw new Error("missing closing parenthesis");
-            return value;
-        }
-        if (/^vec[234]<f32>$/.test(token)) {
-            if (this.take() !== "(") throw new Error("missing vector constructor parenthesis");
-            const parts: WgslValue[] = [];
-            while (this.peek() !== ")") {
-                parts.push(this.additive());
-                if (this.peek() === ",") this.take();
-            }
-            this.take();
-            const floatParts = parts.map(p => (typeof p === "number" ? [p] : p));
-            const size = Number(token[3]);
-            const out: number[] = [];
-            for (let i = 0; i < size; i++) {
-                out.push(floatParts[Math.min(i, floatParts.length - 1)][Math.min(i, floatParts[Math.min(i, floatParts.length - 1)].length - 1)]);
-            }
-            return out;
-        }
-        if (/^\d/.test(token)) return Number.parseFloat(token.replace(/u$/, ""));
-        if (!/^[A-Za-z_]/.test(token)) throw new Error(`unexpected WGSL token "${token}"`);
-        let value: WgslValue;
-        const dot = token.indexOf(".");
-        const base = dot < 0 ? token : token.slice(0, dot);
-        const swizzle = dot < 0 ? "" : token.slice(dot + 1);
-        if (this.peek() === "(") {
-            this.take();
-            const args: WgslValue[] = [];
-            while (this.peek() !== ")") {
-                args.push(this.additive());
-                if (this.peek() === ",") this.take();
-            }
-            this.take();
-            value = this.call(base, args);
-        } else {
-            const bound = this.m_env.get(base);
-            if (bound === undefined) throw new Error(`unbound WGSL symbol "${token}"`);
-            value = swizzle
-                ? [...swizzle].map(c => {
-                      const v = typeof bound === "number" ? [bound] : bound;
-                      return v["xyzw".indexOf(c)];
-                  })
-                : bound;
-        }
-        if (this.peek() === "[") {
-            this.take();
-            const idx = Number.parseInt(this.take().replace(/u$/, ""), 10);
-            if (this.take() !== "]") throw new Error("missing closing bracket");
-            value = typeof value === "number" ? value : value[idx];
-        }
-        return value;
-    }
-
-    private call(name: string, args: WgslValue[]): WgslValue {
-        const vecs = args.map(a => (typeof a === "number" ? [a] : a));
-        if (name === "dot") {
-            return vecs[0].reduce((acc, v, i) => acc + v * vecs[1][i], 0);
-        }
-        if (name === "clamp") {
-            return vecs[0].map((v, i) => Math.min(Math.max(v, vecs[1][i] ?? vecs[1][0]), vecs[2][i] ?? vecs[2][0]));
-        }
-        if (name === "fract") {
-            const v = vecs[0];
-            return v.map(x => x - Math.floor(x));
-        }
-        if (name === "abs") return vecs[0].map(Math.abs);
-        if (name === "max") {
-            return vecs[0].map((v, i) => Math.max(v, vecs[1][i] ?? vecs[1][0]));
-        }
-        if (name === "min") {
-            return vecs[0].map((v, i) => Math.min(v, vecs[1][i] ?? vecs[1][0]));
-        }
-        throw new Error(`unsupported WGSL function "${name}"`);
-    }
-
-    private negate(v: WgslValue): WgslValue {
-        return typeof v === "number" ? -v : v.map(x => -x);
-    }
-
-    private binary(a: WgslValue, b: WgslValue, op: string): WgslValue {
-        if (typeof a === "number" && typeof b === "number") {
-            if (op === "+") return a + b;
-            if (op === "-") return a - b;
-            if (op === "*") return a * b;
-            return a / b;
-        }
-        const left = typeof a === "number" ? [a] : a;
-        const right = typeof b === "number" ? [b] : b;
-        const len = Math.max(left.length, right.length);
-        const out: number[] = [];
-        for (let i = 0; i < len; i++) {
-            const x = left[Math.min(i, left.length - 1)];
-            const y = right[Math.min(i, right.length - 1)];
-            out.push(this.binary(x, y, op) as number);
-        }
-        return out;
-    }
-}
-
-function asVec(value: WgslValue, size: number): number[] {
-    if (typeof value === "number") return Array(size).fill(value);
-    return value;
-}
-
-function vecDistance(a: number[], b: number[]): number {
-    return Math.hypot(...a.map((v, i) => v - b[i]));
-}
-
 function dot3(a: readonly number[], b: readonly number[]): number {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
@@ -395,20 +219,26 @@ interface ParallaxEvalContext {
  */
 function evalWgslParallax(fragmentShader: string, ctx: ParallaxEvalContext): number[][] {
     const fxy = `${ctx.framesXY}.0`;
-    const lines = fragmentShader.split("\n").filter(
-        line =>
-            /\bnodeVar\d+\.w\b/.test(line) &&
-            line.includes(`/ vec2<f32>( ${fxy} )`) &&
-            !line.includes("textureSampleGrad")
+    const lines = fragmentShader
+        .split("\n")
+        .filter(
+            line =>
+                /\bnodeVar\d+\.w\b/.test(line) &&
+                line.includes(`/ vec2<f32>( ${fxy} )`) &&
+                !line.includes("textureSampleGrad")
+        );
+    assert.equal(
+        lines.length,
+        6,
+        `expected 6 parallax statements (2 passes x 3), got ${lines.length}`
     );
-    assert.equal(lines.length, 6, `expected 6 parallax statements (2 passes x 3), got ${lines.length}`);
     return lines.map(line => {
         const assign = line.match(/\b(?:let\s+)?(nodeConst\d+)\s*=\s*(.+);\s*$/);
         assert.isNotNull(assign, `cannot parse parallax statement: ${line}`);
         const rhs = assign![2];
         const env = new Map<string, WgslValue>();
         // `nodeVarN.w` is the pre-parallax depth sample d0.
-        for (const m of rhs.matchAll(/\b(nodeVar\d+)\.w\b/g)) env.set(m[1], [ctx.d0]);
+        for (const m of rhs.matchAll(/\b(nodeVar\d+)\.w\b/g)) env.set(m[1], [0, 0, 0, ctx.d0]);
         // `dot(dLocal, basis.X/Y)` in UE order; old code uses `nodeConstN.xy` (= dLocal.xy).
         const dots = [...rhs.matchAll(/dot\(\s*(\w+)\s*,\s*(\w+)\s*\)/g)];
         dots.forEach((m, i) => {
@@ -427,17 +257,29 @@ function evalWgslParallax(fragmentShader: string, ctx: ParallaxEvalContext): num
         for (const m of rhs.matchAll(/\b(node(?:Const|Var)\d+)\.(?:xy|xyz|xyzw|w)\b/g)) {
             if (!env.has(m[1])) env.set(m[1], [...ctx.dLocal]);
         }
-        const uvFinal = asVec(new WgslEvaluator(env).evaluate(rhs), 2);
+        let uvFinal: number[];
+        try {
+            uvFinal = asVec(new WgslEvaluator(env).evaluate(rhs), 2);
+        } catch (err) {
+            throw new Error(
+                `${(err as Error).message} | rhs=${rhs} | env=${JSON.stringify([...env])}`
+            );
+        }
         return [uvFinal[0] - ctx.uv0[0], uvFinal[1] - ctx.uv0[1]];
     });
 }
 
-/** Evaluates the generated WGSL `If_2 -> If_1 -> If_0` depth-derived-weights chain. */
-function evalWgslDepthWeights(fragmentShader: string, camDist: readonly [number, number, number]): {
+interface DepthWeightsEval {
     readonly weights: number[];
     readonly equalThreshold: number;
     readonly biasLiteral: boolean;
-} {
+}
+
+/** Evaluates the generated WGSL `If_2 -> If_1 -> If_0` depth-derived-weights chain. */
+function evalWgslDepthWeights(
+    fragmentShader: string,
+    camDist: readonly [number, number, number]
+): DepthWeightsEval {
     const lines = fragmentShader.split("\n").map(l => l.trim());
     const distanceLines = lines.filter(l => /^let nodeConst\d+ = distance\(/.test(l));
     assert.equal(distanceLines.length, 3, "expected 3 reconstructed-point distances");
@@ -446,36 +288,56 @@ function evalWgslDepthWeights(fragmentShader: string, camDist: readonly [number,
     );
     assert.equal(diffLines.length, 3, "expected 3 depth-modulation difference expressions");
     const env = new Map<string, WgslValue>();
-    distanceLines.forEach((l, i) => {
-        const name = l.match(/^let (nodeConst\d+)/)![1];
-        env.set(name, [camDist[i]]);
+    // TSL reorders generated statements, so bind each distance symbol by the
+    // dominance test that consumes it: B (outer) -> G -> R.
+    diffLines.forEach((l, i) => {
+        const dominant = l.match(/^(?:let\s+)?nodeConst\d+ = \( \( (nodeConst\d+) - max\(/);
+        assert.isNotNull(dominant, `cannot parse dominance term in: ${l}`);
+        env.set(dominant![1], [camDist[2 - i]]);
     });
     const start = lines.indexOf(diffLines[0]);
     let end = start;
     let depth = 0;
+    let opened = false;
     for (let i = start; i < lines.length; i++) {
-        depth += (lines[i].match(/\{/g) ?? []).length;
+        const openCount = (lines[i].match(/\{/g) ?? []).length;
+        depth += openCount;
         depth -= (lines[i].match(/\}/g) ?? []).length;
+        if (openCount > 0) opened = true;
         end = i;
-        if (depth === 0 && i > start) break;
+        if (opened && depth === 0) break;
     }
     const block = lines.slice(start, end + 1);
     const condEval = (cond: string): boolean => {
-        const m = cond.match(/^\(\s*\(\s*(.+?)\s*(>|>=|<|<=)\s*(.+?)\s*\)\s*\)\s*$/);
+        const inner = cond.replace(/^[\s(]+/, "").replace(/[\s)]+$/, "");
+        const m = inner.match(/^(.+?)\s*(>|>=|<|<=)\s*(.+?)$/);
         assert.isNotNull(m, `unsupported WGSL condition: ${cond}`);
-        const a = asVec(new WgslEvaluator(env).evaluate(m![1]), 1)[0];
-        const b = asVec(new WgslEvaluator(env).evaluate(m![3]), 1)[0];
+        let a: number;
+        let b: number;
+        try {
+            a = asVec(new WgslEvaluator(env).evaluate(m![1]), 1)[0];
+            b = asVec(new WgslEvaluator(env).evaluate(m![3]), 1)[0];
+        } catch (err) {
+            throw new Error(
+                `${(err as Error).message} | cond=${cond} | inner=${inner} | env=${JSON.stringify([
+                    ...env
+                ])}`
+            );
+        }
         if (m![2] === ">") return a > b;
         if (m![2] === ">=") return a >= b;
         if (m![2] === "<") return a < b;
         return a <= b;
     };
     const frames: { cond: boolean; parentActive: boolean; active: boolean }[] = [];
+    let lastWeights: WgslValue | undefined;
     for (const line of block) {
         const active = frames.length === 0 ? true : frames[frames.length - 1].active;
         if (/^if \(/.test(line)) {
             const open = line.indexOf("{");
-            const cond = condEval(line.slice(4, open));
+            const cond = active
+                ? condEval(line.slice(line.indexOf("(") + 1, line.lastIndexOf(")", open)))
+                : false;
             frames.push({ cond, parentActive: active, active: active && cond });
             continue;
         }
@@ -490,12 +352,20 @@ function evalWgslDepthWeights(fragmentShader: string, camDist: readonly [number,
         }
         if (!active) continue;
         const assign = line.match(/^(?:let\s+)?(node(?:Const|Var)\d+)\s*=\s*(.+);$/);
-        if (assign) env.set(assign[1], new WgslEvaluator(env).evaluate(assign[2]));
+        if (assign) {
+            const value = new WgslEvaluator(env).evaluate(assign[2]);
+            env.set(assign[1], value);
+            if (assign[1] === "nodeVar35") lastWeights = value;
+        }
     }
-    const finalWeights = env.get("nodeVar35");
-    assert.isDefined(finalWeights, "depth-derived weights nodeVar35 not evaluated");
+    assert.isDefined(
+        lastWeights,
+        `depth-derived weights nodeVar not evaluated (block=${block.length}, env=${JSON.stringify([
+            ...env
+        ])})`
+    );
     return {
-        weights: asVec(finalWeights!, 3),
+        weights: asVec(lastWeights!, 3),
         equalThreshold: 1e-5,
         biasLiteral: diffLines.every(l => l.endsWith("- 0.0 );"))
     };
@@ -507,7 +377,7 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
     const frameBasis = (fi: readonly [number, number]) =>
         imposterFrameTransformSetup(fi, framesXY, "upper-hemisphere");
 
-    it("R1/R2: view ray along a frame Z gives zero parallax; sign matches d_ours - 0.5", () => {
+    it("R1: view ray along a frame Z gives zero parallax", () => {
         const { fragmentShader } = compileImpostorShaders("frag-depth");
         const fi: readonly [number, number] = [1, 2];
         const basis = frameBasis(fi);
@@ -515,7 +385,7 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
             (fi[0] + 0.42) / framesXY,
             (fi[1] + 0.63) / framesXY
         ];
-        // (a) camera -> pixel ray exactly along frame Z: all three frame parallaxes vanish.
+        // (a) camera -> pixel ray exactly along frame Z: all frame parallaxes vanish.
         for (const d0 of [0, 0.5, 1]) {
             const deltas = evalWgslParallax(fragmentShader, {
                 frameIdx: fi,
@@ -526,11 +396,21 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
                 basisX: basis.X,
                 basisY: basis.Y
             });
-            for (let i = 0; i < 3; i++) {
-                assert.closeTo(Math.hypot(...deltas[i]), 0, 1e-6, `frame ${i}, d0=${d0}`);
+            for (let i = 0; i < deltas.length; i++) {
+                assert.closeTo(Math.hypot(...deltas[i]), 0, 1e-6, `stmt ${i}, d0=${d0}`);
             }
         }
-        // (c) near-side surface d_ours = 0 -> delta = -0.5 * RayDir_i.xy / FramesXY.
+    });
+
+    it("R2: near-side surface (d_ours=0) shifts by -0.5 * RayDir_i.xy / FramesXY", () => {
+        const { fragmentShader } = compileImpostorShaders("frag-depth");
+        const fi: readonly [number, number] = [1, 2];
+        const basis = frameBasis(fi);
+        const uv0: readonly [number, number] = [
+            (fi[0] + 0.42) / framesXY,
+            (fi[1] + 0.63) / framesXY
+        ];
+        // (c) sign assertion for d_ours = 0 (d_ue = 1 -> 0.5 - d_ue = -0.5).
         const tilt = (10 * Math.PI) / 180;
         const dLocal = basis.Z.map((v, i) => v * Math.cos(tilt) + basis.X[i] * Math.sin(tilt));
         const deltas = evalWgslParallax(fragmentShader, {
@@ -546,15 +426,21 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
             (-0.5 * dot3(dLocal, basis.X)) / framesXY,
             (-0.5 * dot3(dLocal, basis.Y)) / framesXY
         ];
-        assert.closeTo(deltas[0][0], expected[0], 1e-5);
-        assert.closeTo(deltas[0][1], expected[1], 1e-5);
+        for (const delta of deltas) {
+            assert.closeTo(delta[0], expected[0], 1e-5);
+            assert.closeTo(delta[1], expected[1], 1e-5);
+        }
     });
 
     it("R1/R2: 10-degree off-axis ray bounds |delta| * FramesXY <= 0.5 * sin(10deg)", () => {
         const { fragmentShader } = compileImpostorShaders("frag-depth");
         const tilt = (10 * Math.PI) / 180;
         const limit = 0.5 * Math.sin(tilt) + 1e-4;
-        for (const fi of [[1, 2], [3, 5], [6, 6]] as const) {
+        for (const fi of [
+            [1, 2],
+            [3, 5],
+            [6, 6]
+        ] as const) {
             const basis = frameBasis(fi);
             const ray = basis.Z.map((v, i) => v * Math.cos(tilt) + basis.Y[i] * Math.sin(tilt));
             const uv0: readonly [number, number] = [
@@ -571,11 +457,11 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
                     basisX: basis.X,
                     basisY: basis.Y
                 });
-                for (const delta of deltas) {
+                for (let k = 0; k < deltas.length; k++) {
                     assert.isAtMost(
-                        Math.hypot(...delta) * framesXY,
+                        Math.hypot(...deltas[k]) * framesXY,
                         limit,
-                        `frame ${fi}, d0=${d0}: |delta|*FramesXY`
+                        `frame ${fi}, d0=${d0}, stmt ${k}: |delta|*FramesXY`
                     );
                 }
             }
@@ -590,19 +476,16 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
         const parallaxLines = lines.filter(
             l => /\bnodeVar\d+\.w\b/.test(l) && l.includes(`/ vec2<f32>( ${framesXY}.0 )`)
         );
-        assert.equal(parallaxLines.length, 3);
+        assert.equal(parallaxLines.length, 6, "2 passes x 3 frames");
         assert.isFalse(parallaxLines.some(l => l.includes("clamp(")));
         // `Frac_7 = frac(FinalUV * FramesXY)` used in reconstruction.
         assert.isAtLeast(
             (fragmentShader.match(/fract\( \( nodeConst\d+ \* vec2<f32>\( 4\.0 \) \) \)/g) ?? [])
                 .length,
-            3
+            6
         );
         // Literal `w.x*R + w.y*G + w.z*B` with no coverage normalisation.
-        assert.match(
-            fragmentShader,
-            /nodeVar\d+ \* vec4<f32>\( nodeVar\d+\[ 0u \] \)/
-        );
+        assert.match(fragmentShader, /nodeVar\d+ \* vec4<f32>\( nodeVar\d+\[ 0u \] \)/);
         assert.notMatch(fragmentShader, /max\( nodeConst\d+, 0\.0001 \)/);
     });
 
@@ -622,5 +505,73 @@ describe("HlodImpostorShader UE 5.9 parity (numerical WGSL evaluation)", () => {
         // Clear R dominance -> (1, 0, 0).
         const rWins = evalWgslDepthWeights(fragmentShader, [60, 30, 30.1]);
         assert.deepEqual(rWins.weights, [1, 0, 0]);
+    });
+});
+
+describe("HlodImpostorShader UE 5.9 mip truth (verified on UE hardware)", () => {
+    const chainRe =
+        /let (nodeConst\d+) = \( \( \( \( (nodeVarying\d+) \+ vec2<f32>\( ([\d.]+) \) \) \* vec2<f32>\( ([\d.]+) \) \) \* vec2<f32>\( ([\d.]+) \) \) \/ vec2<f32>\( ([\d.]+) \) \);/;
+
+    it("WGSL: three-frame blend uses textureSampleGrad on quad-UV constant chain, d0 uses textureSample", () => {
+        const { vertexShader, fragmentShader } = compileImpostorShaders("frag-depth");
+        const gradLines = fragmentShader.split("\n").filter(l => l.includes("textureSampleGrad("));
+        assert.equal(gradLines.length, 9, "3 blends x 3 textures across shadow/main pipelines");
+        const chain = fragmentShader.match(chainRe);
+        assert.isNotNull(chain, "mipUv constant chain from quad UV varying must be generated");
+        const gradConst = chain![1];
+        const quadVarying = chain![2];
+        assert.closeTo(Number(chain![3]), 0.001, 1e-6);
+        assert.closeTo(Number(chain![4]), 0.995, 1e-6);
+        assert.closeTo(Number(chain![5]), 0.6, 1e-6);
+        assert.closeTo(Number(chain![6]), 4, 1e-6, "FramesXY from test fixture");
+        assert.match(vertexShader, new RegExp(`varyings\\.${quadVarying} = uv;`));
+        for (const line of gradLines) {
+            // First occurrence inlines the chain; remaining use the shared constant.
+            assert.isTrue(
+                line.includes(`dpdx( ${gradConst} )`) ||
+                    line.includes(`dpdx( ( ( ( ( ${quadVarying} + vec2<f32>( 0.001 ) )`),
+                `unexpected mip gradient in: ${line}`
+            );
+            assert.isTrue(
+                line.includes(`- dpdy( ${gradConst} )`) || line.includes("- dpdy( nodeConst"),
+                `unexpected dy gradient in: ${line}`
+            );
+        }
+        // `Impostor_Find_Intersection.TextureSample_0` (UseDepthTexture) uses implicit derivatives.
+        assert.equal(
+            (fragmentShader.match(/textureSample\( nodeUniform\d+, nodeUniform\d+_sampler,/g) ?? [])
+                .length,
+            6,
+            "pre-parallax d0 samples must be textureSample (no grad)"
+        );
+    });
+
+    it("LOD: quad UV0=(p+0.001)*0.995/(10*F), Derivative UVs=TexCoord0*10*0.6 (T=4096,F=16)", () => {
+        const { fragmentShader } = compileImpostorShaders("frag-depth");
+        const chain = fragmentShader.match(chainRe);
+        assert.isNotNull(chain, "gradient chain must be present in WGSL");
+        // UE mesh UV0 = (saturate(p)+0.001)*0.995/(F*10); multiplying by 10*0.6
+        // gives 0.995*0.6/F on quad UV, matching the WGSL chain.
+        const uvBias = Number(chain![3]);
+        const uvScale = Number(chain![4]);
+        const mipScale = Number(chain![5]);
+        const framesXY = Number(chain![6]);
+        assert.closeTo(uvBias, 0.001, 1e-6);
+        assert.closeTo(uvScale * mipScale, 0.995 * 0.6, 1e-6);
+        assert.closeTo((uvScale * mipScale) / framesXY, (0.995 * 0.6) / 4, 1e-6);
+
+        const T = 4096;
+        const F = 16;
+        const ueDeltaLod = Math.log2(uvScale * mipScale); // log2(0.597) ~= -0.744
+        const implicitLod = (H: number) => Math.log2(T / (F * H));
+        const ueLod = (H: number) => implicitLod(H) + ueDeltaLod;
+        // UE hardware at scale 0.6: 256 px and 800 px quad both sample mip 0.
+        assert.isBelow(ueLod(256), 0, "H=256 must stay below LOD 0 (UE mip 0)");
+        assert.isBelow(ueLod(800), 0, "H=800 must stay below LOD 0 (UE mip 0)");
+        assert.closeTo(ueLod(64), 1.25, 0.02, "H=64 LOD ~= 1.25");
+        // The earlier 6 * quadUv misreading adds log2(6 * F) = 6.585 LOD at H=256.
+        const wrong6xLod256 = implicitLod(256) + Math.log2(6 * F);
+        assert.closeTo(wrong6xLod256, 6.58, 0.02);
+        assert.isFalse(wrong6xLod256 < 0, "6 * quadUv fails the H=256 mip-0 condition");
     });
 });

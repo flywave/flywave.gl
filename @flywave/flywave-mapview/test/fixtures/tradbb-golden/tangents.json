@@ -1,0 +1,1950 @@
+{
+ "source": "/private/var/tmp/tradbb-truth/mesh/Fir_tangents.json",
+ "lod": 1,
+ "vertices": [
+  {
+   "section": 2,
+   "index_in_section": 0,
+   "position": [
+    0.0,
+    -17.240309,
+    133.998138
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.124695,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 1,
+   "position": [
+    0.0,
+    -51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.041779,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 2,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.166138,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 3,
+   "position": [
+    0.0,
+    24.136435,
+    133.998138
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.224243,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 4,
+   "position": [
+    0.0,
+    -51.720924,
+    4.695815
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.041779,
+    0.311279
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 5,
+   "position": [
+    0.0,
+    51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 6,
+   "position": [
+    0.0,
+    -17.240309,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.124695,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 7,
+   "position": [
+    0.0,
+    51.720924,
+    39.176434
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.228394
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 8,
+   "position": [
+    0.0,
+    40.945732,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.264648,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 9,
+   "position": [
+    -19.809952,
+    -19.809952,
+    133.998138
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.432129,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 10,
+   "position": [
+    -36.572216,
+    -36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.375244,
+    0.228394
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 11,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.499512,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 12,
+   "position": [
+    18.286108,
+    18.286108,
+    133.998138
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.561523,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 13,
+   "position": [
+    -36.572216,
+    -36.572216,
+    4.695815
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.375244,
+    0.311279
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 14,
+   "position": [
+    36.572216,
+    36.572216,
+    56.41674
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.624023,
+    0.18689
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 15,
+   "position": [
+    -6.09537,
+    -6.09537,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.47876,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 16,
+   "position": [
+    36.572216,
+    36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.624023,
+    0.228394
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 17,
+   "position": [
+    26.413273,
+    26.413273,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.589355,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 18,
+   "position": [
+    -20.688372,
+    -0.0,
+    133.998138
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.783203,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 19,
+   "position": [
+    -51.720924,
+    -1e-06,
+    56.41674
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.18689
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 20,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.833008,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 21,
+   "position": [
+    24.136435,
+    0.0,
+    133.998138
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.891113,
+    0.000332
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 22,
+   "position": [
+    -51.720924,
+    -1e-06,
+    21.936123
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.269775
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 23,
+   "position": [
+    51.720924,
+    1e-06,
+    65.036896
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.957031,
+    0.166138
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 24,
+   "position": [
+    -25.860462,
+    -0.0,
+    -3.924339
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.770508,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 25,
+   "position": [
+    51.720924,
+    1e-06,
+    39.176434
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.957031,
+    0.228394
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 26,
+   "position": [
+    40.945732,
+    0.0,
+    -3.924339
+   ],
+   "tangent_x": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "uv0": [
+    0.931152,
+    0.332031
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 27,
+   "position": [
+    17.067036,
+    -17.067036,
+    133.998138
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.108093,
+    0.33374
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 28,
+   "position": [
+    30.476849,
+    -30.476849,
+    39.176434
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.0625,
+    0.561523
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 29,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.166138,
+    0.499512
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 30,
+   "position": [
+    -12.19074,
+    12.19074,
+    133.998138
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.207642,
+    0.33374
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 31,
+   "position": [
+    30.476849,
+    -30.476849,
+    13.315969
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.0625,
+    0.624023
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 32,
+   "position": [
+    -36.572216,
+    36.572216,
+    65.036896
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.499512
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 33,
+   "position": [
+    18.286108,
+    -18.286108,
+    -3.924339
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.104004,
+    0.665527
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 34,
+   "position": [
+    -36.572216,
+    36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.561523
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 35,
+   "position": [
+    -28.953005,
+    28.953007,
+    -3.924339
+   ],
+   "tangent_x": [
+    -0.708661,
+    0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.264648,
+    0.665527
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 36,
+   "position": [
+    51.720924,
+    -25.860462,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.4375,
+    2.375
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 37,
+   "position": [
+    0.0,
+    -51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.375,
+    2.5
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 38,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.5,
+    2.5
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 39,
+   "position": [
+    51.720924,
+    25.860462,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.5625,
+    2.375
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 40,
+   "position": [
+    -8.620154,
+    -51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.375,
+    2.519531
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 41,
+   "position": [
+    0.0,
+    51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.623047,
+    2.5
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 42,
+   "position": [
+    -51.720924,
+    -25.860462,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.4375,
+    2.623047
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 43,
+   "position": [
+    -17.240309,
+    51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.623047,
+    2.541016
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 44,
+   "position": [
+    -51.720924,
+    40.22739,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    0.0,
+    1.0
+   ],
+   "uv0": [
+    2.595703,
+    2.623047
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 45,
+   "position": [
+    -12.19074,
+    12.190739,
+    133.998138
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.791504,
+    0.33374
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 46,
+   "position": [
+    -36.57222,
+    36.572216,
+    65.036896
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.499512
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 47,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.833008,
+    0.499512
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 48,
+   "position": [
+    17.067036,
+    -17.067036,
+    133.998138
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.891113,
+    0.33374
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 49,
+   "position": [
+    -36.57222,
+    36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.561523
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 50,
+   "position": [
+    30.476849,
+    -30.476847,
+    39.176434
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.936523,
+    0.561523
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 51,
+   "position": [
+    -28.953007,
+    28.953005,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.734375,
+    0.665527
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 52,
+   "position": [
+    30.476849,
+    -30.476847,
+    13.315969
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.936523,
+    0.624023
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 53,
+   "position": [
+    18.28611,
+    -18.286108,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.89502,
+    0.665527
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 54,
+   "position": [
+    24.136435,
+    -0.0,
+    133.998138
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.108093,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 55,
+   "position": [
+    51.720924,
+    -1e-06,
+    65.036896
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.041779,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 56,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.166138,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 57,
+   "position": [
+    -20.688368,
+    0.0,
+    133.998138
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.215942,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 58,
+   "position": [
+    51.720924,
+    -1e-06,
+    39.176434
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.041779,
+    0.89502
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 59,
+   "position": [
+    -51.720924,
+    1e-06,
+    56.41674
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.853516
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 60,
+   "position": [
+    40.945732,
+    -0.0,
+    -3.924339
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.067688,
+    0.998535
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 61,
+   "position": [
+    -51.720924,
+    1e-06,
+    21.936123
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.290527,
+    0.936523
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 62,
+   "position": [
+    -25.860462,
+    0.0,
+    -3.924339
+   ],
+   "tangent_x": [
+    -1.0,
+    0.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "uv0": [
+    0.228394,
+    0.998535
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 63,
+   "position": [
+    18.28611,
+    18.286108,
+    133.998138
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.437256,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 64,
+   "position": [
+    36.57222,
+    36.572216,
+    56.41674
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.375244,
+    0.853516
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 65,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.499512,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 66,
+   "position": [
+    -19.809952,
+    -19.809952,
+    133.998138
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.566895,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 67,
+   "position": [
+    36.57222,
+    36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.375244,
+    0.89502
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 68,
+   "position": [
+    -36.57222,
+    -36.572216,
+    39.176434
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.624023,
+    0.89502
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 69,
+   "position": [
+    26.413269,
+    26.413269,
+    -3.924339
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.409668,
+    0.998535
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 70,
+   "position": [
+    -36.57222,
+    -36.572216,
+    4.695815
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.624023,
+    0.978027
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 71,
+   "position": [
+    -6.09537,
+    -6.095369,
+    -3.924339
+   ],
+   "tangent_x": [
+    -0.708661,
+    -0.708661,
+    0.0
+   ],
+   "tangent_z_normal": [
+    0.708661,
+    -0.708661,
+    0.0
+   ],
+   "uv0": [
+    0.52002,
+    0.998535
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 72,
+   "position": [
+    -1e-06,
+    24.136435,
+    133.998138
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.774902,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 73,
+   "position": [
+    -1e-06,
+    51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 74,
+   "position": [
+    0.0,
+    0.0,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.833008,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 75,
+   "position": [
+    0.0,
+    -17.240309,
+    133.998138
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.874512,
+    0.666992
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 76,
+   "position": [
+    -1e-06,
+    51.720924,
+    39.176434
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.708496,
+    0.89502
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 77,
+   "position": [
+    1e-06,
+    -51.720924,
+    65.036896
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.957031,
+    0.833008
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 78,
+   "position": [
+    -1e-06,
+    40.945732,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.734375,
+    0.998535
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 79,
+   "position": [
+    1e-06,
+    -51.720924,
+    4.695815
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.957031,
+    0.978027
+   ],
+   "b_flip_y": false
+  },
+  {
+   "section": 2,
+   "index_in_section": 80,
+   "position": [
+    0.0,
+    -17.240309,
+    -3.924339
+   ],
+   "tangent_x": [
+    0.0,
+    -1.0,
+    0.0
+   ],
+   "tangent_z_normal": [
+    1.0,
+    0.0,
+    0.0
+   ],
+   "uv0": [
+    0.874512,
+    0.998535
+   ],
+   "b_flip_y": false
+  }
+ ]
+}

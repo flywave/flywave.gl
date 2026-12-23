@@ -1,0 +1,86 @@
+{
+    "version": 1,
+    "schema": "flywave.impostor.ue59.v1",
+    "species": "Fir",
+    "framesXY": 3,
+    "frameCount": 9,
+    "impostorType": "traditional-billboards",
+    "depthConvention": "ue-frame-depth",
+    "normalSpace": "object-z-up",
+    "upAxis": "z",
+    "pivot": {
+        "origin": [0, 0, 0.65036896],
+        "offsetVector": [0.0, 0.0, 0.65036896],
+        "objectRadius": 0.6896123504638672,
+        "scaledSize": 1.3792247009277343
+    },
+    "textures": {
+        "baseColor": {
+            "url": "Fir_BaseColor.png",
+            "width": 1024,
+            "height": 1024
+        },
+        "normal": {
+            "url": "Fir_Normal.png",
+            "width": 1024,
+            "height": 1024
+        }
+    },
+    "depth": {
+        "channel": "normal.a",
+        "parallaxMode": "single-sample"
+    },
+    "material": {
+        "opacityMaskClipValue": 0.5,
+        "maskOffset": 0,
+        "doubleSided": false,
+        "shadingModel": "two-sided-foliage",
+        "constantSpecular": 0.5,
+        "constantRoughness": 0.5,
+        "constantOpacity": 0.5,
+        "parallaxMode": "single-sample"
+    },
+    "bake": {
+        "atlasResolution": 1023,
+        "atlasResolutionPerFrame": 341
+    },
+    "traditionalBillboards": {
+        "cards": {
+            "url": "cards.json",
+            "cardCount": 9,
+            "vertexCount": 81,
+            "triangleCount": 72
+        },
+        "atlas": {
+            "rowOrder": "top-left-v-down",
+            "wrap": "repeat"
+        },
+        "material": {
+            "opacityMaskClipValue": 0.5,
+            "maskOffset": 0,
+            "doubleSided": false,
+            "shadingModel": "two-sided-foliage",
+            "constantSpecular": 0.5,
+            "constantRoughness": 0.5,
+            "constantOpacity": 0.5,
+            "parallaxMode": "none",
+            "multiIterationParallax": false,
+            "bumpOffsetParallax": false,
+            "useSpriteVertexShader": false,
+            "maxSteps": 256,
+            "enableParallax": 1,
+            "spriteExpansion": 0.35,
+            "referencePlaneSides": 0.5,
+            "referencePlaneTop": 0.5,
+            "backfaceSideThreshold": 0.75,
+            "backfaceTopThreshold": 0.25,
+            "backfacingQuadBias": 0.08,
+            "ditherSideExponent": 2,
+            "ditherTopExponent": 0.5,
+            "shadowDithering": 1.5,
+            "scatterMaskMin": 0.35,
+            "scatterMaskLength": 0.5,
+            "subsurfaceColor": [1, 1, 1, 1.5]
+        }
+    }
+}

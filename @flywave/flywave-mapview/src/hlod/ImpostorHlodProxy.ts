@@ -19,6 +19,10 @@ import {
 import type { HlodProxy, HlodProxyLoadRequest } from "./HlodProxyFactory";
 import { applyHlodShadowFlags } from "./HlodShadowFlags";
 import { parseImpostorInstances } from "./ImpostorMeta";
+import {
+    type TraditionalBillboardsProxyOptions,
+    createTraditionalBillboardsProxy
+} from "./TraditionalBillboardsHlodProxy";
 
 export interface ImpostorInstancedHlodProxyFactoryOptions {
     readonly atlasLoader?: ImpostorAtlasLoader;
@@ -30,6 +34,8 @@ export interface ImpostorInstancedHlodProxyFactoryOptions {
     readonly impostorBlendMultipleFrames?: boolean;
     /** UE `Clamp Frame UVs` static switch (default False per `ClampImpostorFrameUVs`). */
     readonly impostorClampFrameUVs?: boolean;
+    /** Options for `impostorType === "traditional-billboards"` proxies. */
+    readonly traditionalBillboards?: TraditionalBillboardsProxyOptions;
 }
 
 /**
@@ -56,6 +62,7 @@ export class ImpostorInstancedHlodProxyFactory {
     private readonly m_cameraPush?: number;
     private readonly m_blendMultipleFrames?: boolean;
     private readonly m_clampFrameUVs?: boolean;
+    private readonly m_traditionalOptions?: TraditionalBillboardsProxyOptions;
 
     constructor(options: ImpostorInstancedHlodProxyFactoryOptions = {}) {
         this.m_loader = options.atlasLoader ?? new ImpostorAtlasLoader();
@@ -63,6 +70,7 @@ export class ImpostorInstancedHlodProxyFactory {
         this.m_cameraPush = options.cameraPush;
         this.m_blendMultipleFrames = options.impostorBlendMultipleFrames;
         this.m_clampFrameUVs = options.impostorClampFrameUVs;
+        this.m_traditionalOptions = options.traditionalBillboards;
     }
 
     async load(request: HlodProxyLoadRequest): Promise<HlodProxy> {
@@ -78,24 +86,44 @@ export class ImpostorInstancedHlodProxyFactory {
         const baseUrl = response.url || request.assetUrl;
         const payload = parseImpostorInstances(await response.json(), context);
 
-        const group = new Group();
-        group.name = "hlod-impostor-instanced";
         const assets = new Map<string, ImpostorAtlasAsset>();
+        const group = new Group();
         const bundles: ImpostorMaterialBundle[] = [];
         const geometries: BufferGeometry[] = [];
         const meshes: InstancedMesh[] = [];
-
         try {
             for (const entry of payload.assets) {
                 const metaUrl = new URL(entry.asset, baseUrl).href;
-                let atlas = assets.get(metaUrl);
-                if (!atlas) {
+                if (!assets.has(metaUrl)) {
                     throwIfAborted();
-                    atlas = await this.m_loader.loadAsset(metaUrl, {
-                        signal: request.signal
-                    });
-                    assets.set(metaUrl, atlas);
+                    assets.set(
+                        metaUrl,
+                        await this.m_loader.loadAsset(metaUrl, { signal: request.signal })
+                    );
                 }
+            }
+            // Manifest tile type stays `impostor-instanced`; dispatch by the
+            // species' `impostorType` declared in `impostor.json`.
+            const isTraditional = [...assets.values()].some(
+                atlas => atlas.meta.impostorType === "traditional-billboards"
+            );
+            if (isTraditional) {
+                return await createTraditionalBillboardsProxy({
+                    payload,
+                    baseUrl,
+                    atlases: assets,
+                    signal: request.signal,
+                    options: this.m_traditionalOptions,
+                    releaseAtlases: () => {
+                        for (const atlas of assets.values()) this.m_loader.releaseAsset(atlas);
+                    }
+                });
+            }
+
+            group.name = "hlod-impostor-instanced";
+            for (const entry of payload.assets) {
+                const metaUrl = new URL(entry.asset, baseUrl).href;
+                const atlas = assets.get(metaUrl)!;
                 const bundle = createImpostorMaterial({
                     meta: atlas.meta,
                     baseColor: atlas.baseColor,

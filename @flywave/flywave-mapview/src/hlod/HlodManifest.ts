@@ -27,7 +27,8 @@ export const HLOD_LEVEL_TYPES = [
     "glb",
     "nanite",
     "nanite-instanced",
-    "impostor-instanced"
+    "impostor-instanced",
+    "billboard-instanced"
 ] as const;
 
 export type HlodLevelType = (typeof HLOD_LEVEL_TYPES)[number];

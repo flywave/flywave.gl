@@ -1,0 +1,63 @@
+{
+    "version": 1,
+    "source": "flywave-hlod-tools/tests/hlod_billboard_tests.cpp:testSyntheticBakeAndVerify",
+    "atlasSize": 768,
+    "bakerVersion": "st-v9-4",
+    "normalMode": "v9",
+    "boxMarkers": {
+        "trunk": { "min": [-0.3, -0.3, 0.0], "max": [0.3, 0.3, 1.6], "color": [0.15, 0.08, 0.03] },
+        "red": { "min": [-0.2, 1.0, 0.8], "max": [0.2, 1.4, 1.2], "color": [1.0, 0.0, 0.0] },
+        "blue": { "min": [1.0, -0.2, 0.8], "max": [1.4, 0.2, 1.2], "color": [0.0, 0.0, 1.0] },
+        "green": { "min": [-0.25, -0.25, 1.6], "max": [0.25, 0.25, 1.8], "color": [0.0, 1.0, 0.0] }
+    },
+    "side0": {
+        "frameIndex": 0,
+        "red": {
+            "point": [0.0, 1.2, 1.0],
+            "minRgb": [210, 0, 0],
+            "maxRgb": [255, 50, 50],
+            "minAlpha": 180
+        },
+        "green": {
+            "point": [0.0, 0.0, 1.7],
+            "minRgb": [0, 180, 0],
+            "maxRgb": [90, 255, 90],
+            "minAlpha": 180
+        },
+        "trunk": {
+            "point": [-0.3, 0.0, 0.8],
+            "minRgb": [0, 0, 0],
+            "maxRgb": [255, 255, 255],
+            "minAlpha": 180
+        },
+        "empty": {
+            "cardX": 0.02,
+            "cardY": 0.95,
+            "minRgb": [0, 0, 0],
+            "maxRgb": [255, 255, 255],
+            "maxAlpha": 10
+        }
+    },
+    "top": {
+        "frameIndex": 8,
+        "blue": {
+            "point": [1.2, 0.0, 1.0],
+            "minRgb": [0, 0, 210],
+            "maxRgb": [50, 50, 255],
+            "minAlpha": 180
+        },
+        "red": {
+            "point": [0.0, 1.2, 1.0],
+            "minRgb": [210, 0, 0],
+            "maxRgb": [255, 50, 50],
+            "minAlpha": 180
+        }
+    },
+    "normalProbe": {
+        "side0CardX": 0.5,
+        "side0CardY": 0.4444444444444444,
+        "expectedDecoded": [0.0, 0.0, 1.0],
+        "tolerance": 0.06,
+        "roughnessByteRange": [190, 193]
+    }
+}
