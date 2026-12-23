@@ -22,3 +22,8 @@ export * from "./HlodTile";
 export * from "./HlodTemporalLod";
 export * from "./HlodViewDistanceScale";
 export * from "./HlodShadowFlags";
+export * from "./ImpostorMeta";
+export * from "./ImpostorMath";
+export * from "./ImpostorAtlasLoader";
+export * from "./ImpostorMaterialFactory";
+export * from "./ImpostorHlodProxy";

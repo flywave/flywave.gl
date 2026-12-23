@@ -103,8 +103,13 @@ export interface HlodSystemOptions {
     sceneRoot: Object3D;
     /** Source-visibility hooks (the host owns the source data). */
     sceneAdapter?: HlodSceneAdapter;
-    /** Replaces the default `glb` + `nanite` factories. */
+    /** Replaces the default proxy factories. */
     proxyFactories?: readonly HlodProxyFactory[];
+    /** Depth output strategy for `impostor-instanced` (default `frag-depth`). */
+    impostorDepthMode?: "frag-depth" | "no-pdo";
+    /** UE impostor static switch overrides (attribution / diagnostics). */
+    impostorBlendMultipleFrames?: boolean;
+    impostorClampFrameUVs?: boolean;
     /** Live Nanite system used for per-asset opacity (HLOD cross-fades). */
     naniteSystem?: () => NaniteSystem | undefined;
     /** Called when an async load changes something; the host should request a frame. */
@@ -192,7 +197,12 @@ export class HlodSystem extends EventDispatcher implements HlodTileHost {
         this.m_sceneRoot = options.sceneRoot;
         const factories =
             options.proxyFactories ??
-            createDefaultHlodProxyFactories({ naniteSystem: options.naniteSystem });
+            createDefaultHlodProxyFactories({
+                naniteSystem: options.naniteSystem,
+                impostorDepthMode: options.impostorDepthMode,
+                impostorBlendMultipleFrames: options.impostorBlendMultipleFrames,
+                impostorClampFrameUVs: options.impostorClampFrameUVs
+            });
         this.m_registry = new HlodProxyRegistry(factories);
         this.m_sceneAdapter = options.sceneAdapter ?? {};
         this.m_hasSource = typeof options.sceneAdapter?.setSourceState === "function";

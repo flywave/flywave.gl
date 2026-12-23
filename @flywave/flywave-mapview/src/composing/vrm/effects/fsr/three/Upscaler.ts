@@ -441,6 +441,8 @@ export class Upscaler {
         const core = this._readyCore();
         const resolved: CoreGuideDispatchInputs<GPUTexture> = {
             depth: getGPUTexture(this._renderer, inputs.depth),
+            seeThroughDepth:
+                inputs.seeThroughDepth && getGPUTexture(this._renderer, inputs.seeThroughDepth),
             velocity: getGPUTexture(this._renderer, inputs.velocity),
             reset: inputs.reset,
             resetTexture: inputs.resetTexture && getGPUTexture(this._renderer, inputs.resetTexture),
@@ -483,6 +485,10 @@ export class Upscaler {
         return {
             color: getGPUTexture(r, inputs.color),
             depth: inputs.depth && getGPUTexture(r, inputs.depth),
+            seeThroughDepth: inputs.seeThroughDepth && getGPUTexture(r, inputs.seeThroughDepth),
+            ghostColor: inputs.ghostColor && getGPUTexture(r, inputs.ghostColor),
+            ghostMix: inputs.ghostMix,
+            ghostFadeDistance: inputs.ghostFadeDistance,
             velocity: inputs.velocity && getGPUTexture(r, inputs.velocity),
             reactive: inputs.reactive && getGPUTexture(r, inputs.reactive),
             reactiveOpaqueColor:

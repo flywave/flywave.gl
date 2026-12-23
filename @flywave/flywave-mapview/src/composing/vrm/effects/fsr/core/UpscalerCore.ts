@@ -418,6 +418,10 @@ export class UpscalerCore<THandle = GPUTexture> {
     // 1×1 zero texture bound in place of a reactive mask when the caller
     // doesn't supply one (WebGPU zero-inits it, so reactivity reads 0).
     private _reactiveDummy: GPUTexture | null = null;
+    // 1×1 zero dummies for the absent see-through layer (same GPU types as the
+    // CustomDepth depth attachment and own-material rgba16float colour pass).
+    private _seeThroughDummy: GPUTexture | null = null;
+    private _ghostColorDummy: GPUTexture | null = null;
     // Render-res target the auto-generated reactive mask is written into when
     // the caller passes an opaque-only color to diff against the final color.
     private _reactiveGenerated: GPUTexture | null = null;
@@ -1435,6 +1439,7 @@ export class UpscalerCore<THandle = GPUTexture> {
         // single submit — the seam exists for the split-dispatch guides API.
         this._encodeGuides(encoder, {
             depth: inputs.depth,
+            seeThroughDepth: inputs.seeThroughDepth,
             velocity: inputs.velocity,
             resetTexture: inputs.resetTexture
         });
@@ -1504,6 +1509,7 @@ export class UpscalerCore<THandle = GPUTexture> {
 
         //* Depth Clip — disocclusion against the reconstructed previous depth.
         // A separate pass: every pixel's scatter must land before any reads.
+        const seeThroughView = this._seeThroughView(inputs.seeThroughDepth);
         const depthClipBindGroup = this._depthClipPass.createBindGroup([
             { buffer: this._constantsEarly.buffer },
             depthCur.createView(),
@@ -1511,7 +1517,9 @@ export class UpscalerCore<THandle = GPUTexture> {
             { buffer: scatterBuffer },
             this._masks!.createView(),
             { buffer: nextScatterBuffer },
-            (this._frameResetSignal ?? this._reactiveDummy!).createView()
+            (this._frameResetSignal ?? this._reactiveDummy!).createView(),
+            depthView,
+            seeThroughView
         ]);
         const depthClipPass = encoder.beginComputePass({
             label: "upscale-depth-clip",
@@ -1705,7 +1713,10 @@ export class UpscalerCore<THandle = GPUTexture> {
                 this._shadingSignal!.createView(),
                 this._masks!.createView(),
                 shadingMemoryIn.createView(),
-                this._shadingBlockMemory![1 - this._historyIndex].createView()
+                this._shadingBlockMemory![1 - this._historyIndex].createView(),
+                this._ghostColorView(inputs.ghostColor),
+                this._seeThroughView(inputs.seeThroughDepth),
+                this._sceneDepthView(inputs.depth)
             ]);
             const shadingPass = encoder.beginComputePass({
                 label: "upscale-shading-change",
@@ -1738,7 +1749,10 @@ export class UpscalerCore<THandle = GPUTexture> {
             exposureCur.createView(),
             reactiveView,
             exposurePrev.createView(),
-            shadingSignalView
+            shadingSignalView,
+            this._ghostColorView(inputs.ghostColor),
+            this._seeThroughView(inputs.seeThroughDepth),
+            this._sceneDepthView(inputs.depth)
         ]);
         const accumulatePass = encoder.beginComputePass({
             label: "upscale-accumulate",
@@ -1851,6 +1865,23 @@ export class UpscalerCore<THandle = GPUTexture> {
     // Stages and uploads one stage's constants. Accepts either dispatch shape —
     // the guides stage has no color, and every field this reads is shared
     // between the two input types.
+    private _sceneDepthView(texture: GPUTexture): GPUTextureView {
+        return texture.createView(
+            texture.format.includes("stencil") ? { aspect: "depth-only" } : undefined
+        );
+    }
+
+    private _seeThroughView(texture: GPUTexture | undefined): GPUTextureView {
+        const gpu = texture ?? this._seeThroughDummy!;
+        return gpu.createView(
+            gpu.format.includes("stencil") ? { aspect: "depth-only" } : undefined
+        );
+    }
+
+    private _ghostColorView(texture: GPUTexture | undefined): GPUTextureView {
+        return (texture ?? this._ghostColorDummy!).createView();
+    }
+
     private _writeConstants(
         c: ConstantsBuffer,
         inputs: Omit<DispatchInputs<GPUTexture>, "color">,
@@ -1878,6 +1909,7 @@ export class UpscalerCore<THandle = GPUTexture> {
             this._effectiveSettings.historyWeightPixelSpeed
         );
         c.setHistoryWeightClamp(clampUniforms.amplitude, clampUniforms.invPixelSpeed);
+        c.setGhostParams(inputs.ghostMix ?? 0, inputs.ghostFadeDistance ?? 5);
         c.setExposure(this._effectiveSettings.exposure);
         c.setDeltaTime(inputs.deltaTime ?? 1 / 60);
         c.setFrameIndex(this._frameIndex);
@@ -1969,6 +2001,18 @@ export class UpscalerCore<THandle = GPUTexture> {
             label: "upscale-reactive-dummy",
             size: { width: 1, height: 1 },
             format: "r8unorm",
+            usage: GPUTextureUsage.TEXTURE_BINDING
+        });
+        this._seeThroughDummy = this._device.createTexture({
+            label: "upscale-see-through-dummy",
+            size: { width: 1, height: 1 },
+            format: "depth32float",
+            usage: GPUTextureUsage.TEXTURE_BINDING
+        });
+        this._ghostColorDummy = this._device.createTexture({
+            label: "upscale-ghost-color-dummy",
+            size: { width: 1, height: 1 },
+            format: "rgba16float",
             usage: GPUTextureUsage.TEXTURE_BINDING
         });
 
@@ -2142,6 +2186,10 @@ export class UpscalerCore<THandle = GPUTexture> {
         this._shadingSignal = null;
         this._reactiveDummy?.destroy();
         this._reactiveDummy = null;
+        this._seeThroughDummy?.destroy();
+        this._seeThroughDummy = null;
+        this._ghostColorDummy?.destroy();
+        this._ghostColorDummy = null;
         if (this._shadingLumaHistory) {
             this._shadingLumaHistory.forEach(texture => texture.destroy());
             this._shadingLumaHistory = null;

@@ -16,7 +16,6 @@ import {
     select,
     uniform,
     uniformArray,
-    vec2,
     vec3,
     vec4,
     viewportUV
@@ -33,8 +32,7 @@ import {
 
 import type { LocalFogVolumeInstance } from "./AtmosphereContext";
 import { getAtmosphereContext } from "./AtmosphereContext";
-import { getTransmittanceToSun } from "./common";
-import { getIndirectLuminance } from "./runtime";
+import { getFogSkyLuminance, getFogSunIlluminance } from "./runtime";
 import { cameraFar, inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { TempNode } from "../tsl/node";
 import { depthToViewZ, scenePassLoad, screenToPositionView } from "../tsl/transformations";
@@ -253,11 +251,7 @@ export class LocalFogVolumesNode extends TempNode {
             camera,
             matrixViewToECEF,
             cameraPositionECEF,
-            cameraPositionUnit,
-            altitudeCorrectionUnit,
             sunDirectionECEF,
-            lutNode,
-            parametersNode
         } = atmosphereContext;
         const { _colorNode: colorNode, _depthNode: depthNode } = this;
 
@@ -319,43 +313,17 @@ export class LocalFogVolumesNode extends TempNode {
             const rayDir = rel.div(rayLen).toVar();
             const cameraPos = cameraPositionECEF.toVar();
 
-            // Sun illuminance in scene units — the same product the scene's
-            // direct light receives (UE's LFV directional colour is
+            // Sun illuminance in scene units — the shared atmosphere function,
+            // verbatim this node's old expression (UE's LFV directional colour
             // `GetSunIlluminanceAccountingForSkyAtmospherePerPixelTransmittance`).
-            const cameraUnit = cameraPositionUnit.add(altitudeCorrectionUnit).toVar();
-            const cameraRadius = cameraUnit.length().toVar();
-            const sunIlluminance = parametersNode.solarIrradiance
-                .mul(
-                    getTransmittanceToSun(
-                        lutNode.getTextureNode("transmittance"),
-                        cameraRadius,
-                        cameraUnit.dot(sunDirectionECEF).div(cameraRadius)
-                    )
-                )
-                .mul(parametersNode.sunRadianceToLuminance)
-                .mul(parametersNode.luminanceScale)
-                .mul(atmosphereContext.sunDirectIntensity ?? float(1.0))
-                .toVar();
+            const sunIlluminance = getFogSunIlluminance().toVar();
             const sunDir = sunDirectionECEF.normalize().toVar();
 
-            // Sky radiance around the receiver, the substitute for UE's
-            // SkySH term (see the class comment). Ground-facing rays are
-            // mirrored above the horizon, like the height fog's ambient term,
-            // so the volume is lit by the sky hemisphere rather than by the
-            // dark ground below it.
-            const up = cameraPositionECEF.normalize().toVar();
-            const skyRay = rayDir
-                .sub(up.mul(rayDir.dot(up).min(0.0).mul(2.0)))
-                .normalize()
-                .toVar();
-            const skyRadiance = getIndirectLuminance(
-                cameraUnit,
-                skyRay,
-                vec2(0.0),
-                sunDirectionECEF
-            )
-                .get("luminance")
-                .toVar();
+            // Sky radiance around the receiver — the shared atmosphere
+            // function (runtime.ts getFogSkyLuminance) mirrors ground-facing
+            // rays above the horizon and looks up the SAME LUT the froxel sky
+            // term now calls. UE's SkySH equivalent, LocalFogVolumeCommon.ush:312.
+            const skyRadiance = getFogSkyLuminance(rayDir).toVar();
 
             const luminance = vec3(0.0).toVar();
             const transmittance = float(1.0).toVar();

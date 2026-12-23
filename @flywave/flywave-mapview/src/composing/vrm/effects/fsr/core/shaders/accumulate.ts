@@ -1,6 +1,12 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_TONEMAP } from "./common";
+import {
+    WGSL_COLOR,
+    WGSL_CONSTANTS,
+    WGSL_DEPTH,
+    WGSL_TONEMAP,
+    WGSL_TRANSLUCENCY_BODY
+} from "./common";
 import { assembleShader } from "./wgsl";
 
 /**
@@ -54,9 +60,13 @@ import { assembleShader } from "./wgsl";
  *       conditioning exposure, corrected for when fixed or app-supplied)
  * - 12: shading-change response, ceil(render/2) (r32float from
  *       shadingChange.ts; 1×1 zero dummy when the detector is off)
+ * - 13: translucent own-material colour, render size (rgba16float; 1×1 zero dummy)
+ * - 14: CustomDepth / translucent depth, render size (depth texture; 1×1 zero dummy)
+ * - 15: scene depth, render size (raw reversed depth texture)
  */
 export const ACCUMULATE_SHADER = assembleShader(
     WGSL_CONSTANTS,
+    WGSL_DEPTH,
     WGSL_COLOR,
     WGSL_TONEMAP,
     /* wgsl */ `
@@ -72,6 +82,11 @@ export const ACCUMULATE_SHADER = assembleShader(
 @group(0) @binding(10) var reactiveMask : texture_2d<f32>;
 @group(0) @binding(11) var exposurePrevTex : texture_2d<f32>;
 @group(0) @binding(12) var shadingChangeTex : texture_2d<f32>;
+@group(0) @binding(13) var ghostColor : texture_2d<f32>;
+@group(0) @binding(14) var seeThroughDepth : texture_depth_2d;
+@group(0) @binding(15) var sceneDepth : texture_depth_2d;
+
+${WGSL_TRANSLUCENCY_BODY}
 
 const PI : f32 = 3.14159265358979;
 // How hard a fully-reactive pixel snaps to the current frame in the blend.
@@ -201,7 +216,9 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let uv = (vec2f(gid.xy) + 0.5) * C.displaySizeInv;
     let renderCoord = clamp(vec2i(uv * C.renderSize), vec2i(0), vec2i(C.renderSize) - 1);
     let motion = textureLoad(dilatedMotion, renderCoord, 0).xy;
-    let disocclusion = textureLoad(masks, renderCoord, 0).r;
+    let maskSample = textureLoad(masks, renderCoord, 0);
+    let disocclusion = maskSample.r;
+    let seeThroughFlag = select(0.0, maskSample.g, C.ghostMix > 0.0);
     // Pre-exposure for this frame (auto or manual) — divided back out at output.
     // .b carries the app's host pre-exposure (1.0 when none is supplied).
     let frameInfo = textureLoad(exposureTex, vec2i(0), 0);
@@ -237,7 +254,16 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
             let d = srcPos - vec2f(coord);
             let w = lanczos2(d.x) * lanczos2(d.y);
             let src = textureLoad(inputColor, coord, 0);
-            let c = tonemapInvertible(src.rgb * exposure);
+            var c = tonemapInvertible(src.rgb * exposure);
+            // UE TSR ComposeTranslucency (TSRShadingAnalysis.ush:42-55,
+            // TSRRejectShading.usf:425-440): on see-through texels the current
+            // colour and 3x3 neighbourhood statistics come from the composed
+            // opaque + own-material translucent input, so buried colour edges
+            // are not treated as terrain outliers. Non-see-through centre
+            // texels skip this branch and keep the original expression.
+            if (C.ghostMix > 0.0 && seeThroughFlag > 0.5) {
+                c = composeTranslucencyTap(coord, c, textureLoad(masks, coord, 0).g);
+            }
             colorSum += c * w;
             // Alpha takes the same weights but none of the conditioning — it is
             // already bounded, and tonemapping a coverage value is meaningless.

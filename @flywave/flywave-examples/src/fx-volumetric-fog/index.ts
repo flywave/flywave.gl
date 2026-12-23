@@ -50,6 +50,9 @@ interface FogState {
     lfvInject: boolean;
     /** Rebuilt from the live camera when the view preset changes. */
     volumes: LocalFogVolumeConfig[];
+    /** Demo mode: one sphere on the view axis, sweeping across the 60 m hand-off. */
+    axisMode: boolean;
+    axisDistance: number;
 }
 
 const DEFAULTS: FogState = {
@@ -69,6 +72,8 @@ const DEFAULTS: FogState = {
     lfvEnabled: true,
     // UE r.LocalFogVolume.RenderIntoVolumetricFog default 1.
     lfvInject: true,
+    axisMode: false,
+    axisDistance: 35,
     // Measured from the default CENTER/ZOOM/TILT/HEADING camera: two medium
     // spheres (tau ~= 0.6/m x 15 m) and two small dense ones (6/m, which
     // is clamped to 1/m on the froxel path) offset on either side of the ray.
@@ -102,8 +107,25 @@ function volume(
     };
 }
 
-function localFogVolumes(state: FogState): LocalFogVolumeConfig[] {
-    return state.lfvEnabled ? state.volumes : [];
+/** One LFV centred on the live camera's view axis at `distance` metres (JS double). */
+function axisVolume(mapView: MapView, distance: number): LocalFogVolumeConfig {
+    const direction = mapView.camera.getWorldDirection(mapView.camera.position.clone());
+    const world = mapView.camera.position.clone().addScaledVector(direction, distance);
+    const geo = mapView.projection.unprojectPoint(world);
+    return volume(geo.latitude, geo.longitude, geo.altitude ?? 0, 15, 0.6, "#ffb27a");
+}
+
+function localFogVolumes(
+    mapView: MapView | null,
+    state: FogState
+): LocalFogVolumeConfig[] {
+    if (!state.lfvEnabled) return [];
+    // In axis mode the single sphere is the whole demo; the other volumes are
+    // hidden so the centre pixel compares the SAME sky direction on both sides
+    // of the 60 m froxel/analytic hand-off.
+    return state.axisMode && mapView != null
+        ? [axisVolume(mapView, state.axisDistance)]
+        : state.volumes;
 }
 
 /**
@@ -164,7 +186,7 @@ function vfogConfig(state: FogState): VolumetricFogConfig {
     };
 }
 
-function buildTheme(state: FogState): Theme {
+function buildTheme(state: FogState, mapView: MapView | null): Theme {
     return {
         extends: "resources/tilezen_base_globe.json",
         atmosphere: {
@@ -175,7 +197,7 @@ function buildTheme(state: FogState): Theme {
             clouds: false,
             // The volume has no separate compositor: the analytic fog pass is
             // its consumer (UE PROJECT_EXPFOG_MATCHES_VFOG).
-            localFogVolumes: localFogVolumes(state),
+            localFogVolumes: localFogVolumes(mapView, state),
             heightFog: {
                 enabled: state.analytic,
                 // The froxel medium reads the height-fog profile. Put its
@@ -206,7 +228,7 @@ function setupGui(mapView: MapView, state: FogState): void {
         mapView.patchTheme({
             atmosphere: {
                 heightFog: { enabled: state.analytic },
-                localFogVolumes: localFogVolumes(state),
+                localFogVolumes: localFogVolumes(mapView, state),
                 volumetricFog: vfogConfig(state)
             }
         });
@@ -235,6 +257,10 @@ function setupGui(mapView: MapView, state: FogState): void {
     const lfv = gui.addFolder("local fog volumes (phase g = fog g, no froxel phase)");
     lfv.add(state, "lfvEnabled").name("present").onChange(patchFog);
     lfv.add(state, "lfvInject").name("froxel injection").onChange(patchFog);
+    lfv.add(state, "axisMode").name("single sphere on view axis").onChange(patchFog);
+    lfv.add(state, "axisDistance", 20, 150, 1)
+        .name("LFV distance along view axis (m)")
+        .onChange(patchFog);
     const views = {
         closeup: (): void => {
             const direction = mapView.camera.getWorldDirection(mapView.camera.position.clone());
@@ -285,7 +311,7 @@ async function main(): Promise<void> {
     const state: FogState = { ...DEFAULTS };
     const { mapView } = await createExampleMap(canvas, {
         enableShadows: true,
-        themeObject: buildTheme(state),
+        themeObject: buildTheme(state, null),
         lookAt: {
             target: { ...CENTER, alt: 700 },
             zoomLevel: ZOOM,

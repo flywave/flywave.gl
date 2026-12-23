@@ -1,6 +1,6 @@
 /* Copyright (C) 2025 flywave.gl contributors */
 /* Based on @pmndrs/upscaler and @pmndrs/motion-vectors v0.6.0 (MIT, (c) Dennis Smolek / Poimandres), itself including AMD FidelityFX Super Resolution code (MIT, (c) Advanced Micro Devices). Vendored source: https://github.com/pmndrs/upscaler */
-import { WGSL_COLOR, WGSL_CONSTANTS } from "./common";
+import { WGSL_COLOR, WGSL_CONSTANTS, WGSL_DEPTH, WGSL_TRANSLUCENCY_BODY } from "./common";
 import { assembleShader } from "./wgsl";
 
 /**
@@ -57,9 +57,13 @@ import { assembleShader } from "./wgsl";
  * - 9: block memory in (rgba32uint, ⌈w/4⌉ × (⌈h/4⌉ + ⌈h/8⌉): the 4×4 blocks'
  *      rows, then the 8×8 blocks' rows; 8 f16 means per texel)
  * - 10: block memory out (rgba32uint storage, same layout)
+ * - 11: translucent own-material colour, render size (rgba16float; 1×1 zero dummy)
+ * - 12: CustomDepth / translucent depth, render size (depth texture; 1×1 zero dummy)
+ * - 13: scene depth, render size (raw reversed depth texture)
  */
 export const SHADING_CHANGE_SHADER = assembleShader(
     WGSL_CONSTANTS,
+    WGSL_DEPTH,
     WGSL_COLOR,
     /* wgsl */ `
 @group(0) @binding(1) var inputColor : texture_2d<f32>;
@@ -72,6 +76,11 @@ export const SHADING_CHANGE_SHADER = assembleShader(
 @group(0) @binding(8) var masks : texture_2d<f32>;
 @group(0) @binding(9) var blockMemoryIn : texture_2d<u32>;
 @group(0) @binding(10) var blockMemoryOut : texture_storage_2d<rgba32uint, write>;
+@group(0) @binding(11) var ghostColor : texture_2d<f32>;
+@group(0) @binding(12) var seeThroughDepth : texture_depth_2d;
+@group(0) @binding(13) var sceneDepth : texture_depth_2d;
+
+${WGSL_TRANSLUCENCY_BODY}
 
 // Per-thread block state: x = current-luma sum, y = reprojected previous-luma
 // sum, z = current-luma² sum, w = previous-luma² sum (each frame's own
@@ -297,12 +306,23 @@ fn main(
     for (var y = 0; y < 2; y++) {
         for (var x = 0; x < 2; x++) {
             let coord = clamp(origin + vec2i(x, y), vec2i(0), maxCoord);
+            let maskSample = textureLoad(masks, coord, 0);
+            // UE TSRWeightRelaxation.usf:136 uses FullTranslucency for the
+            // rejection luma. On see-through texels compose the translucent
+            // input before luma; on all other texels the helper returns the
+            // opaque luma immediately (zero ghost texture reads).
+            let opaqueRgb = textureLoad(inputColor, coord, 0).rgb;
+            let composed = select(
+                opaqueRgb,
+                composeTranslucencyTap(coord, opaqueRgb, maskSample.g),
+                C.ghostMix > 0.0
+            );
             // History stays in the caller's host domain; host + conditioning
             // are applied to both sides of the comparison only.
-            let hostLuma = luma(textureLoad(inputColor, coord, 0).rgb);
+            let hostLuma = luma(composed);
             textureStore(lumaHistoryOut, origin + vec2i(x, y), vec4f(hostLuma, 0.0, 0.0, 0.0));
             let motion = textureLoad(dilatedMotion, coord, 0).xy;
-            let disocclusion = clamp(textureLoad(masks, coord, 0).r, 0.0, 1.0);
+            let disocclusion = clamp(maskSample.r, 0.0, 1.0);
             let still = length(motion * C.renderSize) < SHADING_MEMORY_STILL_PX && disocclusion < 0.5;
             moving = max(moving, select(1.0, 0.0, still));
             sums0 += lumaPair(coord, hostLuma * conditioning, hostRatio, conditioning, motion, disocclusion);

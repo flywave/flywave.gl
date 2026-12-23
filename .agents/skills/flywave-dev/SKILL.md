@@ -100,6 +100,7 @@ flywave.gl 是基于 **three/webgpu**（`WebGPURenderer` + TSL 节点材质，�
 | 后处理 / bloom / 抗锯齿 / 描边 outline / 调色 LUT（内置预设清单）/ 大气云太阳 / 改 ViewRenderManager | `references/postprocessing-vrm.md` |
 | Nanite 软光栅（混合路由 + 硬件路由段）/ resolve / RTE 相机坑 / IAB 测试陷阱 / 构建链法线 / 与源 GLB 对拍验收 / 近距掉帧与帧时间归因 / **软硬观感不一致的六个根因（`material.uvNode` 空操作、视空间法线、TAA 抖动惰性派发、解析导数）** / 树干全黑 = 源资产 / `writeBuffer: Number of bytes to write is too large` = 更新区间越界（融合缓冲半区） / UE 数据流移植（簇内顶点缓存、逐簇路由分箱、GPU 清屏、镜像割）/ **阴影光栅 pass（UE RenderShadowDepthAtlasNanite：阴影视图割管线 + DepthOnly 光栅 + EmitShadowMap；three 阴影 pass 的 onBeforeRender 钩子 / `_shadowSide` 翻面 / receiveShadow 门控 / receivedShadowPositionNode / 回读原子批次）/ **两遍遮挡（UE bTwoPassOcclusion：节点级 FrustumHZB、被遮挡候选、帧中 HZB、后遍剔除 / 分箱 / 光栅；后遍光栅每帧跑）/ **阴影视图 PrevAtlasHZB + 两遍遮挡（每级联一槽、帧中金字塔同址）/ HZB 判定 UE 原式（GetScreenRect (左,上,右,下)、MipLevelForRect、4×4 足迹、主遍用上一帧视图投影；半分辨率基底；缺省参数吞 undefined 哨兵坑）/ WPO（资产级 TSL 钩子 + 实例级开关，外扩盒以未位移簇为中心）/ **Nanite 视图 = 场景 pass 分辨率（FSR 黑树冠根因）/ HZB 容量布局（stage 2a+2b 已落，级表/可用性上传门控）/ 空场景冻结·实例可见性** | `references/nanite-software-raster.md` |
 | 大气/云的上游（takram three-geospatial）对齐状态 / 已知 issue / 复查方法 | `references/atmosphere-clouds-upstream.md` |
+| froxel 体积雾移植（四 kernel/合成节点与链顺序/主题字段与容量上限/UE 锚点/时域 UV/平台事实/验收与已知限制） | `references/volumetric-fog.md` |
 | 性能 / 卡顿 / 帧统计 / 缓存与 LOD 调参 | `references/performance-tuning.md` |
 | 地形开挖 / 刷高程 / 投影贴图 / 地层 / 笔刷 | `references/terrain-features.md` |
 | **聚合包 `@flywave/flywave.gl`**（对外使用核心）：re-export 面 / decoder bundle / 双格式构建 / 发布 / 外部应用接入 | `references/aggregate-package.md` |

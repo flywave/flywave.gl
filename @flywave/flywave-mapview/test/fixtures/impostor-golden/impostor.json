@@ -1,0 +1,208 @@
+{
+  "bake": {
+    "alphaCoverage": "MSAA coverage at source glTF alphaCutoff",
+    "alphaDilationPixels": 0,
+    "atlasResolution": 512,
+    "atlasResolutionPerFrame": 128,
+    "resample": "box average over (effectiveCapture / atlasResolutionPerFrame)^2 subsamples",
+    "samplesPerPixel": 4,
+    "sceneCaptureResolutionEffective": 256,
+    "sceneCaptureResolutionRequested": 256,
+    "triangles": 3098,
+    "vertices": 1669
+  },
+  "bakerVersion": "ue59-cpu-1",
+  "camera": {
+    "cameraDistance": 1000.0,
+    "fovDegrees": 0.17056913056875125,
+    "frameDirectionSource": "CurVector from layout.octahedronFormula",
+    "orthoDistance": 1.8606219558255244,
+    "orthoWidth": 2.976995129320839,
+    "orthographic": true
+  },
+  "depth": {
+    "axis": "Z_bake = -CurVector (camera forward into scene); d=0 nearest to camera, d=1 farthest",
+    "backgroundValue": 1.0,
+    "channel": "normal.a",
+    "formula": "d = saturate((InverseTransform(WorldPos - Origin, X_bake, Y_bake, Z_bake).z / objectRadius + 1) * 0.5)",
+    "parallaxFormula": "uvFinal = uv0 + (0.5 - d) * RayDir.xy / framesXY",
+    "parallaxMode": "single-sample",
+    "pdo": "UE Depth Derived PDO with ScaledSize = 2 * objectRadius; zero for orthographic",
+    "runtimeComplement": "curZ = 1 - d (UE Impostor_Find_Intersection)"
+  },
+  "depthConvention": "ue-frame-depth",
+  "frameBasis": {
+    "definition": "X_bake = X_rt, Y_bake = Y_rt, Z_bake = -Z_rt; matches UE DeriveAxes and runtime Transform3x3Matrix(X,Y,-Z)",
+    "poleFallback": "Z_rt = +/-Z: X_rt = (0,1,0), Y_rt = cross(Z_rt, X_rt)",
+    "runtimeForward": "Z_rt = frameDirection (object -> camera)",
+    "runtimeRight": "X_rt = normalize(float3(Z_rt.y, -Z_rt.x, 0))",
+    "runtimeUpNegated": "Y_rt = normalize(cross(Z_rt, X_rt))"
+  },
+  "frameCount": 16,
+  "frameDirections": [
+    [
+      -1.0,
+      0.0,
+      0.0
+    ],
+    [
+      -0.8944271909999159,
+      0.44721359549995787,
+      0.0
+    ],
+    [
+      -0.447213595499958,
+      0.8944271909999159,
+      0.0
+    ],
+    [
+      0.0,
+      1.0,
+      0.0
+    ],
+    [
+      -0.8944271909999159,
+      -0.44721359549995787,
+      0.0
+    ],
+    [
+      -0.447213595499958,
+      0.0,
+      0.8944271909999159
+    ],
+    [
+      -7.44760245974182e-17,
+      0.447213595499958,
+      0.894427190999916
+    ],
+    [
+      0.4472135954999579,
+      0.894427190999916,
+      0.0
+    ],
+    [
+      -0.447213595499958,
+      -0.8944271909999159,
+      0.0
+    ],
+    [
+      -7.44760245974182e-17,
+      -0.447213595499958,
+      0.894427190999916
+    ],
+    [
+      0.4472135954999578,
+      0.0,
+      0.894427190999916
+    ],
+    [
+      0.8944271909999159,
+      0.447213595499958,
+      0.0
+    ],
+    [
+      0.0,
+      -1.0,
+      0.0
+    ],
+    [
+      0.4472135954999579,
+      -0.894427190999916,
+      0.0
+    ],
+    [
+      0.8944271909999159,
+      -0.447213595499958,
+      0.0
+    ],
+    [
+      1.0,
+      0.0,
+      0.0
+    ]
+  ],
+  "framesXY": 4,
+  "generator": "flywave-hlod 0.1.0 (UE 5.9 ImpostorBaker-compatible CPU bake)",
+  "impostorType": "upper-hemisphere",
+  "layout": {
+    "atlasCellUV": "[x/framesXY, (x+1)/framesXY] x [y/framesXY, (y+1)/framesXY], origin top-left, v down",
+    "hFormula": "h = 2 * (u, v) - 1",
+    "indexFormula": "i = y * framesXY + x",
+    "octahedronFormula": "UE HemiOctahedronToUnitVector (upper-hemisphere)",
+    "rowMajor": true,
+    "uvFormula": "u = x / (framesXY - 1), v = y / (framesXY - 1)"
+  },
+  "material": {
+    "constantOpacity": 1.0,
+    "constantRoughness": 0.5,
+    "constantSpecular": 0.5,
+    "doubleSided": true,
+    "maskOffset": 0.0,
+    "opacityMaskClipValue": 0.5,
+    "parallaxMode": "single-sample",
+    "shadingModel": "two-sided-foliage"
+  },
+  "normalSpace": "object-z-up",
+  "pivot": {
+    "bounds": {
+      "max": [
+        1.0,
+        0.6,
+        1.7162011730198976
+      ],
+      "min": [
+        -1.0,
+        -1.47,
+        -0.3
+      ]
+    },
+    "centerXYOnMeshPivot": false,
+    "meshScale": [
+      1.0,
+      1.0,
+      1.0
+    ],
+    "objectRadius": 1.4884975646604195,
+    "offsetVector": [
+      0.0,
+      0.0,
+      0.625
+    ],
+    "origin": [
+      0.0,
+      0.0,
+      0.625
+    ],
+    "scaledSize": 2.976995129320839
+  },
+  "schema": "flywave.impostor.ue59.v1",
+  "source": {
+    "glb": "synthetic/golden.glb",
+    "sha256": "sha256:synthetic",
+    "upAxis": "z"
+  },
+  "species": "golden",
+  "textures": {
+    "baseColor": {
+      "alphaSemantics": "coverage; runtime clip(A + maskOffset - opacityMaskClipValue)",
+      "bitDepth": 8,
+      "channels": "RGBA",
+      "colorSpace": "sRGB for RGB, linear for A",
+      "height": 512,
+      "url": "basecolor.png",
+      "width": 512
+    },
+    "normal": {
+      "aSemantics": "depth d",
+      "bitDepth": 8,
+      "channels": "RGBA",
+      "colorSpace": "linear",
+      "height": 512,
+      "rgbSemantics": "object Z-up space unit normal encoded N*0.5+0.5; runtime decodes (rgb-0.5)*2 then transforms Tangent(Object)->World by instance rotation",
+      "url": "normal.png",
+      "width": 512
+    }
+  },
+  "upAxis": "z",
+  "version": 1
+}

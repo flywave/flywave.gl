@@ -198,10 +198,13 @@ export const RECONSTRUCT_LINEAR_SHADER = assembleShader(
  * - 1: dilated view depth (this frame's, r32float)
  * - 2: dilated motion (this frame's; .xy UV delta, .z depth relief)
  * - 3: reconstructed previous depth (read; this frame's scatter)
- * - 4: mask output (rgba8unorm storage; r = disocclusion)
+ * - 4: mask output (rgba8unorm storage; r = disocclusion, g = see-through flag)
  * - 5: the other reconstructed-depth buffer (emptied here for next frame)
  * - 6: reset signal (app-supplied 1×1-typical texture, `.r > 0.5` = reset,
  *      e.g. a GPU cut detector's flag; a zero dummy when absent)
+ * - 7: raw reversed scene depth (depth texture, render size)
+ * - 8: raw reversed CustomDepth / translucent depth (depth texture, render
+ *      size; 1×1 zero dummy when no see-through layer is active)
  *
  * On a reset frame (FLAG_RESET or the signal) every pixel reads fully
  * disoccluded, so the published guide agrees with the history the late stage
@@ -217,12 +220,17 @@ export const DEPTH_CLIP_SHADER = assembleShader(
 @group(0) @binding(4) var maskOutput : texture_storage_2d<rgba8unorm, write>;
 @group(0) @binding(5) var<storage, read_write> nextReconstructedDepth : array<u32>;
 @group(0) @binding(6) var resetSignal : texture_2d<f32>;
+@group(0) @binding(7) var sceneDepth : texture_depth_2d;
+@group(0) @binding(8) var seeThroughDepth : texture_depth_2d;
 
 // AMD's separation tolerance (ffx_fsr2_depth_clip.h): the minimum view-depth
 // gap that reads as a different surface scales with viewport resolution and
 // scene depth, absorbing depth-buffer quantization without a scene-tuned guess.
 const DEPTH_SEPARATION_CONSTANT : f32 = 1.37e-5;
 const DEPTH_TAP_WEIGHT_FLOOR : f32 = 6.1e-4;
+// Same reversed-depth presence/buried constants as XRayPostProcessMaterial.
+const SEE_THROUGH_DEPTH_EPS : f32 = 1.0e-5;
+const SEE_THROUGH_OCCLUSION_BIAS : f32 = 1.0e-6;
 // +inf bits: an empty slot reads as farther than any surface.
 const EMPTY_DEPTH : u32 = 0x7f800000u;
 
@@ -239,6 +247,13 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     // Applied at the store rather than as an early return, so the signal's
     // fetch overlaps the pass's own loads instead of gating them.
     let reset = hasFlag(FLAG_RESET) || textureLoad(resetSignal, vec2i(0), 0).r > 0.5;
+    // UE TSR keeps translucency as its own input; store the per-texel
+    // see-through marker for the late stage (no disocclusion bypass here).
+    let rawSceneDepth = textureLoad(sceneDepth, center, 0);
+    let seeThroughDepth = textureLoad(seeThroughDepth, center, 0);
+    let seeThroughFlag = select(0.0, 1.0,
+        (seeThroughDepth > SEE_THROUGH_DEPTH_EPS) &&
+        (seeThroughDepth < rawSceneDepth - SEE_THROUGH_OCCLUSION_BIAS));
 
     let curDepth = textureLoad(dilatedDepth, center, 0).r;
     let motion = textureLoad(dilatedMotion, center, 0);
@@ -248,7 +263,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
     let uv = (vec2f(gid.xy) + 0.5) * C.renderSizeInv;
     let prevUV = uv - uvDelta;
     if (any(prevUV < vec2f(0.0)) || any(prevUV > vec2f(1.0))) {
-        textureStore(maskOutput, gid.xy, vec4f(1.0, 0.0, 0.0, 1.0));
+        textureStore(maskOutput, gid.xy, vec4f(1.0, seeThroughFlag, 0.0, 1.0));
         return;
     }
     let samplePosition = prevUV * C.renderSize - 0.5;
@@ -294,7 +309,7 @@ fn main(@builtin(global_invocation_id) gid : vec3u) {
         sawValidTap = true;
     }
     let disocclusion = select(0.0, clamp(1.0 - surfaceConfidence, 0.0, 1.0), sawValidTap);
-    textureStore(maskOutput, gid.xy, vec4f(select(disocclusion, 1.0, reset), 0.0, 0.0, 1.0));
+    textureStore(maskOutput, gid.xy, vec4f(select(disocclusion, 1.0, reset), seeThroughFlag, 0.0, 1.0));
 }
 `
 );

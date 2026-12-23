@@ -92,6 +92,7 @@ import {
     uniform,
     uniformArray,
     uvec3,
+    viewportUV,
     uvec4,
     vec2,
     vec3,
@@ -126,11 +127,14 @@ import {
     transformUnitToShadowUV
 } from "./HeightFogTsl";
 import { LOCAL_FOG_VOLUME_MAX } from "./LocalFogVolumesTsl";
+import { getFogSunIlluminance } from "./runtime";
 import {
     buildGridMapping,
     getFroxelGridPrevUVMaxForTemporalBlend,
     getFroxelGridSize,
-    getScreenToResourceUV,
+    getFroxelGridUVMaxForSampling,
+    getHistoryUVScale,
+    getViewGridUVToViewRectUV,
     getVolumetricFogGridZParams,
     quantizeHistoryMissSuperSampleCount,
     volumetricFogFrameJitterOffsets,
@@ -139,6 +143,7 @@ import {
     type InvDeviceZTransform
 } from "./VolumetricFogGrid";
 import { TempNode } from "../tsl/node";
+import { scenePassLoad } from "../tsl/transformations";
 
 /** UE `FVolumetricFogIntegrationParameters::FrameJitterOffsets[16]` (:362). */
 export const VF_FRAME_JITTER_SLOTS = 16;
@@ -163,9 +168,11 @@ export const FOG_VOLUME_MAX_VERTICES = 64;
  * one buffer per field: (0) centre.xyz + shapeCode.w, (1..3) the three used
  * columns of the ECEF->local rotation, (4) boundsRadius/minAlt/maxAlt,
  * (5) extinction/invert/vertexStart/vertexCount, (6) halfSize.xyz,
- * (7) albedo.xyz, (8) emissive.xyz. Column 3 is translation-free (w = 0 input).
+ * (7) albedo.xyz, (8) emissive.xyz, (9) fogMinLocal/fogMaxLocal (declared
+ * altitude band in the volume's local frame). Column 3 is translation-free
+ * (w = 0 input).
  */
-export const FOG_VOLUME_STRIDE_VEC4 = 9;
+export const FOG_VOLUME_STRIDE_VEC4 = 10;
 /** Shape codes packed into `fvPacked[0].w` (UE `PRIMITIVE_SPHERE_MODE` etc.). */
 export const FOG_VOLUME_SHAPE_SPHERE = 0;
 export const FOG_VOLUME_SHAPE_BOX = 1;
@@ -425,7 +432,11 @@ export class VolumetricFogUniforms {
     readonly useConservativeDepthTexture = frameUniform(0, "float");
     /** r.VolumetricFog.TemporalReprojection (0/1). */
     readonly temporalReprojection = frameUniform(0, "float");
-    /** CPU history-validity gate: prior frame drawn, no camera cut, same grid. */
+    /**
+     * CPU history-validity gate: prior frame drawn, no camera cut, same grid.
+     * Observability only — the kernel reads HistoryWeight, which the CPU sets
+     * to 0 whenever this flag is false (UE VolumetricFog.cpp:328).
+     */
     readonly historyValid = frameUniform(0, "float");
     /**
      * Engine adaptation of UE `UnjitteredPrevTranslatedWorldToClip`: folds the
@@ -439,6 +450,14 @@ export class VolumetricFogUniforms {
     readonly prevReprojectionOffset = frameUniform(new Vector4(), "vec4");
     /** FroxelGridUtils.cpp:13-18 `GetFroxelGridPrevUVMaxForTemporalBlend`. */
     readonly prevUVMaxForTemporalBlend = frameUniform(new Vector2(1, 1), "vec2");
+    /**
+     * UE `View.VolumetricFogPrevUVMax` (VolumetricFog.cpp:2173): sampling clamp
+     * with the (GridPixelSize/2 + 1) safety band
+     * (FroxelGridUtils.cpp:6-11). Both from the frame that WROTE the history.
+     * Used by the conservative-depth gather (usf:816) and the history lerp
+     * (usf:1202); the blend-max above is only the NDC clamp (ush:639, usf:927).
+     */
+    readonly prevUVMaxForHistorySampling = frameUniform(new Vector2(1, 1), "vec2");
     /** Previous frame's resource grid XY (`VolumetricFogPrevResourceGridSize`). */
     readonly prevResourceGridSize = frameUniform(new Vector2(1, 1), "vec2");
     /** `ViewRectSize / (ViewGridSize * GridPixelSize)` (card 01 :52). */
@@ -554,6 +573,14 @@ export interface VolumetricFogGridState {
      * first frame to fall back to the current rect.
      */
     prevViewRectSize?: IntSize2;
+    /**
+     * Previous frame's resource-grid XY. UE writes `VolumetricFogPrevUVMax`
+     * and `VolumetricFogPrevUVMaxForTemporalBlend` at the END of the frame that
+     * produced the history, from THAT frame's rect and resource grid
+     * (VolumetricFog.cpp:2173-2174). Omit on the first frame to fall back to the
+     * current grid.
+     */
+    prevResourceGridSize?: IntSize2;
     nearPlane: number;
     farPlane: number;
     startDistance: number;
@@ -568,6 +595,14 @@ export interface VolumetricFogGridState {
     conservativeDepth?: boolean;
 }
 
+/**
+ * Sky-lit fog ambient callback: consumes an ECEF unit direction and returns
+ * scene-linear sky luminance. The wiring side passes the atmosphere package's
+ * shared `getFogSkyLuminance` so the froxel and analytic fog paths are one code
+ * path; `null` selects the M3 SH fallback.
+ */
+export type FogSkyLuminanceCallback = (directionECEF: Node<"vec3">) => Node<"vec3">;
+
 export interface VolumetricFogNodeOptions {
     uniforms?: VolumetricFogUniforms;
     config?: Partial<VolumetricFogConfig>;
@@ -575,6 +610,13 @@ export interface VolumetricFogNodeOptions {
     csm?: FogCsmSource | null;
     /** Optional scene depth for `ApplyDepthConstraintsToOffset`. Null = sky. */
     sceneDepthSource?: FogDepthSource | null;
+    /**
+     * The analytic fog's sky term (atmosphere package's `getFogSkyLuminance`),
+     * supplied by the wiring side so both paths call the SAME function. `null`
+     * keeps the M3 SH fit fallback for standalone construction (bench page).
+     * The callback receives an ECEF unit direction and returns sky luminance.
+     */
+    skyLuminance?: FogSkyLuminanceCallback | null;
 }
 
 /** Structural interface consumed by HeightFogTsl (avoids an import cycle). */
@@ -617,6 +659,8 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
 
     private readonly csm: FogCsmSource | null;
     private readonly depthSource: FogDepthSource | null;
+    /** Null = M3 SH fallback (bench); non-null = the shared analytic sky function. */
+    private readonly skyLuminance: FogSkyLuminanceCallback | null;
     /** Non-compare copies of each cascade's shadow depth (M2b compute tap). */
     readonly shadowDepthTextures: DepthTexture[] = [];
     private readonly shadowTexNodes: TextureNode[] = [];
@@ -652,6 +696,7 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
         this.config = { ...DEFAULT_VOLUMETRIC_FOG_CONFIG, ...options.config };
         this.csm = options.csm ?? null;
         this.depthSource = options.sceneDepthSource ?? null;
+        this.skyLuminance = options.skyLuminance ?? null;
         if (this.csm != null && this.csm.camera != null) {
             const u = this.uniforms;
             const bands = u.cascadeBands;
@@ -832,17 +877,48 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
             cfg.gridSizeZ,
             cfg.maxVolumeDimension
         );
-        const prevBlendMax = getFroxelGridPrevUVMaxForTemporalBlend(prevRect, g, effPS);
-        const prevScreenToResourceUV = getScreenToResourceUV(prevRect, g, effPS);
+        // UE VolumetricFog.cpp:2173-2174 — both prev UV maxima are latched when
+        // the history is WRITTEN, using that frame's view rect and resource grid
+        // (read back as "prev" on the following frame). The current grid is only
+        // a first-frame fallback; the wiring side passes the latched prev grid.
+        const prevResGrid = state.prevResourceGridSize ?? g;
+        const historyGrid = { x: prevResGrid.x, y: prevResGrid.y, z: g.z };
+        const prevBlendMax = getFroxelGridPrevUVMaxForTemporalBlend(prevRect, historyGrid, effPS);
+        const prevSamplingMax = getFroxelGridUVMaxForSampling(prevRect, historyGrid, effPS);
+        // UE SceneRendering.cpp:1800-1812 + HeightFogCommon.ush:639 — the
+        // history lookup scale is the PREVIOUS grid-to-view-rect scale over the
+        // CURRENT one, times PrevViewGrid/PrevResourceGrid. Using the raw
+        // previous view rect over the resource footprint instead (the old code)
+        // squeezes the lookup by the froxel-grid overhang: ~half a resource
+        // texel on Y, mixing neighbouring froxels into the history lerp while
+        // extinction (.w) stays current.
+        const prevScreenToResourceUV = getHistoryUVScale(
+            prevRect,
+            state.viewRectSize,
+            mapping.viewGrid,
+            g
+        );
         u.prevViewRectSize.value.set(prevRect.x, prevRect.y);
         u.prevScreenToResourceUV.value.set(prevScreenToResourceUV.x, prevScreenToResourceUV.y);
         u.prevUVMaxForTemporalBlend.value.set(prevBlendMax.x, prevBlendMax.y);
+        u.prevUVMaxForHistorySampling.value.set(prevSamplingMax.x, prevSamplingMax.y);
         // Wiring overwrites prevResourceGridSize with the previous frame's
         // grid; the current one is a safe first-frame fallback.
         u.prevResourceGridSize.value.set(g.x, g.y);
+        // UE SceneRendering.cpp:1805 — FixupHistoryUV divides by
+        // `ViewGridUVToPrevViewRectUV = PrevScale / CurScale` (usf:816), where
+        // each scale is `ViewRect / (ViewGrid × GridPixelSize)` (:1801/:2170).
+        // The old code used PrevScale alone; with FSR dynamic resolution the
+        // current scale differs and the gather landed off by that ratio.
+        const prevGridUVToViewRect = getViewGridUVToViewRectUV(prevRect, prevGrid, effPS);
+        const gridUVToViewRect = getViewGridUVToViewRectUV(
+            state.viewRectSize,
+            mapping.viewGrid,
+            effPS
+        );
         u.historyUVToPrevViewRectUV.value.set(
-            prevRect.x / (prevGrid.x * effPS),
-            prevRect.y / (prevGrid.y * effPS)
+            prevGridUVToViewRect.x / gridUVToViewRect.x,
+            prevGridUVToViewRect.y / gridUVToViewRect.y
         );
         u.fogGridToPixelXY.value.set(effPS, effPS);
         u.viewRectSize.value.set(state.viewRectSize.x, state.viewRectSize.y);
@@ -1273,9 +1349,14 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                 // VolumetricFogVoxelization.usf:68-72 — FadeStart = .6 and
                 // UnitScale = 1/100 (1/m -> 1/cm). This froxel is already 1/m,
                 // so UnitScale is omitted (same treatment as usf:240 in P2).
-                // `pos.depth` is the slice's view-space depth = SvPosition.w.
+                // usf:306: SvPosition.w = ComputeDepthFromZSlice(SliceIndex +
+                // FrameJitterOffset0.z) — the slice START plus jitter, NOT the
+                // voxel centre (pos.depth = gridCoord.z + .5 + depth-bias).
+                const fadeSliceDepth = this.depthFromZSlice(
+                    float(gridCoord.z).add(u.frameJitterOffsets.element(0).z)
+                ).toVar("fvFadeSliceDepth");
                 const sliceFadeAlpha = float(1)
-                    .sub(pos.depth.div(u.maxDistance).sub(0.6).div(0.4).clamp(0, 1))
+                    .sub(fadeSliceDepth.div(u.maxDistance).sub(0.6).div(0.4).clamp(0, 1))
                     .toVar("fvSliceFadeAlpha");
                 // UE: Scale = UnitScale * SliceFadeAlpha^3 * ShapeMask.
                 const scale = sliceFadeAlpha
@@ -1293,12 +1374,27 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                         const half = u.fvPacked.element(base.add(6)).toVar();
                         const albedoFv = u.fvPacked.element(base.add(7)).toVar();
                         const emissiveFv = u.fvPacked.element(base.add(8)).toVar();
+                        // Declared fog altitude band, already converted by the
+                        // CPU to LOCAL metres around this volume's origin.
+                        const band = u.fvPacked.element(base.add(9)).toVar();
                         // UE GetVolumePrimitiveSliceRange / ShouldVoxelize...:
                         // the bounding sphere is the geometry bound (a froxel
                         // outside it cannot receive density). `toCenter` is the
                         // camera-relative ECEF-direction difference in meters;
                         // never subtract absolute ECEF in f32 on the GPU.
                         const toCenter = rel.sub(slot0.xyz).toVar();
+                        // One local point for every shape: the ECEF->local
+                        // rotation has no translation, so local.z is the height
+                        // offset from the volume origin (the polygon prism stores
+                        // its altitude band in the same frame on the CPU).
+                        const c0 = u.fvPacked.element(base.add(1)).xyz;
+                        const c1 = u.fvPacked.element(base.add(2)).xyz;
+                        const c2 = u.fvPacked.element(base.add(3)).xyz;
+                        const local = c0
+                            .mul(toCenter.x)
+                            .add(c1.mul(toCenter.y))
+                            .add(c2.mul(toCenter.z))
+                            .toVar();
                         If(dot(toCenter, toCenter).lessThanEqual(params.x.mul(params.x)), () => {
                             const inside = float(0).toVar("fvInside");
                             If(slot0.w.lessThan(0.5), () => {
@@ -1309,17 +1405,7 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                             })
                                 .ElseIf(slot0.w.lessThan(1.5), () => {
                                     // OBJECT_BOX_MODE (usf:162-170): WorldToLocal
-                                    // then LocalObjectBoundsMin/Max rejection. The
-                                    // matrix has no translation (w = 0 input), so
-                                    // only its first three columns are stored.
-                                    const c0 = u.fvPacked.element(base.add(1)).xyz;
-                                    const c1 = u.fvPacked.element(base.add(2)).xyz;
-                                    const c2 = u.fvPacked.element(base.add(3)).xyz;
-                                    const local = c0
-                                        .mul(toCenter.x)
-                                        .add(c1.mul(toCenter.y))
-                                        .add(c2.mul(toCenter.z))
-                                        .toVar();
+                                    // then LocalObjectBoundsMin/Max rejection.
                                     const negHalf = half.xyz.negate().toVar();
                                     If(
                                         local.x
@@ -1339,14 +1425,6 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                                     // (1 - insideMask)`). The last vertex is a
                                     // duplicate of the first, so every edge is
                                     // `v[j] -> v[j+1]` with no wrap branch.
-                                    const c0 = u.fvPacked.element(base.add(1)).xyz;
-                                    const c1 = u.fvPacked.element(base.add(2)).xyz;
-                                    const c2 = u.fvPacked.element(base.add(3)).xyz;
-                                    const local = c0
-                                        .mul(toCenter.x)
-                                        .add(c1.mul(toCenter.y))
-                                        .add(c2.mul(toCenter.z))
-                                        .toVar();
                                     If(
                                         local.z
                                             .greaterThanEqual(params.y)
@@ -1393,12 +1471,21 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                                     );
                                 });
                             // "Park outside is fog": invert the material mask,
-                            // still clipped by the bounding sphere above.
-                            const mask = select(
+                            // still clipped by the bounding sphere above. The
+                            // optional altitude band is the declarative stand-in
+                            // for a height mask in UE's Volume material graph;
+                            // it is intersected with the shape mask.
+                            const shapeMask = select(
                                 params2.y.greaterThan(0.5),
                                 float(1).sub(inside),
                                 inside
-                            ).toVar("fvMask");
+                            );
+                            const inBand = local.z
+                                .greaterThanEqual(band.x)
+                                .and(local.z.lessThanEqual(band.y));
+                            const mask = shapeMask
+                                .mul(select(inBand, float(1), float(0)))
+                                .toVar("fvMask");
                             // usf:29-32,338-358: clamp material outputs to
                             // [0,65000]; Scattering = Albedo * Extinction; all
                             // channels are scaled by SliceFadeAlpha^3 * mask.
@@ -1465,9 +1552,11 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
         const zSlice = log2(clip.w.mul(u.gridZParams.x).add(u.gridZParams.y))
             .mul(u.gridZParams.z)
             .div(u.viewGridSize.z);
-        // UE :644 — ViewGridUVToPrevViewRectUV × PrevViewGridRectUVToResourceUV
-        // simplifies algebraically to viewRect/(resourceGrid×PS), evaluated on
-        // the PREVIOUS view rect (prevScreenToResourceUV; UE cpp:2034-2045).
+        // UE HeightFogCommon.ush:639 — ViewGridUVToPrevViewRectUV ×
+        // PrevViewGridRectUVToResourceUV, evaluated on the PREVIOUS view rect
+        // (prevScreenToResourceUV; UE cpp:2034-2045). This is the NDC clamp,
+        // so it uses PrevUVMaxForTemporalBlend (NOT the sampling clamp); the
+        // actual history fetch clamps again with VolumetricFogPrevUVMax below.
         const uv = vec3(
             ndcXY.mul(vec2(0.5, -0.5)).add(0.5).mul(u.prevScreenToResourceUV),
             zSlice
@@ -1476,12 +1565,18 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
     }
 
     /**
-     * UE `FixupHistoryUV` (VolumetricFog.usf:777-842), verbatim branch order.
+     * UE `FixupHistoryUV` (VolumetricFog.usf:805-855), verbatim branch order.
      * WGSL has no 2D `Gather` on a storage texture, so the 2×2 quad is four
-     * `textureLoad`s at the same texel centres (platform adaptation). UE's
-     * gather pattern is `wz / xy` (w=top-left, z=top-right, x=bottom-left,
-     * y=bottom-right); the ordering only selects WHICH valid tap to use, so
-     * validity semantics are unchanged.
+     * `textureLoad`s (platform adaptation). UE's gather pattern is `wz / xy`
+     * (w=top-left, z=top-right, x=bottom-left, y=bottom-right, usf:827-829);
+     * the ordering only selects WHICH valid tap to use, so validity semantics
+     * are unchanged.
+     *
+     * Gather origin (usf:807-811): ScreenCoord = floor(UV*Size - 0.5),
+     * GatherUV = (ScreenCoord + 1)/Size. A Gather at that UV returns the 2×2
+     * quad with TOP-LEFT texel floor(GatherUV*Size - 0.5) = ScreenCoord, so
+     * the four loads must start at floor(PrevGatherUV*Size - 0.5); using
+     * floor(PrevGatherUV*Size) starts one texel too far right/down.
      *
      * `valid` is a float var: 1 = history usable, 0 = no valid sample.
      */
@@ -1492,12 +1587,16 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
         const screenCoord = fullResUV.sub(0.5).floor().toVar("vfogFixupScreenCoord");
         const fullResOffset = fullResUV.sub(screenCoord).toVar("vfogFixupFullResOffset");
         const gatherUV = screenCoord.add(1).div(size).toVar("vfogFixupGatherUV");
+        // UE usf:816 — the conservative-depth gather clamps with
+        // VolumetricFogPrevUVMax (safety-banded), not the temporal-blend max.
         const prevGatherUV = min(
             gatherUV.div(u.historyUVToPrevViewRectUV),
-            u.prevUVMaxForTemporalBlend
+            u.prevUVMaxForHistorySampling
         ).toVar("vfogFixupPrevGatherUV");
 
-        const texel = prevGatherUV.mul(size).floor().toVar("vfogFixupTexel");
+        // UE usf:811/817 — GatherUV = (ScreenCoord+1)/Size and Gather returns
+        // the 2×2 quad starting at floor(GatherUV*Size - 0.5) = ScreenCoord.
+        const texel = prevGatherUV.mul(size).sub(0.5).floor().toVar("vfogFixupTexel");
         const tx = int(texel.x);
         const ty = int(texel.y);
         const dw = textureLoad(this.prevConservativeDepth, ivec2(tx, ty), 0).r;
@@ -1656,7 +1755,14 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                 const cameraVectorLength = pos.view.length().toVar("vfogCameraVectorLength");
 
                 // UE usf:938-941 — directional light (no mobile path in this engine).
-                const sunColor = u.sunIlluminance.toVar();
+                // UE treats this as a per-view constant; in production the shared
+                // analytic sun function evaluates it at the camera (with the
+                // altitude correction), once per froxel outside the supersample
+                // loop. The standalone bench has no atmosphere context, so it
+                // keeps the uniform fallback it feeds itself.
+                const sunColor = (
+                    this.skyLuminance != null ? getFogSunIlluminance() : u.sunIlluminance
+                ).toVar();
                 // UE usf:946-976 / M2b — shadow factor. VSM / raytraced /
                 // cloud-shadow branches stay skipped (00 card E). A single
                 // CSM tap is the only shadow; no CSM => 1 (UE usf:946).
@@ -1683,41 +1789,55 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                 );
                 lightScattering.addAssign(sunColor.mul(shadowFactor).mul(phase)); // UE usf:988
 
-                // UE usf:991-1051 — sky light SH, no Lumen/VLM/volumetric lightmap.
-                // The rows are a band-2 SH fit of the sky radiance the analytic fog
-                // looks up (HeightFogTsl.ts skyRay: below-horizon directions are
-                // mirrored above the horizon), taken in the camera's local ENU
-                // frame, so both fog paths share one sky model (UE
-                // PROJECT_EXPFOG_MATCHES_VFOG intent, FogRendering.cpp:445-447).
-                const shView = cameraVector.mul(u.phaseG.negate());
-                // Real spherical harmonics up to band 2 in the local ENU frame:
-                // row r carries the RGB coefficients of basis r (UE's rows are
-                // float4, which holds 9 bases x RGB exactly).
-                const d = vec3(
-                    u.skyShEast.dot(shView),
-                    u.skyShNorth.dot(shView),
-                    u.skyShUp.dot(shView)
-                ).toVar("vfogSkyShDir");
-                const basis = [
-                    float(1.0),
-                    d.x,
-                    d.y,
-                    d.z,
-                    d.x.mul(d.y),
-                    d.y.mul(d.z),
-                    d.z.mul(d.x),
-                    d.x.mul(d.x).sub(d.y.mul(d.y)),
-                    d.z.mul(d.z).mul(3.0).sub(1.0)
-                ];
-                const skySum = vec3(0).toVar("vfogSkyShSum");
-                for (let r = 0; r < VF_SKY_SH_ROWS; ++r) {
-                    skySum.addAssign(u.skySh.element(r).xyz.mul(basis[r]));
+                // UE usf:991-1051 — sky light, no Lumen/VLM/volumetric lightmap.
+                // Both UE paths carry the `dir * -g` legacy quirk
+                // (VolumetricFog.usf:1059, LocalFogVolumeCommon.ush:312), but this
+                // port has no SH: the analytic fog deliberately samples the LUT
+                // along the (horizon-mirrored) view ray instead — see the note at
+                // LocalFogVolumesTsl.ts:210-215. The froxel passes the SAME
+                // camera->voxel direction so both sides look at one hemisphere
+                // and the 60 m hand-off is seamless. Null keeps the M3 SH fallback.
+                if (this.skyLuminance != null) {
+                    const skyDiffuse = this.skyLuminance(cameraVector).toVar("vfogSkyLuminance");
+                    // UE usf:1039 — ComputeSkyVisibility == 1 (no DFAO / VLM).
+                    lightScattering.addAssign(
+                        u.skyLight
+                            .mul(skyDiffuse)
+                            .mul(u.skyVolumetricIntensity)
+                            .mul(u.skyVisibility)
+                    );
+                } else {
+                    const shView = cameraVector.mul(u.phaseG.negate());
+                    // Real spherical harmonics up to band 2 in the local ENU
+                    // frame (the M3 fallback: 9 rows x RGB).
+                    const d = vec3(
+                        u.skyShEast.dot(shView),
+                        u.skyShNorth.dot(shView),
+                        u.skyShUp.dot(shView)
+                    ).toVar("vfogSkyShDir");
+                    const basis = [
+                        float(1.0),
+                        d.x,
+                        d.y,
+                        d.z,
+                        d.x.mul(d.y),
+                        d.y.mul(d.z),
+                        d.z.mul(d.x),
+                        d.x.mul(d.x).sub(d.y.mul(d.y)),
+                        d.z.mul(d.z).mul(3.0).sub(1.0)
+                    ];
+                    const skySum = vec3(0).toVar("vfogSkyShSum");
+                    for (let r = 0; r < VF_SKY_SH_ROWS; ++r) {
+                        skySum.addAssign(u.skySh.element(r).xyz.mul(basis[r]));
+                    }
+                    const skyDiffuse = max(skySum, vec3(0)); // UE :110-121 max(0,·)
+                    lightScattering.addAssign(
+                        u.skyLight
+                            .mul(skyDiffuse)
+                            .mul(u.skyVolumetricIntensity)
+                            .mul(u.skyVisibility)
+                    );
                 }
-                const skyDiffuse = max(skySum, vec3(0)); // UE :110-121 max(0,·)
-                // UE usf:1039 — ComputeSkyVisibility == 1 (no DFAO / VLM).
-                lightScattering.addAssign(
-                    u.skyLight.mul(skyDiffuse).mul(u.skyVolumetricIntensity).mul(u.skyVisibility)
-                );
 
                 // UE usf:1054-1145 — local lights: SKIPPED (no light grid).
             });
@@ -1736,17 +1856,19 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
                 material.w
             ).toVar("vfogPreExposed");
 
-            // UE usf:1182-1189 — history blend. PreExposure=1 so the history
-            // rgb rescale (InvPreExposure × PreExposure) is the identity and
-            // the extinction channel is left untouched (card 04 :29).
+            // UE usf:1202-1204 — history blend. PreExposure=1 makes the history
+            // rgb rescale (InvPreExposure × PreExposure) the identity. UE lerps
+            // the WHOLE float4, including extinction (.w); the old rgb-only mix
+            // (card 04 :29) froze .w to the current frame and only happened to
+            // match UE on the spatially-uniform-fog bench.
             If(u.temporalReprojection.greaterThan(0.5).and(historyAlpha.greaterThan(0.001)), () => {
-                const clampedHistoryUV = min(historyUV, vec3(u.prevUVMaxForTemporalBlend, 1));
+                // UE usf:1202 — sample clamp is VolumetricFogPrevUVMax, i.e. the
+                // sampling max with the (PS/2 + 1) safety band, not blend max.
+                const clampedHistoryUV = min(historyUV, vec3(u.prevUVMaxForHistorySampling, 1));
                 const history = texture3D(this.lightScatteringHistory, clampedHistoryUV)
                     .level(0)
                     .toVar("vfogHistory");
-                preExposed.assign(
-                    vec4(mix(preExposed.rgb, history.rgb, historyAlpha), preExposed.w)
-                );
+                preExposed.assign(mix(preExposed, history, historyAlpha));
             });
 
             // UE usf:1195-1199 — resource-bounds guard + MakePositiveFinite.
@@ -1988,6 +2110,7 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
         return mix(vec4(0, 0, 0, 1), lookup, cut).toVar("vfogCombinedLookup");
     }
 
+
     dispose(): void {
         this.vBufferA.dispose();
         this.vBufferB.dispose();
@@ -2001,6 +2124,79 @@ export class VolumetricFogNode extends TempNode implements VolumetricFogConsumer
         if (this.scatteringKernel != null) this.scatteringKernel.dispose();
         if (this.integrationKernel != null) this.integrationKernel.dispose();
     }
+}
+
+/**
+ * UE `HeightFogCommon.ush:581` + `HeightFogPixelShader.usf:190/211`, with the
+ * volumetric lookup in FRONT of the analytic layer A (`LocalFogVolumeCommon.ush`
+ * LFV + height fog already composited into A by the two preceding passes):
+ *
+ *   Final.rgb = Lookup.rgb + A.rgb * Lookup.a   (Lookup.a = accumulated
+ *   transmittance), Final.a = A.a.
+ *
+ * This node also owns the froxel `updateBefore` dispatch after the chain was
+ * reordered to put the volumetric layer last (UE `RenderFog` placement).
+ */
+export class VolumetricFogCompositeNode extends TempNode {
+    static override get type(): string {
+        return "VolumetricFogCompositeNode";
+    }
+
+    private readonly fog: VolumetricFogNode;
+    private readonly colorNode: Node<"vec4">;
+    private readonly depthNode: TextureNode;
+    private readonly webglDepthRead: boolean;
+
+    constructor(
+        fog: VolumetricFogNode,
+        colorNode: Node<"vec4">,
+        depthNode: TextureNode,
+        webglDepthRead: boolean
+    ) {
+        super("vec4");
+        this.updateBeforeType = NodeUpdateType.FRAME;
+        this.fog = fog;
+        this.colorNode = colorNode;
+        this.depthNode = depthNode;
+        this.webglDepthRead = webglDepthRead;
+    }
+
+    override setup(): Node<"vec4"> {
+        return Fn(() => {
+            const depth = scenePassLoad(this.depthNode, this.webglDepthRead).r.toConst();
+            // Froxel's own inverse device-Z transform (the same one prepare()
+            // fed from the camera projection) avoids re-declaring cameraNear /
+            // cameraFar in this Fn, which three warns about when height fog's
+            // depthToViewZ already declared them in the same shader.
+            const inv = this.fog.uniforms.invDeviceZToWorldZTransform;
+            const linearViewDepth = depth
+                .mul(inv.x)
+                .add(inv.y)
+                .add(float(1).div(depth.mul(inv.z).sub(inv.w)))
+                .toVar("vfogCompositeDepth");
+            const lookup = this.fog
+                .lookup(viewportUV, linearViewDepth)
+                .toVar("vfogCompositeLookup");
+            return vec4(
+                lookup.rgb.add(this.colorNode.rgb.mul(lookup.a)),
+                this.colorNode.a
+            ).toVar("vfogCompositeFinal");
+        })();
+    }
+
+    override updateBefore({ renderer }: { renderer: Renderer }): void {
+        if (renderer == null) return;
+        this.fog.dispatch(renderer);
+    }
+}
+
+export function volumetricFogComposite(
+    fog: VolumetricFogNode,
+    colorNode: Node<"vec4">,
+    depthNode: TextureNode,
+    webglDepthRead = false
+): VolumetricFogCompositeNode {
+    return new VolumetricFogCompositeNode(fog, colorNode, depthNode, webglDepthRead);
 }
 
 /** Create a 3D rgba16float storage texture at CAPACITY (UE PF_FloatRGBA, :1401-1407). */

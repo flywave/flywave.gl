@@ -525,6 +525,16 @@ export class TileRenderDataSource extends DataSource implements ICameraCollidabl
     }
 
     /**
+     * Layer id under which this source's meshes are registered in the
+     * translucentDepth post effect (`Tiles3DStyleWatcher` uses its `observeId`).
+     * Pass it to `mapRenderingManager.updateTranslucentLayer` to retune
+     * `mixFactor` live without the `setTheme` tile-cache clear.
+     */
+    get translucentLayerId(): string | undefined {
+        return this.m_styleWatcher?.observeId;
+    }
+
+    /**
      * Add a new style to the style set.
      *
      * @param style - The style to add.

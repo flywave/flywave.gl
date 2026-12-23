@@ -524,8 +524,10 @@ export interface ISSAOEffect {
 }
 
 export interface ITranslucentLayerConfig {
-    /** Blend factor (0-1) */
+    /** Blend factor (0-1) of the see-through part: 0 = invisible, 1 = solid. Default 0.4. */
     mixFactor?: number;
+    /** Width of the soft see-through transition in metres per km of view depth (UE DepthFade Distance, scaled by view depth). 0 = hard edge. Default 5. */
+    fadeDistance?: number;
     /** Blend mode */
     blendMode?: "mix" | "add" | "multiply" | "screen";
     /** Highlight color */

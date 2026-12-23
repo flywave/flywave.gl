@@ -342,6 +342,26 @@ when drawing to the screen; library users may instead continue linear post-proce
   weighted-mean vote + `EvaluateSurface` in place of best-tap + relief rings both sides of
   every moving silhouette (2–8× the disocclusion): rejected. Bench identities
   `depth-clip-*`, built by `buildDepthClipVariant` in `reconstructVariants.ts`.
+- **Optional translucent inputs (currently unbound):** the core retains
+  optional `seeThroughDepth` / `ghostColor` bindings, 1×1 zero dummies
+  (`BlackAlphaOneDummy` analog), `FsrConstants.ghostMix` /
+  `ghostFadeDistance` and `composeTranslucencyTap` (UE
+  `TSRShadingAnalysis.ush:42-55,58-82`, `TSRRejectShading.usf:178-182,438`,
+  `TSRWeightRelaxation.usf:136,207-219`,
+  `TemporalSuperResolution.cpp:2164-2180,3011-3016`). `ViewRenderManager` no
+  longer binds them: on the FSR path the see-through layer is rendered at
+  DISPLAY resolution (`r.SeparateTranslucencyScreenPercentage = 100`,
+  `TranslucentRendering.cpp:89-95`; `r.TSR.ForceSeparateTranslucency = 1`,
+  `SceneRendering.cpp:420-423`) into its own fogged RTT and composited after
+  the upscaler, with no temporal history for translucency (UE TSR uses it only
+  as a rejection-modulation input, `PostProcessing.cpp:830,1083`,
+  `TemporalSuperResolution.cpp:2179,3091`). With `ghostMix = 0` every
+  translucent branch is skipped (`C.ghostMix > 0.0` guards): zero extra
+  fetches/VRAM. `GhostMotionBuffer` / `ghostMotionUv` were removed; the
+  display-res mask `xRaySoftMask` is shared with `XRayPostProcessMaterial`.
+  Remaining functional limitation: self-moving see-through geometry needs a
+  translucent velocity buffer (`EVelocityPass::Translucent`,
+  `VelocityRendering.cpp:330-333`), not implemented.
 - **Superseded form:** the fused cross-frame gather (2026-07-21 → 10-05) compared
   against last frame's dilated depth, which needed four stabilizers (best-tap vote,
   jitter-delta-compensated reprojection, relief-widened tolerance, motion-only

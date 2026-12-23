@@ -2,29 +2,11 @@
 
 // @ts-nocheck
 import { type ITranslucentLayerConfig } from "@flywave/flywave-datasource-protocol";
-import {
-    type Object3D,
-    Color,
-    DataTexture,
-    FloatType,
-    LinearFilter,
-    RGBAFormat,
-    Scene
-} from "three/webgpu";
+import { type Object3D, Color } from "three/webgpu";
 
 interface InternalLayerConfig extends ITranslucentLayerConfig {
     parsedColor?: Color;
 }
-
-const BLEND_MODE_MAP: Record<string, number> = {
-    mix: 0.0,
-    add: 1.0,
-    multiply: 2.0,
-    screen: 3.0
-};
-
-const PIXELS_PER_LAYER = 2;
-const LAYERS_PER_ROW = 128;
 
 /** Object3D.layers bit for translucent objects (bit 10) */
 export const TRANSLUCENT_LAYER_BIT = 10;
@@ -41,65 +23,22 @@ export const SPLAT_DEPTH_LAYER_BIT = 12;
 export const OUTLINE_LAYER_BIT = 11;
 
 /**
- * Data manager for translucent layer effect.
+ * Registry of primitives flagged for the UE CustomDepth pass.
  *
- * Objects registered via `addObject` get bit 10 enabled on their layers mask.
- * The ViewRenderManager creates a second `pass()` node using a camera that
- * only sees layer bit 10. This second pass has its own depth buffer, so
- * terrain does NOT occlude translucent objects — underground portions are
- * fully visible. The two pass outputs are blended in post-processing.
- *
- * Zero modifications to any material. Zero shader recompilations.
+ * UE counterparts (`PrimitiveSceneProxy.h:1670-1689`, `PrimitiveSceneProxy.cpp:140-143`,
+ * `SceneVisibility.cpp:2148-2151`): per-object `bRenderCustomDepth` ≙ enabling
+ * `Object3D.layers` bit 10 (`TRANSLUCENT_LAYER_BIT`) via `addObject`;
+ * `CustomDepthStencilValue` ≙ the layer id (`layerId`) grouping registered
+ * objects into stencil classes; `bHasCustomDepthPrimitives` ≙ `hasObjects`,
+ * which gates creation of `CustomDepthPass` and the single-sampled scene pass.
+ * The post-process X-ray material (`XRayPostProcessMaterial`) reads CustomDepth
+ * against SceneDepth; no material edits or shader recompiles on registration.
  */
 export class TranslucentLayerEffect {
     private readonly layers = new Map<string, InternalLayerConfig>();
-    private readonly layerIndices = new Map<string, number>();
-    private nextLayerIndex: number = 0;
-
-    private readonly layerDataTexture: DataTexture;
-    private needsLayerTextureUpdate: boolean = false;
 
     /** Registered roots keyed by the layer id they were registered under. */
     private readonly registeredObjects = new Map<Object3D, string>();
-
-    constructor() {
-        this.layerDataTexture = this.createLayerDataTexture();
-    }
-
-    private createLayerDataTexture(): DataTexture {
-        const width = LAYERS_PER_ROW * PIXELS_PER_LAYER;
-        const data = new Float32Array(width * 4);
-        const tex = new DataTexture(data, width, 1, RGBAFormat, FloatType);
-        tex.minFilter = LinearFilter;
-        tex.magFilter = LinearFilter;
-        tex.needsUpdate = true;
-        return tex;
-    }
-
-    private flushDataTexture(): void {
-        if (!this.needsLayerTextureUpdate) return;
-        const arr = this.layerDataTexture.image.data as Float32Array;
-        arr.fill(0);
-
-        for (const [layerId, config] of this.layers) {
-            const idx = this.layerIndices.get(layerId);
-            if (idx === undefined) continue;
-            const offset = idx * PIXELS_PER_LAYER * 4;
-            const color = config.parsedColor ?? new Color(1, 0.5, 0.2);
-            arr[offset] = config.mixFactor ?? 0.3;
-            arr[offset + 1] = BLEND_MODE_MAP[config.blendMode ?? "mix"] ?? 0.0;
-            arr[offset + 2] = color.r;
-            arr[offset + 3] = color.g;
-            arr[offset + 4] = color.b;
-            arr[offset + 5] = config.occlusionDistance ?? 10.0;
-            arr[offset + 6] = 0;
-            const useObjColor = config.useObjectColor !== false ? 1.0 : 0.0;
-            const objColorMix = config.objectColorMix ?? 0.5;
-            arr[offset + 7] = useObjColor + objColorMix * 0.0001;
-        }
-        this.layerDataTexture.needsUpdate = true;
-        this.needsLayerTextureUpdate = false;
-    }
 
     // ================ Public API ================
 
@@ -108,10 +47,8 @@ export class TranslucentLayerEffect {
             this.updateLayer(layerId, config);
             return;
         }
-        const parsedColor = config.color ? new Color(config.color) : new Color(1, 0.5, 0.2);
+        const parsedColor = config.color ? new Color(config.color) : undefined;
         this.layers.set(layerId, { ...config, parsedColor });
-        this.layerIndices.set(layerId, this.nextLayerIndex++);
-        this.needsLayerTextureUpdate = true;
     }
 
     updateLayer(layerId: string, config: Partial<ITranslucentLayerConfig>): void {
@@ -122,23 +59,10 @@ export class TranslucentLayerEffect {
             parsedColor = new Color(config.color);
         }
         this.layers.set(layerId, { ...existing, ...config, parsedColor });
-        this.needsLayerTextureUpdate = true;
     }
 
     removeLayer(layerId: string): void {
         this.layers.delete(layerId);
-        this.layerIndices.delete(layerId);
-        this.reindexLayers();
-        this.needsLayerTextureUpdate = true;
-    }
-
-    private reindexLayers(): void {
-        const sorted = Array.from(this.layers.keys());
-        this.layerIndices.clear();
-        this.nextLayerIndex = 0;
-        for (const id of sorted) {
-            this.layerIndices.set(id, this.nextLayerIndex++);
-        }
     }
 
     addObject(object: Object3D, layerId: string): void {
@@ -190,22 +114,21 @@ export class TranslucentLayerEffect {
 
     /**
      * Blend factor (0-1) of the first registered layer, for the node-graph
-     * blend. Falls back to 0.5 when the layer was registered without an
-     * explicit `mixFactor` (the previous hardcoded 0.3 made the effect
-     * indistinguishable from the mesh's own lit color).
+     * blend. Defaults to 0.4 when no `mixFactor` is configured: 0 makes the
+     * ghost invisible, 1 renders it solid (fully replaces the scene color).
      */
     get mixFactor(): number {
         for (const config of this.layers.values()) {
-            return config.mixFactor ?? 0.5;
+            return config.mixFactor ?? 0.4;
         }
-        return 0.5;
+        return 0.4;
     }
 
     /**
      * Explicit highlight color of the first registered layer, or undefined
-     * when the layer was registered without one. Undefined keeps the ghost
-     * lit by the simplified flat-light model; a configured color renders the
-     * ghost flat and constant, decoupled from sun time.
+     * when the layer was registered without one. Undefined means the occluded
+     * part is rendered with the object's own material in the second draw;
+     * a configured color instead renders a flat UE-style emissive highlight.
      */
     get highlightColor(): Color | undefined {
         for (const config of this.layers.values()) {
@@ -214,23 +137,19 @@ export class TranslucentLayerEffect {
         return undefined;
     }
 
-    getLayerDataTexture(): DataTexture {
-        return this.layerDataTexture;
+    /**
+     * Width of the UE DepthFade see-through transition of the first registered
+     * layer, in metres per km of view depth. Falls back to 5; 0 = hard edge.
+     */
+    get fadeDistance(): number {
+        for (const config of this.layers.values()) {
+            return config.fadeDistance ?? 5;
+        }
+        return 5;
     }
 
-    updateLayerDataTexture(): void {
-        this.flushDataTexture();
-    }
-
-    getLayerCount(): number {
-        return this.nextLayerIndex;
-    }
-
+    /** No-op kept for MapRenderingManager.setSize (legacy call site). */
     setSize(_width: number, _height: number): void {}
-    renderLayerPasses(): void {}
-    getLayerIDTexture() {
-        return null;
-    }
 
     dispose(): void {
         for (const [obj] of this.registeredObjects) {
@@ -238,9 +157,7 @@ export class TranslucentLayerEffect {
                 child.layers.disable(TRANSLUCENT_LAYER_BIT);
             });
         }
-        this.layerDataTexture.dispose();
         this.registeredObjects.clear();
         this.layers.clear();
-        this.layerIndices.clear();
     }
 }

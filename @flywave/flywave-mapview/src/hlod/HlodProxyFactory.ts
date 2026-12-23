@@ -14,6 +14,11 @@ import { NaniteLoader, type NaniteAsset } from "../composing/nanite/NaniteLoader
 import { NaniteMesh } from "../composing/nanite/NaniteMesh";
 import type { NaniteSystem } from "../composing/nanite/NaniteSystem";
 import type { HlodLevelType } from "./HlodManifest";
+import {
+    ImpostorInstancedHlodProxyFactory,
+    type ImpostorInstancedHlodProxyFactoryOptions
+} from "./ImpostorHlodProxy";
+import type { ImpostorDepthMode } from "./ImpostorMaterialFactory";
 import { applyHlodShadowFlags } from "./HlodShadowFlags";
 import { createScreenDoorFade, type ScreenDoorFade } from "./screenDoorFade";
 
@@ -363,18 +368,28 @@ class NaniteInstancedHlodProxy implements HlodProxy {
     }
 }
 
-export interface DefaultHlodProxyFactoryOptions extends NaniteHlodProxyFactoryOptions {
+export interface DefaultHlodProxyFactoryOptions
+    extends NaniteHlodProxyFactoryOptions,
+        ImpostorInstancedHlodProxyFactoryOptions {
     glbUpAxis?: "x" | "y" | "z";
+    /** Depth output strategy for `impostor-instanced` (default `frag-depth`). */
+    impostorDepthMode?: ImpostorDepthMode;
 }
 
-/** `glb` + `nanite` factories, the complete set supported by the manifest. */
+/** `glb` + `nanite` + `nanite-instanced` + `impostor-instanced`, the complete set. */
 export function createDefaultHlodProxyFactories(
     options: DefaultHlodProxyFactoryOptions = {}
 ): HlodProxyFactory[] {
     return [
         new GlbHlodProxyFactory({ upAxis: options.glbUpAxis }),
         new NaniteHlodProxyFactory(options),
-        new NaniteInstancedHlodProxyFactory(options)
+        new NaniteInstancedHlodProxyFactory(options),
+        new ImpostorInstancedHlodProxyFactory({
+            depthMode: options.impostorDepthMode,
+            cameraPush: options.cameraPush,
+            impostorBlendMultipleFrames: options.impostorBlendMultipleFrames,
+            impostorClampFrameUVs: options.impostorClampFrameUVs
+        })
     ];
 }
 

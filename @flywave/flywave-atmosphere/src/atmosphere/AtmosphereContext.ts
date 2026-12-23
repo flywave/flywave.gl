@@ -78,6 +78,13 @@ export interface FogVolumeInstance {
     /** Ellipsoidal-height bottom/top of a polygon prism, meters. */
     minAltitude: number;
     maxAltitude: number;
+    /**
+     * Optional declared fog altitude band in the volume's LOCAL frame (meters
+     * from `centerECEF`), converted from the theme's ellipsoidal heights on the
+     * CPU. +/-1e9 when unbounded (UE Volume material height-mask idiom).
+     */
+    fogMinLocal: number;
+    fogMaxLocal: number;
     /** Box half-extents in the rotated local frame, meters. */
     halfSize: Vector3;
     /** Volume-material extinction, 1/m. */

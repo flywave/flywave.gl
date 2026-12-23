@@ -74,12 +74,6 @@ function createDataSource(token: string): CesiumIonDataSource {
 }
 
 /**
- * Constant X-ray highlight color for the buried-geometry ghost, decoupled
- * from sun time (wired through the theme's `translucentDepth.color`).
- */
-const GHOST_COLOR = "#59c2ff";
-
-/**
  * Compact bilingual hint shown when no Ion token is configured.
  */
 function showTokenHint(): void {
@@ -101,24 +95,42 @@ function showTokenHint(): void {
 }
 
 /**
- * Wire the panel toggling the translucentDepth post effect on the tileset.
- * The data-source `setTheme` path re-registers its tiles in the render
- * manager's translucent layers, then `mapView.update()` forces a redraw.
+ * Wire the panel toggling the translucentDepth post effect on the tileset and
+ * retuning its mixFactor / fadeDistance live. The enable checkbox goes through `setTheme` to
+ * (re)register meshes; the slider updates the post-process uniform via
+ * `updateTranslucentLayer` because `setTheme` clears the tile cache on every
+ * call and would reload the entire tileset on each drag event.
  *
  * @param mapView - View driving the render loop.
  * @param dataSource - Tileset source whose post effect is toggled.
  */
 function setupEffectGui(mapView: MapView, dataSource: CesiumIonDataSource): void {
     const gui = createExampleGui();
-    const state = { translucentDepth: true };
+    const state = { translucentDepth: true, mixFactor: 0.4, fadeDistance: 5 };
     gui.add(state, "translucentDepth")
         .name("translucentDepth")
         .onChange(enabled => {
             void dataSource.setTheme({
                 postEffects: {
-                    translucentDepth: { enabled, color: GHOST_COLOR }
+                    translucentDepth: { enabled }
                 }
             });
+            mapView.update();
+        });
+    gui.add(state, "mixFactor", 0, 1, 0.01)
+        .name("mixFactor")
+        .onChange((mixFactor: number) => {
+            const layerId = dataSource.translucentLayerId;
+            if (layerId === undefined) return;
+            mapView.mapRenderingManager.updateTranslucentLayer(layerId, { mixFactor });
+            mapView.update();
+        });
+    gui.add(state, "fadeDistance", 0, 50, 0.5)
+        .name("fadeDistance")
+        .onChange((fadeDistance: number) => {
+            const layerId = dataSource.translucentLayerId;
+            if (layerId === undefined) return;
+            mapView.mapRenderingManager.updateTranslucentLayer(layerId, { fadeDistance });
             mapView.update();
         });
 }
@@ -146,7 +158,7 @@ async function startExample(token: string): Promise<void> {
 
     const dataSource = createDataSource(token);
     void dataSource.setTheme({
-        postEffects: { translucentDepth: { enabled: true, color: GHOST_COLOR } }
+        postEffects: { translucentDepth: { enabled: true } }
     });
     await mapView.addDataSource(dataSource);
 

@@ -49,6 +49,12 @@ struct FsrConstants {
     _pad            : u32,    // offset 92 — luminance pyramid's metering dim (32×32)
     historyWeightAmplitude : f32, // offset 96 — UE TSR WeightClampingPixelSpeedAmplitude (0 disables)
     invHistoryPixelSpeed   : f32, // offset 100 — UE TSR InvWeightClampingPixelSpeed (1 / pixelSpeed)
+    ghostMix               : f32, // offset 104 — translucent layer mixFactor (0 disables translucency)
+    ghostFadeDistance      : f32, // offset 108 — DepthFade Distance, metres per km of view depth
+    _ghostPad0             : f32, // offset 112 — struct padded to 128 bytes
+    _ghostPad1             : f32, // offset 116
+    _ghostPad2             : f32, // offset 120
+    _ghostPad3             : f32, // offset 124
 }
 @group(0) @binding(0) var<uniform> C : FsrConstants;
 
@@ -133,5 +139,29 @@ fn linearizeDepth(d : f32) -> f32 {
         return (far * near) / (near + d * (far - near));
     }
     return (far * near) / (far - d * (far - near));
+}
+`;
+
+/**
+ * Shared translucent-input composer, interpolated AFTER the pass's texture
+ * bindings (WGSL requires declarations before use). Port of UE's
+ * `ComposeTranslucency` (`TSRShadingAnalysis.ush:42-55`):
+ * `Color * (1 - alpha) + Translucency.rgb`, with alpha = soft see-through
+ * coverage derived from the same DepthFade math as XRayPostProcessMaterial
+ * (UE `PixelDepth` / `SceneDepth` in view metres via `linearizeDepth`).
+ * Both depth and colour attachments share the scene-pass texel grid.
+ */
+export const WGSL_TRANSLUCENCY_BODY = /* wgsl */ `
+fn composeTranslucencyTap(coord : vec2i, linearOpaque : vec3f, seeThroughFlag : f32) -> vec3f {
+    if (seeThroughFlag <= 0.5 || C.ghostMix <= 0.0) { return linearOpaque; }
+    let gDepth = textureLoad(seeThroughDepth, coord, 0);
+    if (gDepth <= 1.0e-5) { return linearOpaque; }
+    let sDepth = textureLoad(sceneDepth, coord, 0);
+    let ghostViewZ = linearizeDepth(gDepth);
+    let sceneViewZ = linearizeDepth(sDepth);
+    let fadeWidth = max(C.ghostFadeDistance * sceneViewZ / 1000.0, 1.0e-5);
+    let a = clamp((ghostViewZ - sceneViewZ) / fadeWidth, 0.0, 1.0) * C.ghostMix;
+    let ghostLinear = textureLoad(ghostColor, coord, 0).rgb;
+    return linearOpaque * (1.0 - a) + ghostLinear * a;
 }
 `;

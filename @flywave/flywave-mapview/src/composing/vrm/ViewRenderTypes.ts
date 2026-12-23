@@ -4,6 +4,7 @@ import type { GeoCoordinates } from "@flywave/flywave-geoutils";
 import type * as THREE from "three/webgpu";
 
 import type { IDynamicResolutionSettings } from "./effects/fsr/DynamicResolution";
+import type { PostProcessMaterial } from "./effects/PostProcessMaterial";
 
 export interface IBloomConfig {
     enabled: boolean;
@@ -588,6 +589,10 @@ export interface IViewRenderManager {
     /** Objects registered for the selective outline pass (see MapRenderingManager). */
     outlineObjects: Set<THREE.Object3D>;
     translucentLayerEffect?: TranslucentLayerEffect;
+    /** Register a post-process material (dedup by identity). */
+    addPostProcessMaterial(material: PostProcessMaterial): void;
+    /** Unregister a post-process material. */
+    removePostProcessMaterial(material: PostProcessMaterial): void;
     exposure: { value: number };
     gpuPicking: boolean;
     /**

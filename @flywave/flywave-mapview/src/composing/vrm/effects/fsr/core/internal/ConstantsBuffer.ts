@@ -110,6 +110,12 @@ export class ConstantsBuffer {
         this._f32[25] = invPixelSpeed;
     }
 
+    /** Translucent-input layer parameters (UE TSR separate translucency). */
+    setGhostParams(mix: number, fadeDistance: number): void {
+        this._f32[26] = mix;
+        this._f32[27] = fadeDistance;
+    }
+
     /** Uploads the staged values to the GPU. Call once per frame before dispatch. */
     upload(): void {
         this._device.queue.writeBuffer(this.buffer, 0, this._data);

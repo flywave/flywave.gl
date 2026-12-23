@@ -19,8 +19,10 @@ import type {
     type AerialPerspectiveNode,
     type BloomNode,
     type CloudRenderNode,
+    type FogSkyLuminanceCallback,
     type LensFlareNode,
     type TemporalAntialiasNode,
+    type VolumetricFogCompositeNode,
     type VolumetricFogNode,
     CascadedShadowMapsNode
 } from "@flywave/flywave-atmosphere";
@@ -40,11 +42,11 @@ import {
     shadowLength,
     smaaWrapped,
     temporalAntialias,
-    volumetricFog
+    volumetricFog,
+    volumetricFogComposite
 } from "@flywave/flywave-atmosphere";
 import { AoStandardMaterial } from "@flywave/flywave-materials";
 import {
-    attribute,
     cameraProjectionMatrix,
     cameraViewMatrix,
     clamp,
@@ -55,6 +57,7 @@ import {
     Fn,
     max,
     min,
+    mix,
     mod,
     modelViewMatrix,
     modelWorldMatrix,
@@ -105,6 +108,7 @@ import {
     DynamicResolutionHeuristic
 } from "./effects/fsr/DynamicResolution";
 import { fsrTemporalUpscale } from "./effects/fsr/FsrTemporalUpscaleNode";
+import { xRaySoftMask } from "./effects/XRayPostProcessMaterial";
 import {
     type IDecalUniforms,
     createDecalUniforms,
@@ -119,7 +123,16 @@ import {
     FOG_LIGHT_CAPACITY,
     fogLight as fogLightEffect
 } from "./effects/fogLight";
+import { CustomDepthPass } from "./effects/customDepth/CustomDepthPass";
 import { outline } from "./effects/outline";
+import {
+    applyPostProcessMaterialChain,
+    getPostProcessMaterialChain,
+    type PostProcessMaterial,
+    type PostProcessMaterialLocationValue,
+    PostProcessMaterialLocation
+} from "./effects/PostProcessMaterial";
+import type { SceneTextures } from "./effects/SceneTextures";
 import {
     createScreenSpaceShadowUniforms,
     screenSpaceShadowEffect,
@@ -369,7 +382,8 @@ export class ViewRenderManager implements IViewRenderManager {
         THREE.Object3D,
         { matrix: THREE.Matrix4; camera: THREE.Vector3; renderId: number }
     >();
-    private buildingColorPassNode?: ReturnType<typeof pass>;
+    private customDepthPass?: CustomDepthPass;
+    private readonly postProcessMaterials: PostProcessMaterial[] = [];
     /** Outline-only mask pass (OUTLINE_LAYER_BIT objects, fresh depth buffer). */
     private outlineMaskPassNode?: ReturnType<typeof pass>;
     private m_outlineMaskMaterial?: MeshBasicNodeMaterial;
@@ -707,6 +721,11 @@ export class ViewRenderManager implements IViewRenderManager {
         const fraction = this.m_dynamicResolution.resolutionFraction;
         if (fraction !== this.m_dynamicResolutionScale) {
             this.m_dynamicResolutionScale = fraction;
+            // Keep the scene-pass scale in sync with the heuristic between
+            // rebuilds: single source of truth for every scene-grid consumer
+            // (`m_aerialInputRtt`). The display-resolution ghost pass is not
+            // moved by dynamic resolution (UE SeparateTranslucency 100%).
+            this.m_scenePassScale = fraction;
             pass.setResolutionScale(fraction);
             // The aerial RTT shares the scene pass's pixel grid; both sides
             // size as floor(drawingBufferSize * scale), so they must move
@@ -1062,6 +1081,14 @@ export class ViewRenderManager implements IViewRenderManager {
      * and before the FSR dispatch, once per frame (see the FSR block).
      */
     private m_aerialInputRtt?: any;
+    /** Display-resolution ghost layer RTT (FSR path only, post-upscaler). */
+    private m_ghostLayerRtt?: any;
+    private m_ghostAerialNode?: any;
+    private m_ghostHeightFogNode?: any;
+    private m_ghostLocalFogVolumesNode?: any;
+    private m_ghostVolumetricFogCompositeNode?: any;
+    private readonly m_ghostMixUniform = uniform(0.4);
+    private readonly m_ghostFadeDistanceUniform = uniform(5);
     /** The scene pass's resolution scale of the current build (dynamic res or 1/ratio). */
     private m_scenePassScale = 1;
     private heightFogNode?: ReturnType<typeof heightFog>;
@@ -1071,6 +1098,8 @@ export class ViewRenderManager implements IViewRenderManager {
      * bundle is fed every frame by AtmosphereSystem via onVolumetricFogFrame.
      */
     private m_vfogNode?: VolumetricFogNode;
+    /** UE-front-most volumetric composite; owns the froxel dispatch. */
+    private m_vfogCompositeNode?: VolumetricFogCompositeNode;
     /** Reversed-depth linearization uniforms for the froxel depth constraint. */
     private m_vfogDepthA?: ReturnType<typeof uniform>;
     private m_vfogDepthB?: ReturnType<typeof uniform>;
@@ -1105,6 +1134,13 @@ export class ViewRenderManager implements IViewRenderManager {
      * the render camera as well as this manager.
      */
     onVolumetricFogFrame?: (vrm: ViewRenderManager, camera: THREE.Camera) => void;
+    /**
+     * The analytic fog sky term, built by AtmosphereSystem from the SAME
+     * atmosphere context the analytic passes use. Handed to the froxel node at
+     * construction so both paths call one function; null keeps the standalone
+     * SH fallback (bench page).
+     */
+    volumetricFogSkyLuminance?: FogSkyLuminanceCallback | null;
     /**
      * Set when the graph was built before three's CSM node had its cascade
      * lights (they are created by the first shadow pass). The aerial
@@ -1265,10 +1301,6 @@ export class ViewRenderManager implements IViewRenderManager {
     private _smaaNode?: ReturnType<typeof smaa>;
     private readonly scene?: THREE.Scene;
     private camera?: THREE.Camera;
-    private _sunDir?: ReturnType<typeof uniform<"vec3">>;
-    private _ambient?: ReturnType<typeof uniform<"float">>;
-    private _sunDirWarned = false;
-
     bloomObjects = new Set<THREE.Object3D>();
     bloomIgnoreObjects = new Set<THREE.Object3D>();
     /**
@@ -1308,6 +1340,77 @@ export class ViewRenderManager implements IViewRenderManager {
      */
     outlineObjects = new Set<THREE.Object3D>();
     translucentLayerEffect?: TranslucentLayerEffect;
+
+    /** Register a post-process material (UE AddPostProcessMaterial, dedup by identity). */
+    addPostProcessMaterial(material: PostProcessMaterial): void {
+        if (this.postProcessMaterials.includes(material)) return;
+        this.postProcessMaterials.push(material);
+        this.needsUpdate = true;
+    }
+
+    /** Unregister a post-process material. */
+    removePostProcessMaterial(material: PostProcessMaterial): void {
+        const index = this.postProcessMaterials.indexOf(material);
+        if (index === -1) return;
+        this.postProcessMaterials.splice(index, 1);
+        this.needsUpdate = true;
+    }
+
+    /**
+     * Create or drop the UE CustomDepth pass for this graph build
+     * (`bHasCustomDepthPrimitives` gating, `CustomDepthRendering.cpp:216-288`).
+     * The pass shares the scene pass's camera, jitter and (with FSR) pixel
+     * grid so CustomDepth matches SceneDepthZ extent (`SceneTextures.cpp:505-507,545`).
+     */
+    private renderCustomDepthPass(
+        scene: THREE.Scene,
+        camera: THREE.Camera,
+        samples: number,
+        active: boolean,
+        resolutionScale: number
+    ): void {
+        this.customDepthPass?.dispose();
+        this.customDepthPass = undefined;
+        if (!active || this.translucentLayerEffect == null) return;
+
+        const buildingLayers = new THREE.Layers();
+        buildingLayers.set(TRANSLUCENT_LAYER_BIT);
+        const ghostMode =
+            this.translucentLayerEffect.highlightColor == null ? "sceneColor" : "depth";
+        this.customDepthPass = new CustomDepthPass(scene, camera, {
+            layers: buildingLayers,
+            samples,
+            resolutionScale,
+            mode: ghostMode
+        });
+    }
+
+    /** Release the display-resolution ghost layer and its private fog nodes. */
+    private disposeGhostLayerNodes(): void {
+        this.m_ghostLayerRtt?.dispose();
+        this.m_ghostLayerRtt = undefined;
+        this.m_ghostHeightFogNode?.dispose();
+        this.m_ghostHeightFogNode = undefined;
+        this.m_ghostLocalFogVolumesNode?.dispose();
+        this.m_ghostLocalFogVolumesNode = undefined;
+        this.m_ghostVolumetricFogCompositeNode?.dispose();
+        this.m_ghostVolumetricFogCompositeNode = undefined;
+        this.m_ghostAerialNode = undefined;
+    }
+
+    /**
+     * Apply the UE post-process material chain at `location`, fused into one
+     * expression (no extra render target).
+     */
+    private applyPostProcessMaterials(
+        location: PostProcessMaterialLocationValue,
+        sceneColor: THREE.Node<"vec4">,
+        sceneTextures: SceneTextures
+    ): { node: THREE.Node<"vec4">; changed: boolean } {
+        const chain = getPostProcessMaterialChain(this.postProcessMaterials, location);
+        return applyPostProcessMaterialChain(chain, sceneColor, sceneTextures);
+    }
+
     csmShadowNode?: CascadedShadowMapsNode;
     exposure = uniform(3);
 
@@ -1529,10 +1632,11 @@ export class ViewRenderManager implements IViewRenderManager {
             outlineEnabled &&
             (!this.config.outline.xray || this.config.outline.hiddenColor != null);
         const aerialEnabled = this.config.aerialPerspective.enabled;
-        // Translucent-layer X-ray ghost: reads the mesh-only pass DEPTH against
+        // UE bHasCustomDepthPrimitives: the CustomDepth pass is created only
+        // while registered primitives are flagged. It reads CustomDepth against
         // the scene depth, so like every depth consumer it needs single-sampled
         // scene passes (see sceneSamples below).
-        const ghostEnabled =
+        const customDepthActive =
             this.translucentLayerEffect != null && this.translucentLayerEffect.hasObjects;
         const hasCSM = this.csmShadowNode != null;
         // three populates CSMShadowNode.lights during the first shadow pass
@@ -1678,7 +1782,7 @@ export class ViewRenderManager implements IViewRenderManager {
             ssaoEnabled ||
             decalsEnabled ||
             (outlineEnabled && outlineNeedsSceneDepth) ||
-            ghostEnabled
+            customDepthActive
                 ? 0
                 : this.renderer.samples;
         // Depth format note for the fsr mode: the FSR core loads depth with
@@ -1708,6 +1812,25 @@ export class ViewRenderManager implements IViewRenderManager {
         const colorNode = this.passNode.getTextureNode("output");
         const depthNode = this.passNode.getTextureNode("depth");
 
+        // UE CustomDepth / own-material second pass + post-process material
+        // chain: evaluated at SceneColorBeforeFog on the scene pass pixel grid,
+        // before aerial/fog, tone mapping and any upscaling.
+        this.renderCustomDepthPass(
+            scene,
+            camera,
+            sceneSamples,
+            customDepthActive,
+            fsrEnabled && !webglBackend && this.translucentLayerEffect?.highlightColor != null
+                ? this.m_scenePassScale
+                : 1
+        );
+        const sceneTextures: SceneTextures = {
+            sceneDepth: depthNode,
+            customDepth: this.customDepthPass?.depthTexture,
+            customDepthColor: this.customDepthPass?.colorTexture,
+            webgl: webglBackend
+        };
+
         // Volumetric fog (UE froxel grid): WebGPU only, same gate as
         // localExposure / FSR. The node is a pass-through whose updateBefore
         // dispatches the three compute kernels before the consuming height-fog
@@ -1715,6 +1838,8 @@ export class ViewRenderManager implements IViewRenderManager {
         // constraint needs the scene depth TEXTURE node (not scenePassLoad,
         // which is the fragment-side accessor) plus the camera-derived
         // reversed-depth linearization pair fed in render().
+        this.m_vfogCompositeNode?.dispose();
+        this.m_vfogCompositeNode = undefined;
         this.m_vfogNode?.dispose();
         this.m_vfogNode = undefined;
         if (this.config.volumetricFog?.enabled === true && !webglBackend) {
@@ -1741,7 +1866,8 @@ export class ViewRenderManager implements IViewRenderManager {
                     fogVolumes: this.config.volumetricFog.fogVolumes !== false
                 },
                 csm: hasCsmCascades ? this.csmShadowNode : null,
-                sceneDepthSource: { texture: depthNode, a: depthA, b: depthB }
+                sceneDepthSource: { texture: depthNode, a: depthA, b: depthB },
+                skyLuminance: this.volumetricFogSkyLuminance ?? null
             });
             // The theme can be latched before the VRM exists, so the earlier
             // applyUniformParams() had no node to write to. Seed the fresh
@@ -1822,11 +1948,16 @@ export class ViewRenderManager implements IViewRenderManager {
         // in render(); the velocity MRT stays jitter-free because the velocity
         // uniforms are refreshed before the jitter lands (updateCameraVelocity
         // ordering).
-        // Height fog and local fog volumes ride the temporal accumulator on the
-        // FSR path (inside the upscaler's pre-input RTT below): the later fog
-        // blocks must not add them a second time downstream of the upscaler.
+        // Height fog, local fog volumes and volumetric fog ride the temporal
+        // accumulator on the FSR path (inside the upscaler's pre-input RTT
+        // below): the later fog blocks must not add them a second time
+        // downstream of the upscaler. For volumetric fog this also matters for
+        // correctness, not just double compositing: the composite node owns the
+        // froxel updateBefore dispatch, so building it twice makes the four
+        // froxel kernels run twice per frame.
         let heightFogInsideUpscaler = false;
         let localFogVolumesInsideUpscaler = false;
+        let volumetricFogInsideUpscaler = false;
 
         if (fsrEnabled && !webglBackend) {
             const velocityNode = this.passNode.getTextureNode("velocity");
@@ -1846,12 +1977,14 @@ export class ViewRenderManager implements IViewRenderManager {
             let fsrColorInput: any = outputNode;
             let fsrInputSource: any = cloudsLeadAerial ? this.m_cloudNode! : outputNode;
             let fsrNeedsInputRtt = false;
+            // Shadow-length node shared by the main aerial pass and the
+            // display-resolution ghost fog chain (god rays from CSM).
+            let shadowLengthNode = null;
+            if (hasGodRays) {
+                const viewZUnitTex = this.passNode.getTextureNode("viewZUnit");
+                shadowLengthNode = shadowLength(this.csmShadowNode, viewZUnitTex);
+            }
             if (aerialEnabled) {
-                let shadowLengthNode = null;
-                if (hasGodRays) {
-                    const viewZUnitTex = this.passNode.getTextureNode("viewZUnit");
-                    shadowLengthNode = shadowLength(this.csmShadowNode, viewZUnitTex);
-                }
                 // The cloud node leads the input chain (see above), so this
                 // frame's cloud shadow length (god rays) is ready when the
                 // pass samples it.
@@ -1876,15 +2009,10 @@ export class ViewRenderManager implements IViewRenderManager {
             // camera-only velocity).
             if (this.config.heightFog?.enabled) {
                 const fogShadows = this.config.heightFog.shadows !== false;
-                // The froxel node leads this pre-input RTT's colour chain, so
-                // three runs its updateBefore (three compute dispatches)
-                // before the height-fog pass is drawn — UE `RenderFog`
-                // placement ahead of the temporal upscaler. The height-fog
-                // node receives the same node as its consumer, which turns
-                // on ExcludeDistance + CombineVolumetricFog.
-                if (this.m_vfogNode != null) {
-                    fsrInputSource = this.m_vfogNode.passThrough(fsrInputSource);
-                }
+                // Pure analytic layer (height fog); the froxel lookup is
+                // composited IN FRONT after the LFV pass, UE `RenderFog`
+                // placement. The consumer argument still enables
+                // ExcludeDistance.
                 this.heightFogNode = heightFog(
                     fsrInputSource,
                     depthNode,
@@ -1913,6 +2041,19 @@ export class ViewRenderManager implements IViewRenderManager {
                 localFogVolumesInsideUpscaler = true;
                 fsrNeedsInputRtt = true;
             }
+            // UE order: the volumetric lookup is the FRONT-most fog layer; its
+            // updateBefore runs the froxel kernels before this pass draws.
+            if (this.m_vfogNode != null) {
+                this.m_vfogCompositeNode = volumetricFogComposite(
+                    this.m_vfogNode,
+                    fsrInputSource,
+                    depthNode,
+                    webglBackend
+                );
+                fsrInputSource = this.m_vfogCompositeNode;
+                fsrNeedsInputRtt = true;
+                volumetricFogInsideUpscaler = true;
+            }
             if (fsrNeedsInputRtt) {
                 // `convertToTexture` is NOT usable here: the atmosphere node is
                 // a TSL proxy and answers `isTextureNode` truthy, so
@@ -1934,6 +2075,77 @@ export class ViewRenderManager implements IViewRenderManager {
             } else {
                 this.m_aerialInputRtt = undefined;
             }
+            // Separate DISPLAY-RESOLUTION see-through layer (UE
+            // r.SeparateTranslucencyScreenPercentage = 100 default,
+            // TranslucentRendering.cpp:89-95;
+            // r.TSR.ForceSeparateTranslucency = 1, SceneRendering.cpp:420-423;
+            // UE has no temporal resolve for translucency — only bilinear /
+            // nearest-depth upsample when <100%, SeparateTranslucency.ush:23-75).
+            // Its own fog chain reads GHOST depth so fog matches the buried
+            // surface, mirroring the main path's config calls, then RTTs at
+            // display scale (no resolution scale) for post-upscaler compositing.
+            const ghostDepthTex = this.customDepthPass?.depthTexture;
+            const ghostColorTex = this.customDepthPass?.colorTexture;
+            const highlight = this.translucentLayerEffect?.highlightColor;
+            if (ghostDepthTex != null && (ghostColorTex != null || highlight != null)) {
+                let ghostFogged: any = vec4(
+                    ghostColorTex != null
+                        ? ghostColorTex.rgb
+                        : vec3(highlight!.r, highlight!.g, highlight!.b),
+                    float(1)
+                );
+                if (aerialEnabled) {
+                    this.m_ghostAerialNode = aerialPerspective(
+                        ghostFogged,
+                        ghostDepthTex,
+                        shadowLengthNode
+                    );
+                    this.m_ghostAerialNode.setConfig(this.config.aerialPerspective);
+                    this.m_ghostAerialNode.compositeCloudOverlay = false;
+                    ghostFogged = this.m_ghostAerialNode;
+                }
+                if (this.config.heightFog?.enabled) {
+                    const fogShadows = this.config.heightFog.shadows !== false;
+                    this.m_ghostHeightFogNode = heightFog(
+                        ghostFogged,
+                        ghostDepthTex,
+                        webglBackend,
+                        fogShadows && hasCsmCascades ? this.csmShadowNode : null,
+                        this.m_vfogNode ?? null
+                    );
+                    ghostFogged = this.m_ghostHeightFogNode;
+                }
+                if (this.config.localFogVolumes?.enabled) {
+                    this.m_ghostLocalFogVolumesNode = localFogVolumes(
+                        ghostFogged,
+                        ghostDepthTex,
+                        webglBackend,
+                        lfvExcludeVolumetricFog,
+                        lfvVolumetricFogMaxDistance
+                    );
+                    ghostFogged = this.m_ghostLocalFogVolumesNode;
+                }
+                if (this.m_vfogNode != null) {
+                    this.m_ghostVolumetricFogCompositeNode = volumetricFogComposite(
+                        this.m_vfogNode,
+                        ghostFogged,
+                        ghostDepthTex,
+                        webglBackend
+                    );
+                    // VolumetricFogNode.dispatch has no internal frame guard
+                    // (VolumetricFogTsl.ts:1957-1982), so disable this second
+                    // consumer's auto updateBefore: the main m_vfogCompositeNode
+                    // dispatches the froxel kernels once per frame.
+                    this.m_ghostVolumetricFogCompositeNode.updateBeforeType = NodeUpdateType.NONE;
+                    ghostFogged = this.m_ghostVolumetricFogCompositeNode;
+                }
+                const ghostRtt = rtt(ghostFogged);
+                ghostRtt.autoUpdate = false;
+                ghostRtt.textureNeedsUpdate = true;
+                this.m_ghostLayerRtt = ghostRtt;
+            } else {
+                this.disposeGhostLayerNodes();
+            }
             this.m_fsrNode?.dispose();
             // The jitter phase count must cover the largest upscale the session
             // can reach, not the ratio of this instant: under dynamic
@@ -1948,6 +2160,9 @@ export class ViewRenderManager implements IViewRenderManager {
                           DYNAMIC_RESOLUTION_DEFAULTS.minResolutionFraction
                   )
                 : this.clampFsrRatio(this.config.fsr.ratio);
+            // The see-through layer is no longer in fsrInputSource: the FSR
+            // core receives no translucent inputs (its optional bindings get
+            // 1×1 zero dummies).
             this.m_fsrNode = fsrTemporalUpscale(fsrColorInput, depthNode, velocityNode, camera, {
                 ...this.config.fsr,
                 jitterPhaseRatio: fsrJitterRatio,
@@ -1985,6 +2200,32 @@ export class ViewRenderManager implements IViewRenderManager {
                 fsrOutput.textureNeedsUpdate = true;
             };
             outputNode = fsrOutput;
+            if (this.m_ghostLayerRtt != null && this.customDepthPass?.depthTexture != null) {
+                // Composite the display-res fogged ghost layer AFTER the FSR
+                // upscaler (UE ComposeSeparateTranslucency.usf:61-103), before
+                // cloud overlay / SSR / SSAO / decals so those still act on the
+                // ghost. Depth-grid note: customDepth is display-res
+                // (unjittered projection) while depthNode is render-res
+                // (Halton-jittered); scenePassLoad fetches each on its own
+                // grid, so this compares unjittered display-res ghost depth
+                // against the nearest jittered render-res scene depth — the
+                // projections differ by less than one jittered scene texel,
+                // covered by fadeDistance (with jitter off the measured
+                // boundary drops 6.52 -> 2.48).
+                // The mask is applied ONCE here (not baked into the ghost RTT)
+                // to avoid squaring mixFactor.
+                const ghostSoftMask = xRaySoftMask(
+                    scenePassLoad(this.customDepthPass.depthTexture, webglBackend),
+                    scenePassLoad(depthNode, webglBackend),
+                    this.m_ghostMixUniform,
+                    this.m_ghostFadeDistanceUniform,
+                    camera
+                );
+                outputNode = vec4(
+                    mix(fsrOutput.rgb, this.m_ghostLayerRtt.sample(viewportUV).rgb, ghostSoftMask),
+                    fsrOutput.a
+                );
+            }
             if (cloudsLeadAerial) {
                 // The cloud overlay on the upscaled frame, at display
                 // resolution: the expression the aerial pass ends with on the
@@ -2001,11 +2242,13 @@ export class ViewRenderManager implements IViewRenderManager {
             this.m_fsrNode = undefined;
             this.m_aerialInputRtt = undefined;
             this.m_cloudOverlayNode = undefined;
+            this.disposeGhostLayerNodes();
         } else {
             // Non-FSR rebuild: no pass-resolution aerial RTT lives in the
             // chain; the aerial (if enabled) stays downstream below.
             this.m_aerialInputRtt = undefined;
             this.m_cloudOverlayNode = undefined;
+            this.disposeGhostLayerNodes();
         }
 
         // SSR first in the chain (linear, pre-tonemap, pre-atmosphere): it
@@ -2185,6 +2428,18 @@ export class ViewRenderManager implements IViewRenderManager {
             this.m_decalLayerNode = undefined;
         }
 
+        // UE translucent-pass position: after the opaque scene colour and
+        // opaque-only screen-space effects (SSR/SSAO/contact shadows/decals),
+        // before the non-FSR cloud attach and aerial perspective / fog / bloom
+        // so every fog applies to the ghost. Fused into the chain expression,
+        // no extra render target. On the FSR path SSAO/SSR run after the
+        // upscaler and therefore still touch the ghost.
+        outputNode = this.applyPostProcessMaterials(
+            PostProcessMaterialLocation.SceneColorBeforeFog,
+            outputNode,
+            sceneTextures
+        ).node;
+
         // Clouds first (matches reference EffectComposer order: Clouds before
         // AerialPerspective). AerialPerspective then processes the cloud+scene
         // composite and applies god rays from cloud shadowLength.
@@ -2256,11 +2511,8 @@ export class ViewRenderManager implements IViewRenderManager {
             // above) — adding it here would fog the frame twice.
             if (!heightFogInsideUpscaler) {
                 const fogShadows = this.config.heightFog.shadows !== false;
-                // Same pass-through lead as the FSR branch: the froxel kernels
-                // must run before this consumer pass draws, not a frame later.
-                if (this.m_vfogNode != null) {
-                    outputNode = this.m_vfogNode.passThrough(outputNode);
-                }
+                // Pure analytic layer; the froxel lookup is composited in
+                // front after the LFV pass (see below).
                 this.heightFogNode = heightFog(
                     outputNode,
                     depthNode,
@@ -2298,6 +2550,22 @@ export class ViewRenderManager implements IViewRenderManager {
         } else if (this.localFogVolumesNode != null) {
             this.localFogVolumesNode.dispose();
             this.localFogVolumesNode = undefined;
+        }
+
+        // UE-front-most volumetric layer, after height fog and LFV. This node
+        // also owns the froxel updateBefore dispatch (the old chain-head
+        // passThrough is gone). No node on WebGL / froxel-off paths. On the FSR
+        // path the composite node was already built inside the upscaler's
+        // pre-input chain; building it here too would dispatch the four froxel
+        // kernels a second time every frame (9 compute passes instead of 5).
+        if (this.m_vfogNode != null && !volumetricFogInsideUpscaler) {
+            this.m_vfogCompositeNode = volumetricFogComposite(
+                this.m_vfogNode,
+                outputNode,
+                depthNode,
+                webglBackend
+            );
+            outputNode = this.m_vfogCompositeNode;
         }
 
         if (this.config.lensFlare.enabled) {
@@ -2449,76 +2717,6 @@ export class ViewRenderManager implements IViewRenderManager {
             }
         }
 
-        if (ghostEnabled) {
-            const buildingLayers = new THREE.Layers();
-            buildingLayers.set(TRANSLUCENT_LAYER_BIT);
-            this._sunDir = uniform(vec3(new THREE.Vector3(0, 1, 0)));
-            this._ambient = uniform(float(0.25));
-            const _buildingFallback = uniform(vec3(new THREE.Color(0xc4b89e)));
-            const _buildingColorMat = new MeshBasicNodeMaterial();
-            _buildingColorMat.colorNode = Fn(() => {
-                const vertexColor = attribute("color", "vec3");
-                const hasVertexColor = vertexColor.length().greaterThan(0.005);
-                const albedo = hasVertexColor.select(vertexColor, _buildingFallback);
-                const n = normalView.normalize();
-                const ndl = n.dot(this._sunDir!).max(0);
-                const light = ndl.mul(0.75).add(this._ambient!);
-                return vec4(albedo.mul(light), float(1));
-            })();
-            _buildingColorMat.transparent = true;
-            _buildingColorMat.blending = THREE.NoBlending;
-            this.buildingColorPassNode = pass(scene, camera, { samples: sceneSamples });
-            this.buildingColorPassNode.setLayers(buildingLayers);
-            this.buildingColorPassNode.overrideMaterial = _buildingColorMat;
-            const buildingColorNode = this.buildingColorPassNode.getTextureNode("output");
-            const buildingDepthNode = this.buildingColorPassNode.getTextureNode("depth");
-
-            // Presence is read from the pass DEPTH, never from alpha: the
-            // scene Background ignores layers, so the sky re-renders into this
-            // pass with alpha 1 at every non-mesh pixel (the old alpha-based
-            // footprint test was therefore true frame-wide and washed the
-            // whole image). Reversed depth: the background lands exactly on
-            // the far plane = 0, any real mesh surface is far above epsilon —
-            // same "depth > 0 = geometry" rule as the outline mask.
-            const depthEps = uniform(1e-5);
-            const hasObject = buildingDepthNode.greaterThan(depthEps);
-
-            // X-ray stage: geometry the scene front (terrain, other buildings)
-            // occludes never reaches the scene pass fragment, so ghost it in
-            // here. Buried ⟺ the mesh-only pass depth sits behind the scene
-            // front; exposed surfaces (both depths equal) stay untouched.
-            // Reversed depth: nearer = larger value, same comparison family
-            // as the outline occlusion test.
-            const occlusionBias = uniform(1e-6);
-            const buried = buildingDepthNode.lessThan(depthNode.sub(occlusionBias));
-
-            const mixFactor = float(this.translucentLayerEffect!.mixFactor).toConst();
-            // Ghost color: an explicitly configured highlight color renders
-            // flat and constant, decoupled from sun time (the classic X-ray
-            // look). Without one the pass's flat-lit mesh color is used —
-            // the blend sits after tone mapping while that pass output is
-            // still linear, hence the agx-punchy compensation.
-            const highlight = this.translucentLayerEffect!.highlightColor;
-            const ghostColor =
-                highlight != null
-                    ? vec3(highlight.r, highlight.g, highlight.b)
-                    : this.config.toneMappingMode === "agx-punchy"
-                    ? agxPunchyToneMapping(buildingColorNode.rgb, this.exposure)
-                    : buildingColorNode.rgb;
-            const ghostBlend = finalNode.rgb
-                .mul(mixFactor.oneMinus())
-                .add(ghostColor.mul(mixFactor));
-            finalNode = vec4(
-                hasObject.select(buried.select(ghostBlend, finalNode.rgb), finalNode.rgb),
-                1
-            );
-        } else {
-            // Toggled off (no registered objects): drop the stale pass handle,
-            // mirroring the outline mask pass above — otherwise the previous
-            // build's render target stays referenced until dispose().
-            this.buildingColorPassNode = undefined;
-        }
-
         // Dithering hides banding introduced by tone mapping; in the "none"
         // pass-through mode (harp.gl parity) it would instead scatter flat
         // authored fills across ±2 LSB — skip it there.
@@ -2641,31 +2839,25 @@ export class ViewRenderManager implements IViewRenderManager {
             );
         }
 
-        // Update sun direction for building color override material
-        if (this._sunDir != null) {
-            const atmoLight = scene.getObjectByProperty("type", "AtmosphereLight") as
-                | THREE.Object3D
-                | undefined;
-            if (atmoLight != null) {
-                this._sunDir.value.copy(atmoLight.position).normalize();
-            } else if (this.translucentLayerEffect?.hasObjects && !this._sunDirWarned) {
-                this._sunDirWarned = true;
-                console.warn(
-                    "ViewRenderManager: AtmosphereLight not found in scene — building underground " +
-                        "lighting will use default sun direction (0,1,0)"
-                );
-            }
-        }
-
         // Update near/far from camera for depth linearization
         if (camera instanceof THREE.PerspectiveCamera) {
             this.cameraNearFar.near = camera.near;
             this.cameraNearFar.far = camera.far;
         }
 
+        // Push live post-process parameters (UE Material Parameter Collection
+        // analog) once per frame without rebuilding the node graph.
+        for (let i = 0; i < this.postProcessMaterials.length; i++) {
+            this.postProcessMaterials[i].updateUniforms?.();
+        }
+
         // Per-frame TAA camera velocity — must run before the pipeline applies
         // its jitter (the camera projection is still unjittered here).
         this.updateCameraVelocity(camera);
+
+        // Live soft-mask parameters for the display-resolution ghost composite.
+        this.m_ghostMixUniform.value = this.translucentLayerEffect?.mixFactor ?? 0;
+        this.m_ghostFadeDistanceUniform.value = this.translucentLayerEffect?.fadeDistance ?? 5;
 
         // Manual drive for the SSAO chain: in material mode the SSAO node's
         // output reaches materials only through the persistent IBL factor
@@ -2690,6 +2882,9 @@ export class ViewRenderManager implements IViewRenderManager {
         if (this.m_aerialInputRtt != null) {
             this.m_aerialInputRtt.textureNeedsUpdate = true;
         }
+        if (this.m_ghostLayerRtt != null) {
+            this.m_ghostLayerRtt.textureNeedsUpdate = true;
+        }
 
         // FSR consumes the jittered scene pass: apply the frame's jitter
         // right before the pipeline renders (the scene pass runs inside it),
@@ -2707,6 +2902,10 @@ export class ViewRenderManager implements IViewRenderManager {
         if (this.m_vfogNode != null) {
             this.onVolumetricFogFrame?.(this, camera);
         }
+        // Sync the display-resolution ghost pass's unjittered RTE camera before
+        // the pipeline (and FSR jitter) runs; its depth/colour stay free of
+        // Halton sub-pixel jitter (UE TranslucentRendering.cpp:1138-1139).
+        this.customDepthPass?.syncUnjitteredCamera(camera);
         this.m_fsrNode?.beginFrame(this.renderer);
         if (this.vsmDepthPrepass != null) {
             // VSM ordering: the depth pre-pass AND the VSM frame update (page marking,
@@ -2800,7 +2999,9 @@ export class ViewRenderManager implements IViewRenderManager {
         this.pipeline?.dispose();
         this.pipeline = undefined;
         this.passNode = undefined;
-        this.buildingColorPassNode = undefined;
+        this.customDepthPass?.dispose();
+        this.customDepthPass = undefined;
+        this.disposeGhostLayerNodes();
         this.outlineMaskPassNode = undefined;
         this.m_outlineMaskMaterial?.dispose();
         this.m_outlineMaskMaterial = undefined;

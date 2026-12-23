@@ -65,6 +65,13 @@ const TEST_PATTERNS = SCOPE
 // TEST_RESOURCES_DIR 由下方 DefinePlugin 注入为 "/base/"。
 const RESOURCE_PATTERNS = [
     { pattern: `${scopeGlob}test/resources/**`, included: false, served: true, watched: false },
+    // Shared impostor golden fixtures (copied verbatim from the C++ baker).
+    {
+        pattern: "@flywave/flywave-mapview/test/fixtures/**",
+        included: false,
+        served: true,
+        watched: false
+    },
     { pattern: `${scopeGlob}resources/**`, included: false, served: true, watched: false },
     { pattern: `${scopeGlob}theme.schema.json`, included: false, served: true, watched: false }
 ];

@@ -940,6 +940,20 @@ export interface FogVolumeConfig {
     invert?: boolean;
 
     /**
+     * Optional ellipsoidal-height band (meters) that additionally masks the
+     * declared density — the declarative stand-in for a height mask in UE's
+     * Volume material graph (the "park outside is fog" idiom is a ground-hugging
+     * fog blanket, not an infinitely tall fog column). The band is intersected
+     * with the shape mask: `mask = (invert ? 1-inside : inside) && (fogMinAltitude
+     * <= altitude <= fogMaxAltitude)`. Ellipsoidal heights in meters, on the
+     * same convention as the shape centres/altitudes; `undefined` means unbounded
+     * on that side. The CPU converts them to the volume origin's local frame
+     * before upload, so the kernel only compares camera-relative metres.
+     */
+    fogMinAltitude?: number;
+    fogMaxAltitude?: number;
+
+    /**
      * Volume-material extinction, per meter (UE `SubsurfaceData.r`, inferred
      * 1/m from `VolumetricFogVoxelization.usf:347-348`'s `UnitScale = 1/100`
      * and the LFV conversion at `VolumetricFog.usf:239-240`). Range `[0, 65000]`.

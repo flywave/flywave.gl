@@ -23,7 +23,12 @@
 export type HlodVec3 = [number, number, number];
 
 /** Tile payload types supported by the runtime in this round. */
-export const HLOD_LEVEL_TYPES = ["glb", "nanite", "nanite-instanced"] as const;
+export const HLOD_LEVEL_TYPES = [
+    "glb",
+    "nanite",
+    "nanite-instanced",
+    "impostor-instanced"
+] as const;
 
 export type HlodLevelType = (typeof HLOD_LEVEL_TYPES)[number];
 

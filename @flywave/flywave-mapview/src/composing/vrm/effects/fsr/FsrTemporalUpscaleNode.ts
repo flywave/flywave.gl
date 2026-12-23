@@ -135,6 +135,12 @@ export class FsrTemporalUpscaleNode extends TempNode {
     // ---- inputs ------------------------------------------------------------
     private colorNode: any;
     private depthNode: any;
+    /** Optional CustomDepth / translucent depth + own-material colour (render resolution). */
+    public seeThroughDepthNode: any = null;
+    public ghostColorNode: any = null;
+    /** Live translucent-layer parameters, pushed per frame by ViewRenderManager. */
+    public ghostMix = 0;
+    public ghostFadeDistance = 5;
     private velocityNode: any;
     private camera: any;
 
@@ -279,6 +285,10 @@ export class FsrTemporalUpscaleNode extends TempNode {
                 {
                     color,
                     depth,
+                    seeThroughDepth: this.textureOf(this.seeThroughDepthNode) ?? undefined,
+                    ghostColor: this.textureOf(this.ghostColorNode) ?? undefined,
+                    ghostMix: this.ghostMix,
+                    ghostFadeDistance: this.ghostFadeDistance,
                     velocity,
                     deltaTime: dt,
                     ...(this.reactiveTexture != null ? { reactive: this.reactiveTexture } : {}),
@@ -432,6 +442,8 @@ export class FsrTemporalUpscaleNode extends TempNode {
         const props = builder.getNodeProperties(this);
         props.colorNode = this.colorNode;
         props.depthNode = this.depthNode;
+        props.seeThroughDepthNode = this.seeThroughDepthNode;
+        props.ghostColorNode = this.ghostColorNode;
         props.velocityNode = this.velocityNode;
 
         // Seed a configuration so outputTexture exists for passTexture; the
@@ -504,9 +516,13 @@ export function fsrTemporalUpscale(
     depthNode: any,
     velocityNode: any,
     camera: any,
-    config: Partial<IFsrNodeConfig> = {}
+    config: Partial<IFsrNodeConfig> = {},
+    seeThroughDepthNode: any = null,
+    ghostColorNode: any = null
 ): FsrTemporalUpscaleNode {
     const node = new FsrTemporalUpscaleNode(colorNode, depthNode, velocityNode, camera);
+    node.seeThroughDepthNode = seeThroughDepthNode;
+    node.ghostColorNode = ghostColorNode;
     node.setConfig(config);
     return node;
 }

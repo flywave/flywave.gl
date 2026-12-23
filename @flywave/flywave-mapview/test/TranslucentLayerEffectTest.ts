@@ -48,7 +48,7 @@ describe("TranslucentLayerEffect（注册表与 layer 配置）", function () {
         const effect = new TranslucentLayerEffect();
         effect.addLayer("layer-a", { enabled: true } as any);
         expect(effect.highlightColor).to.equal(undefined);
-        expect(effect.mixFactor).to.equal(0.5);
+        expect(effect.mixFactor).to.equal(0.4);
     });
 
     it("配置 color/mixFactor 时透出解析后的高亮色与混合系数", function () {

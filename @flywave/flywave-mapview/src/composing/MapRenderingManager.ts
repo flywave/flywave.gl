@@ -18,7 +18,7 @@ import {
     type ITranslucentLayerConfig,
     type IVignetteEffect
 } from "@flywave/flywave-datasource-protocol";
-import { diffuseColor, mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
+import { mrt, normalView, uniform, vec3, vec4 } from "three/tsl";
 import type * as THREE from "three/webgpu";
 import { type Renderer, SRGBColorSpace, TextureLoader } from "three/webgpu";
 
@@ -34,8 +34,10 @@ import {
     type IViewRenderManager,
     decalCapacityFor
 } from "./vrm";
+import type { PostProcessMaterial } from "./vrm/effects/PostProcessMaterial";
 import { DYNAMIC_RESOLUTION_DEFAULTS } from "./vrm/effects/fsr/DynamicResolution";
 import { packOctahedralNormal } from "./vrm/effects/ssr";
+import { createXRayPostProcessMaterial } from "./vrm/effects/XRayPostProcessMaterial";
 import { OUTLINE_LAYER_BIT, TranslucentLayerEffect } from "./vrm/TranslucentLayerEffect";
 import {
     type IVirtualShadowMapViewOptions,
@@ -79,8 +81,8 @@ export interface IMapAntialiasSettings {
 }
 
 /**
- * Material carrying the bloom/translucent multi-render-target (MRT) node and the
- * per-object userData the bloom/translucent passes key off. `mrtNode` is left
+ * Material carrying the bloom/SSR multi-render-target (MRT) node and the
+ * per-object userData those passes key off. `mrtNode` is left
  * as `Node | null` (the return type of three's `mrt()`) instead of `unknown`.
  */
 type BloomMrtMaterial = THREE.Material & {
@@ -222,6 +224,7 @@ export interface IMapRenderingManager extends IPassManager {
         layer: string,
         config: {
             mixFactor?: number;
+            fadeDistance?: number;
             blendMode?: "mix" | "add" | "multiply" | "screen";
         }
     ): void;
@@ -977,6 +980,8 @@ export class MapRenderingManager implements IMapRenderingManager {
         this.m_translucentLayerEffect?.setSize(width, height);
     }
 
+    private m_xRayPostProcessMaterial?: PostProcessMaterial;
+
     setTranslucentRenderer(
         _renderer: import("three/webgpu").Renderer,
         _scene: THREE.Scene,
@@ -985,6 +990,12 @@ export class MapRenderingManager implements IMapRenderingManager {
         if (this.m_translucentLayerEffect == null) {
             this.m_translucentLayerEffect = new TranslucentLayerEffect();
             this.viewRenderManager!.translucentLayerEffect = this.m_translucentLayerEffect;
+            // Created once so repeated calls dedup by identity in addPostProcessMaterial.
+            this.m_xRayPostProcessMaterial ??= createXRayPostProcessMaterial(
+                this.m_translucentLayerEffect,
+                _camera
+            );
+            this.viewRenderManager!.addPostProcessMaterial(this.m_xRayPostProcessMaterial);
         }
     }
 
@@ -1183,11 +1194,6 @@ export class MapRenderingManager implements IMapRenderingManager {
         if (bloomIntensity != null) {
             entries.bloomIntensity = uniform(bloomIntensity);
         }
-        const layerId = mat.userData?.__translucentLayerId;
-        if (layerId != null) {
-            entries.translucentLayerId = uniform(layerId);
-            entries.translucentColor = diffuseColor.rgb;
-        }
         // SSR reflectivity mask — only while the SSR pass exists (the pass
         // MRT layout carries the ssrData attachment only then; a stray mrtNode
         // entry in an MRT-less pass would replace the fragment output). The
@@ -1288,26 +1294,11 @@ export class MapRenderingManager implements IMapRenderingManager {
     addTranslucentObject(object: THREE.Object3D, layer: string): void {
         const wasEmpty = this.m_translucentLayerEffect?.hasObjects === false;
         this.m_translucentLayerEffect?.addObject(object, layer);
-        object.traverse(child => {
-            const mat = (child as THREE.Mesh).material as BloomMrtMaterial | undefined;
-            if (mat && !mat.userData?.__translucentLayerId) {
-                mat.userData = mat.userData || {};
-                mat.userData.__translucentLayerId = layer;
-                this.rebuildMrtNode(mat);
-            }
-        });
         if (wasEmpty && this.viewRenderManager) this.viewRenderManager.needsUpdate = true;
     }
 
     removeTranslucentObject(object: THREE.Object3D): void {
         this.m_translucentLayerEffect?.removeObject(object);
-        object.traverse(child => {
-            const mat = (child as THREE.Mesh).material as BloomMrtMaterial | undefined;
-            if (mat?.userData?.__translucentLayerId) {
-                delete mat.userData.__translucentLayerId;
-                this.rebuildMrtNode(mat);
-            }
-        });
         const isEmpty = this.m_translucentLayerEffect?.hasObjects === false;
         if (isEmpty && this.viewRenderManager) this.viewRenderManager.needsUpdate = true;
     }
@@ -1322,15 +1313,6 @@ export class MapRenderingManager implements IMapRenderingManager {
     clearTranslucentObjects(layer?: string): void {
         const effect = this.m_translucentLayerEffect;
         if (effect == null || !effect.hasObjects) return;
-        effect.forEachRegistered(object => {
-            object.traverse(child => {
-                const mat = (child as THREE.Mesh).material as BloomMrtMaterial | undefined;
-                if (mat?.userData?.__translucentLayerId) {
-                    delete mat.userData.__translucentLayerId;
-                    this.rebuildMrtNode(mat);
-                }
-            });
-        }, layer);
         effect.clearObjects(layer);
         // Re-read the live getter: the early return above narrowed it to `true`,
         // and clearing one layer may still leave other layers registered.
@@ -1346,7 +1328,11 @@ export class MapRenderingManager implements IMapRenderingManager {
 
     updateTranslucentLayer(
         layer: string,
-        config: { mixFactor?: number; blendMode?: "mix" | "add" | "multiply" | "screen" }
+        config: {
+            mixFactor?: number;
+            fadeDistance?: number;
+            blendMode?: "mix" | "add" | "multiply" | "screen";
+        }
     ): void {
         this.m_translucentLayerEffect?.updateLayer(layer, config);
     }

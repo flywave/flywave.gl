@@ -284,6 +284,17 @@ export interface DispatchInputs<TTexture> {
     /** Scene depth at render resolution. Required for the temporal path. */
     depth?: TTexture;
     /**
+     * Optional CustomDepth / translucent depth at render resolution (raw
+     * reversed depth). 1×1 zero dummy when the see-through layer is off.
+     */
+    seeThroughDepth?: TTexture;
+    /** Optional own-material translucent colour at render resolution (rgba16float). */
+    ghostColor?: TTexture;
+    /** Translucent layer mixFactor (0 disables the translucent composition). */
+    ghostMix?: number;
+    /** Translucent DepthFade Distance in metres per km of view depth. */
+    ghostFadeDistance?: number;
+    /**
      * Screen-space motion vectors at render resolution (NDC delta,
      * current − previous, as produced by three's `velocity` node).
      * Required for the temporal path.
@@ -362,6 +373,8 @@ export interface DispatchInputs<TTexture> {
 export interface GuideDispatchInputs<TTexture> {
     /** Scene depth at render resolution. */
     depth: TTexture;
+    /** Optional CustomDepth / translucent depth at render resolution. */
+    seeThroughDepth?: TTexture;
     /**
      * Screen-space motion vectors at render resolution (NDC delta, as
      * produced by three's `velocity` node).

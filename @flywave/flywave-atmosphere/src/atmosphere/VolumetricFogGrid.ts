@@ -217,18 +217,69 @@ export function getFroxelToScreenSVPosRatio(
 }
 
 /**
- * `ScreenToResourceUV` used by `ComputeVolumeUVFromNDC`
- * (HeightFogCommon.ush:602-607): view rect to resource grid footprint.
- * The grid footprint is `GridSize.xy * GridPixelSize` in froxel-source pixels.
+ * UE `FViewUniformShaderParameters::VolumetricFogScreenToResourceUV`
+ * (SceneRendering.cpp:1812) = `ViewGridSize / ResourceGridSize`, used by
+ * `ComputeVolumeUVFromNDC` (HeightFogCommon.ush:602-607). The view grid is
+ * rounded UP to whole grid pixels, so it overhangs the view rect by up to one
+ * pixel per axis; scaling by `viewRect / (resourceGrid × pixelSize)` instead
+ * shifts the consumer lookup near the bottom/right edge.
  */
 export function getScreenToResourceUV(
     viewRectSize: IntSize2,
     resourceGridSize: GridSize3,
+    pixelSize: number,
+    maxVolumeDimension = WEBGPU_MAX_3D_TEXTURE_DIMENSION
+): IntSize2 {
+    const viewGrid = getFroxelGridSize(
+        viewRectSize,
+        pixelSize,
+        resourceGridSize.z,
+        maxVolumeDimension
+    );
+    return {
+        x: viewGrid.x / resourceGridSize.x,
+        y: viewGrid.y / resourceGridSize.y
+    };
+}
+
+/**
+ * UE `LightScatteringViewGridUVToViewRectVolumeUV` (VolumetricFog.cpp:2170,
+ * SceneRendering.cpp:1801): froxel-grid UV to view-rect UV. Used as the ratio
+ * `PrevScale / CurScale` by `VolumetricFogViewGridUVToPrevViewRectUV`
+ * (SceneRendering.cpp:1805) and FixupHistoryUV (VolumetricFog.usf:816).
+ */
+export function getViewGridUVToViewRectUV(
+    viewRectSize: IntSize2,
+    viewGridSize: IntSize2,
     pixelSize: number
 ): IntSize2 {
     return {
-        x: viewRectSize.x / (resourceGridSize.x * pixelSize),
-        y: viewRectSize.y / (resourceGridSize.y * pixelSize)
+        x: viewRectSize.x / (viewGridSize.x * pixelSize),
+        y: viewRectSize.y / (viewGridSize.y * pixelSize)
+    };
+}
+
+/**
+ * UE `VolumetricFogViewGridUVToPrevViewRectUV × VolumetricFogPrevViewGridRectUVToResourceUV`
+ * (SceneRendering.cpp:1800-1812 + HeightFogCommon.ush:639), the scale applied
+ * to a reprojected NDC to obtain the history volume UV. Written as a ratio of
+ * per-frame froxel-grid-to-view-rect scales so FSR dynamic-resolution changes
+ * cancel; the previous/current resource grids share capacity (a capacity change
+ * invalidates history). Note UE's `ScreenToResourceUV` is
+ * `ViewGridSize / ResourceGridSize` (SceneRendering.cpp:1812), NOT
+ * `viewRect / (resourceGrid × pixelSize)`: the froxel grid overhangs the view
+ * rect by up to one pixel on each axis, so the latter squeezes the history
+ * lookup by ~half a resource texel and averages in a neighbouring froxel.
+ */
+export function getHistoryUVScale(
+    prevViewRectSize: IntSize2,
+    viewRectSize: IntSize2,
+    viewGridSize: IntSize2,
+    resourceGridSize: IntSize2
+): IntSize2 {
+    return {
+        x: (prevViewRectSize.x * viewGridSize.x) / (viewRectSize.x * resourceGridSize.x),
+        y: (prevViewRectSize.y * viewGridSize.y) / (viewRectSize.y * resourceGridSize.y)
     };
 }
 
@@ -432,7 +483,12 @@ export function buildGridMapping(
             z: Math.ceil(viewGrid.z / 4)
         },
         svPosToVolumeUV: getSVPosToVolumeUV(resourceGrid, effectivePixelSize),
-        screenToResourceUV: getScreenToResourceUV(viewRectSize, resourceGrid, effectivePixelSize),
+        screenToResourceUV: getScreenToResourceUV(
+            viewRectSize,
+            resourceGrid,
+            effectivePixelSize,
+            maxVolumeDimension
+        ),
         uvMaxForSampling: getFroxelGridUVMaxForSampling(
             viewRectSize,
             resourceGrid,

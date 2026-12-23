@@ -182,7 +182,7 @@ export class Tiles3DStyleWatcher extends Observe3DTileChange {
         this.m_mapRenderingManager?.addTranslucentLayer(
             this.observeId,
             theme?.postEffects?.translucentDepth || {
-                mixFactor: 0.5,
+                mixFactor: 0.4,
                 blendMode: "mix"
             }
         );

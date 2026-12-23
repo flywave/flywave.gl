@@ -2,14 +2,15 @@
 
 /**
  * Declarative fog volumes (P3) — the flywave counterpart of Unreal Engine's
- * MD_Volume mesh voxelization (`VoxelizeFogVolumePrimitives`). A concave park
- * polygon with `invert: true` fills the area OUTSIDE the park with fog; a
- * sphere and an oriented box demonstrate the two built-in shape masks.
+ * MD_Volume mesh voxelization (`VoxelizeFogVolumePrimitives`). The concave park
+ * polygon has an inverted density mask, bounded by a declared altitude band:
+ * a 70 m ground-hugging fog blanket outside a 150 m clear park column. A sphere
+ * and an oriented box show the two built-in shape masks.
  *
- * UE expresses this as a large Volume-domain box plus a material mask
- * (`Extinction = density * (1 - insideMask)`). Here the mask is theme data:
- * the CPU projects the vertices into camera-relative ENU metres and the froxel
- * kernel evaluates the shape at every froxel.
+ * UE expresses this as a large Volume-domain box plus material masks
+ * (`Extinction = density * (1 - insideMask)` times a height mask). Here the
+ * masks are theme data: the CPU projects vertices into camera-relative ENU
+ * metres and the froxel kernel evaluates every shape at each froxel.
  *
  * `window.__fv` exposes the MapView for froxel read-back; GUI toggles are
  * mirrored into `theme.atmosphere.fogVolumes`.
@@ -42,12 +43,14 @@ import {
  */
 const CENTER = { longitude: 121.3, latitude: 31.15 };
 const GROUND = 5;
+const FOG_TOP = GROUND + 70;
+const COLUMN_TOP = GROUND + 150;
 const SUN_HOUR = 15.5;
 
 /**
  * Concave 8-vertex park ring (two inward notches), ~630 m east-west by
- * ~470 m north-south. Coordinates are absolute WGS84 lon/lat; altitudes are
- * taken from the prism range, not from the vertices.
+ * ~470 m north-south. Farthest vertex is 426 m from the centroid, hence the
+ * 450 m bounding sphere leaves a thin fog ring around the park.
  */
 const PARK_RING: GeoCoordinatesLike[] = [
     { longitude: 121.2966, latitude: 31.1480 },
@@ -59,6 +62,8 @@ const PARK_RING: GeoCoordinatesLike[] = [
     { longitude: 121.2965, latitude: 31.1503 },
     { longitude: 121.2986, latitude: 31.1502 }
 ];
+/** East-boundary target for the ground-level "inside" camera. */
+const EAST_EDGE = { longitude: 121.3033, latitude: 31.1504, altitude: GROUND };
 
 /** Sphere and box sit outside the inverted park shell so each shape reads alone. */
 const SPHERE_CENTER = { longitude: 121.311, latitude: 31.152, altitude: GROUND + 45 };
@@ -78,12 +83,13 @@ interface FogState {
 
 const DEFAULTS: FogState = {
     enabled: true,
-    // The inverted park shell bounds radius is 600 m; 1200 m covers the park
-    // plus the two demo shapes. UE has no distance cap (p3-04 §3); this engine
-    // clamps gridSizeZ to [8,256], so 128 (UE Cine) is allowed.
+    // 1200 m covers the 450 m shell plus both demo shapes. UE has no distance
+    // cap (p3-04 §3); this engine clamps gridSizeZ to [8,256], so 128 (UE Cine).
     distance: 1200,
     gridPixelSize: 16,
-    extinction: 0.02,
+    // 0.04/m makes the ~60 m of fog outside the boundary effectively opaque:
+    // a fog wall with a top edge at 70 m, under a visible sky.
+    extinction: 0.04,
     invert: true,
     park: true,
     sphere: true,
@@ -98,14 +104,17 @@ function volumes(state: FogState): FogVolumeConfig[] {
             shape: {
                 type: "polygon",
                 coordinates: PARK_RING,
-                // Ground at 4.96 m (DEM probe above); the prism reaches 45 m,
-                // enough to swallow a ground-level viewer standing outside.
+                // Clear park column: ground-1 .. ground+150 m.
                 minAltitude: GROUND - 1,
-                maxAltitude: GROUND + 45,
-                // Inverted shapes need an explicit outer bound: everything
-                // inside the sphere EXCEPT the park receives extinction.
-                boundsRadius: 600
+                maxAltitude: COLUMN_TOP,
+                // Inverted shapes need an explicit outer bound; 450 m is just
+                // outside the farthest vertex (426 m), leaving a thin fog ring.
+                boundsRadius: 450
             },
+            // Declarative height mask (UE Volume-material idiom): the fog is a
+            // 70 m ground blanket, not a column reaching the sky.
+            fogMinAltitude: GROUND,
+            fogMaxAltitude: FOG_TOP,
             invert: state.invert,
             extinction: state.extinction,
             albedo: "#d8e2f0"
@@ -154,7 +163,7 @@ function buildTheme(state: FogState): Theme {
                 (SUN_HOUR - CENTER.longitude / 15) * 3_600_000,
             sunTimeTransitionDuration: 0,
             clouds: false,
-            // Light global medium: the declarative volumes must dominate the
+            // Light global medium: the declarative blankets must dominate the
             // A/B, so the height-fog profile is much thinner than the default.
             heightFog: {
                 enabled: true,
@@ -168,14 +177,13 @@ function buildTheme(state: FogState): Theme {
             volumetricFog: vfogConfig(state),
             fogVolumes: volumes(state)
         },
-        // `styles` is an async theme segment, so it is declared here, never
-        // through the synchronous patchTheme used by the GUI.
+        // `styles` is an async theme segment — declared here, never patched.
         styles: {
             geojson: [
                 {
                     when: ["==", ["geometry-type"], "LineString"],
                     technique: "solid-line",
-                    attr: { color: "#ffdf5b", lineWidth: 3, metricUnit: "Pixel" }
+                    attr: { color: "#ffe14d", lineWidth: 3, metricUnit: "Pixel" }
                 }
             ]
         },
@@ -184,9 +192,9 @@ function buildTheme(state: FogState): Theme {
     };
 }
 
-/** GeoJSON line along the park boundary, toggled by the GUI. */
+/** GeoJSON line just above the fog blanket top, visible from all three cameras. */
 function outlineCollection(): FeatureCollection {
-    const ring = [...PARK_RING, PARK_RING[0]].map(p => [p.longitude, p.latitude]);
+    const ring = [...PARK_RING, PARK_RING[0]].map(p => [p.longitude, p.latitude, FOG_TOP + 5]);
     return {
         type: "FeatureCollection",
         features: [
@@ -217,32 +225,36 @@ async function setOutline(mapView: MapView, visible: boolean): Promise<void> {
 }
 
 function setupViews(gui: ReturnType<typeof createExampleGui>, mapView: MapView): void {
-    // harp.gl tilt is measured from nadir: 80 deg puts the camera near the
-    // ground while still looking across the boundary (distance x cos(tilt)).
+    // harp.gl tilt is measured from nadir: ~80 deg is near-horizontal.
     const views = {
+        // Camera in the park, ~25 m above ground and ~150 m inside the east
+        // boundary, looking outward: clear near ground, fog wall beyond it.
         inside: (): void => {
-            mapView.lookAt(
-                { longitude: PARK_RING[2].longitude, latitude: PARK_RING[2].latitude, altitude: GROUND },
-                210,
-                80,
-                115
-            );
+            mapView.lookAt({
+                target: EAST_EDGE,
+                distance: 144,
+                tilt: 80,
+                heading: 90
+            });
         },
+        // Default: ~900 m outside, ~180 m above ground, looking down at the
+        // clear polygon surrounded by the fog blanket.
         outside: (): void => {
-            mapView.lookAt(
-                { longitude: CENTER.longitude, latitude: CENTER.latitude, altitude: GROUND },
-                520,
-                76,
-                285
-            );
+            mapView.lookAt({
+                target: { longitude: CENTER.longitude, latitude: CENTER.latitude, altitude: GROUND },
+                distance: 920,
+                tilt: 79,
+                heading: 90
+            });
         },
+        // 700 m oblique aerial: the hole in the blanket is unmistakable.
         aerial: (): void => {
-            mapView.lookAt(
-                { longitude: CENTER.longitude, latitude: CENTER.latitude, altitude: GROUND },
-                900,
-                42,
-                30
-            );
+            mapView.lookAt({
+                target: { longitude: CENTER.longitude, latitude: CENTER.latitude, altitude: GROUND },
+                distance: 700,
+                tilt: 50,
+                heading: 30
+            });
         }
     };
     const viewFolder = gui.addFolder("camera");
@@ -250,8 +262,8 @@ function setupViews(gui: ReturnType<typeof createExampleGui>, mapView: MapView):
     viewFolder.add(views, "outside").name("2. outside -> park island");
     viewFolder.add(views, "aerial").name("3. oblique aerial");
     viewFolder.open();
-    // The park-interior pose is the default on first load.
-    views.inside();
+    // Page opens on the customer-facing outside view.
+    views.outside();
 }
 
 function setupGui(mapView: MapView, state: FogState): void {
@@ -265,7 +277,7 @@ function setupGui(mapView: MapView, state: FogState): void {
     };
     const fog = gui.addFolder("fog volumes");
     fog.add(state, "enabled").name("volumetric fog").onChange(patch);
-    fog.add(state, "extinction", 0, 0.06, 0.001).name("extinction (1/m)").onChange(patch);
+    fog.add(state, "extinction", 0, 0.1, 0.001).name("extinction (1/m)").onChange(patch);
     fog.add(state, "invert").name("park outside is fog").onChange(patch);
     fog.add(state, "distance", 100, 2000, 50).name("froxel distance (m)").onChange(patch);
     fog.add(state, "gridPixelSize", [16, 8]).name("grid pixel size").onChange(patch);
@@ -275,14 +287,32 @@ function setupGui(mapView: MapView, state: FogState): void {
     shapes.add(state, "park").name("inverted park polygon").onChange(patch);
     shapes.add(state, "sphere").name("sphere").onChange(patch);
     shapes.add(state, "box").name("oriented box").onChange(patch);
-    shapes
-        .add(state, "showOutline")
-        .name("show polygon outline")
-        .onChange(value => {
-            void setOutline(mapView, value === true);
-        });
+    shapes.add(state, "showOutline").name("show polygon outline").onChange(value => {
+        void setOutline(mapView, value === true);
+    });
     shapes.open();
     setupViews(gui, mapView);
+}
+
+/** Footer: the UE equivalence in one line (Volume domain box + mask material). */
+function addFooter(): void {
+    const footer = document.createElement("div");
+    Object.assign(footer.style, {
+        position: "absolute",
+        left: "230px",
+        bottom: "16px",
+        maxWidth: "720px",
+        padding: "6px 10px",
+        color: "#e8f0ff",
+        background: "rgba(12,20,36,0.72)",
+        font: "12px/1.5 sans-serif",
+        pointerEvents: "none",
+        zIndex: "101"
+    } as CSSStyleDeclaration);
+    footer.textContent =
+        "UE equivalent: a Volume-domain box + material masks (Extinction = density × " +
+        "(1 - insideMask) × heightMask); here the masks are theme polygons, not a material graph.";
+    document.body.appendChild(footer);
 }
 
 async function main(): Promise<void> {
@@ -302,6 +332,7 @@ async function main(): Promise<void> {
     await mapView.getTheme();
     await setOutline(mapView, state.showOutline);
     setupGui(mapView, state);
+    addFooter();
     mapView.update();
 }
 

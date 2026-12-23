@@ -34,8 +34,7 @@ import {
 } from "three/webgpu";
 
 import { getAtmosphereContext } from "./AtmosphereContext";
-import { getTransmittanceToSun } from "./common";
-import { getIndirectLuminance } from "./runtime";
+import { getFogSkyLuminance, getFogSunIlluminance } from "./runtime";
 import { inverseProjectionMatrix, projectionMatrix } from "../tsl/accessors";
 import { FnVar } from "../tsl/FnVar";
 import { TempNode } from "../tsl/node";
@@ -181,12 +180,8 @@ export class HeightFogNode extends TempNode {
             camera,
             matrixViewToECEF,
             cameraPositionECEF,
-            cameraPositionUnit,
-            altitudeCorrectionUnit,
             cameraHeight,
             sunDirectionECEF,
-            lutNode,
-            parametersNode,
             heightFogParams,
             heightFogParams2,
             heightFogParams3,
@@ -594,42 +589,18 @@ export class HeightFogNode extends TempNode {
             // colour. 0 keeps the raw theme colours.
             const skyLight = heightFogParams3.y.clamp(0.0, 1.0).toVar();
 
-            // Sky "behind" the receiver: rays that hit the ground take the
-            // horizon colour of their azimuth (the direction mirrored above
-            // the horizon), so distant ground fades into the sky it sits under.
-            const skyRay = clampedDir
-                .sub(up.mul(clampedDir.dot(up).min(0.0).mul(2.0)))
-                .normalize()
-                .toVar();
-            const skyRadiance = getIndirectLuminance(
-                cameraPositionUnit.add(altitudeCorrectionUnit),
-                skyRay,
-                vec2(0.0),
-                sunDirectionECEF
-            )
-                .get("luminance")
-                .toVar();
+            // Sky "behind" the receiver — the shared atmosphere function
+            // (runtime.ts getFogSkyLuminance) mirrors ground-facing rays above
+            // the horizon and evaluates the same LUT the froxel sky term uses.
+            const skyRadiance = getFogSkyLuminance(clampedDir).toVar();
             const ambient = heightFogInscattering
                 .mul(mix(vec3(1.0), skyRadiance, skyLight))
                 .toVar();
 
-            // Sun illuminance in scene units — the same product
-            // AtmosphereLightNode feeds the direct light (transmittance to the
-            // sun reddens it and zeroes it below the horizon).
-            const cameraUnit = cameraPositionUnit.add(altitudeCorrectionUnit).toVar();
-            const cameraRadius = cameraUnit.length().toVar();
-            const sunIlluminance = parametersNode.solarIrradiance
-                .mul(
-                    getTransmittanceToSun(
-                        lutNode.getTextureNode("transmittance"),
-                        cameraRadius,
-                        cameraUnit.dot(sunDirectionECEF).div(cameraRadius)
-                    )
-                )
-                .mul(parametersNode.sunRadianceToLuminance)
-                .mul(parametersNode.luminanceScale)
-                .mul(atmosphereContext.sunDirectIntensity ?? float(1.0))
-                .toVar();
+            // Sun illuminance in scene units — the same product AtmosphereLightNode
+            // feeds the direct light. It is byte-for-byte the LFV expression, so
+            // both analytic passes now call the shared runtime.ts function.
+            const sunIlluminance = getFogSunIlluminance().toVar();
             // UE's VFOG-matched path multiplies the raw HenyeyGreenstein phase
             // by the directional colour; `hg` above already carries the full
             // physical normalization, so the sky-lit mode only substitutes the
@@ -648,36 +619,12 @@ export class HeightFogNode extends TempNode {
                 .add(directional)
                 .toVar();
 
-            // No volumetric node: keep the exact existing expression (bit-exact
-            // regression baseline — the branch is resolved at graph build time).
-            if (this._volumetricFog == null) {
-                return vec4(fogged, colorNode.a).toVar();
-            }
+            // Pure analytic layer A. UE composites the volumetric lookup IN
+            // FRONT of this layer in volumetricFogComposite (HeightFogCommon.ush
+            // :581); A itself is LFV-over-height-fog (HeightFogPixelShader.usf
+            // :177-184). ExcludeDistance above still uses the froxel max distance.
+            return vec4(fogged, colorNode.a).toVar();
 
-            // UE `CombineVolumetricFog` (HeightFogCommon.ush:581):
-            //   FogRGB = Lookup.rgb + GlobalFog.rgb * Lookup.a
-            //   FogT   = Lookup.a * GlobalFog.a
-            // UE's `GlobalFog.a` is ExpFogFactor = TRANSMITTANCE (ush:414), not
-            // opacity. The pixel shader (HeightFogPixelShader.usf:190,211)
-            // composites premultiplied: `OutColor = FogRGB + Scene * FogT`.
-            // Froxel `Lookup.a` is also accumulated transmittance
-            // (VolumetricFog.usf:1272). The old code treated both as opacity,
-            // which kept the scene fully visible under dense fog ("add light
-            // but never occlude"). GlobalFog.rgb = analytic in-scattering
-            // `fogged - Scene * transmittance`.
-            const globalFogT = transmittance.toVar();
-            const globalFogRgb = ambient
-                .mul(float(1.0).sub(globalFogT))
-                .add(directional)
-                .toVar();
-            // Lookup consumes linear view depth (positive meters); `viewZ` is
-            // three's negative view-space Z. PreExposure = 1.
-            const lookup = this._volumetricFog.lookup(viewportUV, viewZ.negate()).toVar();
-            const fogRgb = lookup.rgb.add(globalFogRgb.mul(lookup.a)).toVar();
-            const fogT = lookup.a.mul(globalFogT).toVar();
-            const finalRgb = colorNode.rgb.mul(fogT).add(fogRgb).toVar();
-
-            return vec4(finalRgb, colorNode.a).toVar();
         })();
     }
 }

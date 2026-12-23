@@ -88,6 +88,8 @@ export { AtmosphereLUTTexturesWebGPU } from "./atmosphere/AtmosphereLUTTexturesW
 export { getTransmittanceToSun } from "./atmosphere/common";
 export {
     getSolarLuminance,
+    getFogSkyLuminance,
+    getFogSunIlluminance,
     getIndirectLuminance,
     getIndirectLuminanceToPoint,
     getSplitIlluminance,
@@ -124,6 +126,8 @@ export {
     VolumetricFogNode,
     VolumetricFogUniforms,
     volumetricFog,
+    volumetricFogComposite,
+    type VolumetricFogCompositeNode,
     createManualFogShadowSampler,
     DEFAULT_VOLUMETRIC_FOG_CONFIG,
     VF_INJECTION_GROUP_SIZE,
@@ -137,6 +141,7 @@ export {
     type VolumetricFogConfig,
     type VolumetricFogGridState,
     type VolumetricFogNodeOptions,
+    type FogSkyLuminanceCallback,
     type FogDepthSource,
     type FogCsmSource
 } from "./atmosphere/VolumetricFogTsl";
@@ -154,6 +159,8 @@ export {
     getSVPosToVolumeUV,
     getFroxelToScreenSVPosRatio,
     getScreenToResourceUV,
+    getHistoryUVScale,
+    getViewGridUVToViewRectUV,
     buildGridMapping,
     volumetricFogTemporalRandom,
     quantizeHistoryMissSuperSampleCount,

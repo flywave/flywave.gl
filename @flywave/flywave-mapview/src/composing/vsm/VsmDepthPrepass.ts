@@ -109,6 +109,7 @@ interface IDepthMaterialSignature {
     displacementBias: number;
     alphaTestNode: unknown;
     positionNode: unknown;
+    castShadowPositionNode: unknown;
     vertexNode: unknown;
     colorNode: unknown;
     opacityNode: unknown;
@@ -739,6 +740,7 @@ export class VsmDepthPrepass {
             isNodeMaterial?: boolean;
             alphaTestNode?: NodeMaterial["alphaTestNode"];
             positionNode?: NodeMaterial["positionNode"];
+            castShadowPositionNode?: NodeMaterial["castShadowPositionNode"];
             vertexNode?: NodeMaterial["vertexNode"];
             colorNode?: NodeMaterial["colorNode"];
             opacityNode?: NodeMaterial["opacityNode"];
@@ -746,7 +748,13 @@ export class VsmDepthPrepass {
         };
         if (sourceNodes.isNodeMaterial === true) {
             material.alphaTestNode = sourceNodes.alphaTestNode ?? null;
-            material.positionNode = sourceNodes.positionNode ?? null;
+            // VSM prepass renders a light-space shadow view. Copy
+            // `castShadowPositionNode` so WPO/billboard orientation is the
+            // shadow-facing one (Renderer._getShadowNodes does the same), and
+            // prefer it for the depth prepass's own vertex position.
+            material.castShadowPositionNode = sourceNodes.castShadowPositionNode ?? null;
+            material.positionNode =
+                sourceNodes.castShadowPositionNode ?? sourceNodes.positionNode ?? null;
             material.vertexNode = sourceNodes.vertexNode ?? null;
             material.colorNode = sourceNodes.colorNode ?? null;
             material.opacityNode = sourceNodes.opacityNode ?? null;
@@ -766,6 +774,7 @@ export class VsmDepthPrepass {
             isNodeMaterial?: boolean;
             alphaTestNode?: unknown;
             positionNode?: unknown;
+            castShadowPositionNode?: unknown;
             vertexNode?: unknown;
             colorNode?: unknown;
             opacityNode?: unknown;
@@ -793,6 +802,7 @@ export class VsmDepthPrepass {
             displacementBias: textures.displacementBias ?? 0,
             alphaTestNode: isNode ? nodes.alphaTestNode ?? null : null,
             positionNode: isNode ? nodes.positionNode ?? null : null,
+            castShadowPositionNode: isNode ? nodes.castShadowPositionNode ?? null : null,
             vertexNode: isNode ? nodes.vertexNode ?? null : null,
             colorNode: isNode ? nodes.colorNode ?? null : null,
             opacityNode: isNode ? nodes.opacityNode ?? null : null,
@@ -809,6 +819,7 @@ export class VsmDepthPrepass {
             isNodeMaterial?: boolean;
             alphaTestNode?: unknown;
             positionNode?: unknown;
+            castShadowPositionNode?: unknown;
             vertexNode?: unknown;
             colorNode?: unknown;
             opacityNode?: unknown;
@@ -836,6 +847,8 @@ export class VsmDepthPrepass {
             signature.displacementBias === (textures.displacementBias ?? 0) &&
             signature.alphaTestNode === (isNode ? nodes.alphaTestNode ?? null : null) &&
             signature.positionNode === (isNode ? nodes.positionNode ?? null : null) &&
+            signature.castShadowPositionNode ===
+                (isNode ? nodes.castShadowPositionNode ?? null : null) &&
             signature.vertexNode === (isNode ? nodes.vertexNode ?? null : null) &&
             signature.colorNode === (isNode ? nodes.colorNode ?? null : null) &&
             signature.opacityNode === (isNode ? nodes.opacityNode ?? null : null) &&

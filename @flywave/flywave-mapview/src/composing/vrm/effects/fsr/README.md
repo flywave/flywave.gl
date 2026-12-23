@@ -67,6 +67,13 @@ mask、shading change、切断检测）+ RCAS 锐化，解析到全分辨率。
   它们若留在 FSR 之后，会在显示分辨率下用 `scenePassLoad` 读低分辨率、逐帧 jitter 的深度，轮廓处
   “表面↔天空”跳变使雾覆盖每帧翻转（高度雾曾修的正是这个地平线抖动）。FSR 路径上游已加进 pre-input
   的节点，下游分支用 `heightFogInsideUpscaler` / `localFogVolumesInsideUpscaler` 跳过，避免叠两遍。
+- **半透明层 X-ray 也在 FSR 之前（2026-12-22）**：`translucentDepth` 用 `CustomDepthPass`（默认 `"sceneColor"`
+  模式，以对象自身材质二次绘制；配置 `color` 时用 `"depth"` 模式）+ `SceneColorBeforeFog` 后处理材质链，
+  接在 `fsrInputSource` 初值上、在 aerial/雾之前（进 pre-input RTT 与时域累积器），CustomDepth pass 以
+  `m_scenePassScale` 与 `beginFrame` 的 Halton 抖动共享场景 pass 像素网格；非 FSR 路径在同一链位置
+  （SSR/SSAO/贴花之后、非 FSR 云与 aerial/雾之前）融进链表达式，不额外建 RT。FSR 模式下 SSAO/SSR
+  在上采样器之后运行，仍会作用到 ghost 上。掩膜为 UE DepthFade 软过渡（`Distance = fadeDistance * (sceneViewZ/1000)`），
+  `mixFactor`（默认 0.4）与 `fadeDistance`（默认 5）均为 `updateUniforms` 每帧推送的 uniform。**透出层改为显示分辨率独立渲染（2026-12-22，option 3）**：UE 用 TSR 时总是把半透明渲染到独立目标（`r.TSR.ForceSeparateTranslucency=1`，`SceneRendering.cpp:420-423`；`r.SeparateTranslucency=1`，`:404-410`），默认 `r.SeparateTranslucencyScreenPercentage=100` 即输出分辨率（`TranslucentRendering.cpp:89-95`），因此无需上采样、没有抖动闪烁，也没有独立时域历史（仅 <100% 时用 `SeparateTranslucency.ush:23-75` / `ComposeSeparateTranslucency.usf:61-103` 的双线性/最近深度邻域上采样；TSR 只把半透明作为拒绝调制输入，`PostProcessing.cpp:830,1083`、`TemporalSuperResolution.cpp:2179,3091`）。本实现：`CustomDepthPass` 在 FSR 路径以 `resolutionScale=1`（显示分辨率、`samples:0`）绘制注册对象自身材质；`m_ghostLayerRtt` 用独立雾节点（读 CustomDepth 深度、共用 `m_vfogNode` 与 `shadowLengthNode`）在显示分辨率生成雾化的层色，经 `xRaySoftMask`（与 `XRayPostProcessMaterial` 共享的软掩膜）在 FSR 上采样器之后、云/SSR/SSAO/贴花之前合成（non-FSR 路径不变；UE `TranslucentRendering.cpp:1138-1139` 同样去除独立半透明 pass 的 TAA 抖动）。`"sceneColor"` pass 用每帧同步 RTE 位姿但 `clearViewOffset()` 的未抖动相机渲染；实测抖动开→关：ghost 高对比内部 10.88→0.76（SMAA 0.80）、>8 px 20.35%→0%、ghost 色 RTT 6.93→1.94，`"depth"` 模式保留抖动相机。深度网格：`customDepth` 显示分辨率 vs `depthNode` 场景 pass 分辨率，各自用 `scenePassLoad` 按自身网格 texel 取值，`fadeDistance` 软化边缘 1–2 px 网格差。FSR 核心的可选半透明输入保留但VRM 不再绑定（1×1 零 dummy、零额外取样/显存）；代价：一次额外全分辨率自身材质绘制 + 其雾链，无新增时域历史。
 - **云在这条路径上的走法（2026-12-13）**：云节点先于上面这张 aerial RTT 建立，并作为它的颜色输入
   （`attachCloudNode`，节点本身是 pass-through，只在 `updateBefore` 里渲染当帧的云目标）。three 在画一个
   pass 之前会先跑它输入链上的 `updateBefore`，所以云更新一定先于合成它的 pass——不把节点放进输入链时，

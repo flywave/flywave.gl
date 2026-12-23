@@ -60,7 +60,21 @@
  * POSSIBILITY OF SUCH DAMAGE.
  */
 
-import { bool, If, mix, mul, PI, PI2, smoothstep, sqrt, struct, vec3, vec4 } from "three/tsl";
+import {
+    bool,
+    float,
+    If,
+    mix,
+    mul,
+    PI,
+    PI2,
+    smoothstep,
+    sqrt,
+    struct,
+    vec2,
+    vec3,
+    vec4
+} from "three/tsl";
 
 import { FnVar } from "../tsl/FnVar";
 import type { Node } from "../tsl/node";
@@ -850,6 +864,76 @@ export const getIndirectLuminance = /*#__PURE__*/ FnVar(
                 radianceTransfer.get("transmittance"),
                 radianceTransfer.get("intersectsGround")
             );
+        }
+);
+
+/**
+ * Sky-lit fog ambient, the ONE implementation shared by the analytic fog
+ * passes and the froxel sky term. This is the LUT counterpart of UE's
+ * `View.SkyLightColor.rgb * GetSkySHDiffuseSimple(RayDirWorld * -PhaseG)`
+ * (LocalFogVolumeCommon.ush:312 and VolumetricFog.usf:1063; the latter's
+ * comment admits the -g sign is kept for backward compatibility). The
+ * direction pre-processing is byte-for-byte the analytic LFV one: rays below
+ * the local horizon are mirrored above it, so the volume is lit by the sky
+ * hemisphere. Keeping this in the atmosphere package stops the two paths from
+ * drifting again (UE `PROJECT_EXPFOG_MATCHES_VFOG`, FogRendering.cpp:445-447).
+ *
+ * No LOD is requested explicitly here: three r187's compute backend emits
+ * `textureSampleLevel(..., 0)` for implicit-LOD `.sample()` in a compute stage
+ * (WGSLNodeBuilder.js:377-409), so this chain is compute-safe unchanged.
+ */
+export const getFogSkyLuminance = /*#__PURE__*/ FnVar(
+    (directionECEF: Node<Direction>) =>
+        (builder): Node<"vec3"> => {
+            const context = getAtmosphereContext(builder);
+            const up = context.cameraPositionECEF.normalize().toVar();
+            const skyRay = directionECEF
+                .sub(up.mul(directionECEF.dot(up).min(0.0).mul(2.0)))
+                .normalize()
+                .toVar();
+            return getIndirectLuminance(
+                context.cameraPositionUnit.add(context.altitudeCorrectionUnit),
+                skyRay,
+                vec2(0.0),
+                context.sunDirectionECEF
+            )
+                .get("luminance")
+                .toVar();
+        }
+);
+
+/**
+ * Sun illuminance in scene units, the ONE implementation shared by the
+ * analytic fog and the froxel sun term. Verbatim the analytic LFV expression
+ * (LocalFogVolumesTsl.ts:324-337; HeightFogTsl.ts:608-621 is the same product):
+ * solarIrradiance × transmittance-to-sun at the camera × radiance→luminance ×
+ * luminanceScale × sunDirectIntensity. The camera is `cameraPositionUnit +
+ * altitudeCorrectionUnit` — the old froxel 1x1 probe used the bare camera
+ * position and cached it until the camera moved 2 km, which diverges sharply
+ * at altitude. Compute-safe for the same reason as getFogSkyLuminance (three
+ * r187 emits explicit-LOD sampling in compute, WGSLNodeBuilder.js:377-409).
+ */
+export const getFogSunIlluminance = /*#__PURE__*/ FnVar(
+    () =>
+        (builder): Node<"vec3"> => {
+            const context = getAtmosphereContext(builder);
+            const { parametersNode } = context;
+            const cameraUnit = context.cameraPositionUnit
+                .add(context.altitudeCorrectionUnit)
+                .toVar();
+            const cameraRadius = cameraUnit.length().toVar();
+            return parametersNode.solarIrradiance
+                .mul(
+                    getTransmittanceToSun(
+                        context.lutNode.getTextureNode("transmittance"),
+                        cameraRadius,
+                        cameraUnit.dot(context.sunDirectionECEF).div(cameraRadius)
+                    )
+                )
+                .mul(parametersNode.sunRadianceToLuminance)
+                .mul(parametersNode.luminanceScale)
+                .mul(context.sunDirectIntensity ?? float(1.0))
+                .toVar();
         }
 );
 
