@@ -66,7 +66,7 @@ mapView.clearTileCache();            // 改 pixelRatio/主题后需要
 new OmvDataSource({
     ..., 
     concurrentDecoderWorkerCount: 4,   // 默认 clamp(hardwareConcurrency-1, 1, 2)
-    workerConnectionTimeout: 20        // 秒，默认 10
+    workerConnectionTimeout: 20        // 秒，默认 30
 });
 ```
 - TaskQueue 两组：**CREATE 硬编码先于 FETCH_AND_DECODE**（不可配置），

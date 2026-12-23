@@ -47,7 +47,7 @@ export interface ConcurrentWorkerSetOptions {
     /**
      * Timeout in milliseconds, in which each worker should set initial message.
      *
-     * @default 10 seconds, see [[DEFAULT_WORKER_INITIALIZATION_TIMEOUT]]
+     * @default 30 seconds, see [[DEFAULT_WORKER_INITIALIZATION_TIMEOUT]]
      */
     workerConnectionTimeout?: number;
 }
@@ -80,7 +80,7 @@ const DEFAULT_WORKER_COUNT = 2;
  *
  * @see {@link WorkerLoader.startWorker}
  */
-export const DEFAULT_WORKER_INITIALIZATION_TIMEOUT = 10000;
+export const DEFAULT_WORKER_INITIALIZATION_TIMEOUT = 30000;
 
 /**
  * A set of concurrent Web Workers. Acts as a Communication Peer for [[WorkerService]] instances

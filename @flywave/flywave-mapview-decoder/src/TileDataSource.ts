@@ -62,7 +62,7 @@ export interface TileDataSourceOptions<Provider extends DataProvider = DataProvi
     concurrentDecoderWorkerCount?: number;
 
     /**
-     * Timeout for connecting to the web worker in seconds. Default to 10s, search for:
+     * Timeout for connecting to the web worker in seconds. Default to 30s, search for:
      * DEFAULT_WORKER_INITIALIZATION_TIMEOUT
      */
     workerConnectionTimeout?: number;

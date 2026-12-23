@@ -27,7 +27,7 @@ export class WorkerLoader {
      *
      * We must resolve/reject promise at some time, so it is expected that any sane application will
      * be able to load worker code in some amount of time.
-     * By default, this method timeouts after 10 seconds (configurable using `timeout` argument).
+     * By default, this method timeouts after 30 seconds (configurable using `timeout` argument).
      *
      * This method is needed as browsers in general forbid to load worker if it's not on 'same
      * origin' regardless of Content-Security-Policy.
@@ -69,9 +69,9 @@ export class WorkerLoader {
      *
      * @param scriptUrl - web worker script URL
      * @param timeout - timeout in milliseconds, in which worker should set initial message
-     *    (default 10 seconds)
+     *    (default 30 seconds)
      */
-    static startWorker(scriptUrl: string, timeout: number = 10000): Promise<Worker> {
+    static startWorker(scriptUrl: string, timeout: number = 30000): Promise<Worker> {
         if (scriptUrl.startsWith("blob:")) {
             return this.startWorkerImmediately(scriptUrl, timeout);
         }
